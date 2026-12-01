@@ -219,16 +219,21 @@ try {
       };
     });
     // A stale document must cancel installation, keeping all windows open.
-    await fs.writeFile(firstFile, original + "\n其他进程的修改");
+    const externalEdit = original + "\n其他进程的修改";
+    await fs.writeFile(firstFile, externalEdit);
     await first
       .getByRole("button", { name: "安装并重启", exact: true })
       .click();
-    await expect(first.locator('.toast[role="alert"]')).toContainText("冲突");
+    await first.getByRole("button", { name: "消息中心", exact: true }).click();
+    const messages = first.getByRole("dialog", { name: "消息中心", exact: true });
+    await expect(messages.locator('li[data-level="error"]')).toContainText("冲突");
+    await messages.getByRole("button", { name: "关闭消息中心", exact: true }).click();
     await expect(first.getByLabel("更新状态", { exact: true })).toContainText(
       "已取消安装",
     );
     expect((await counts()).installs).toBe(0);
     expect(app.windows()).toHaveLength(2);
+    expect(await fs.readFile(firstFile, "utf8")).toBe(externalEdit);
     await fs.writeFile(firstFile, original);
     await first
       .getByRole("button", { name: "安装并重启", exact: true })
