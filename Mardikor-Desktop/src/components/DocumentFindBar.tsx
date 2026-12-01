@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronUp, Settings2, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { CurrentMessage } from "./MessageCenter";
 import { t } from "../../shared/i18n";
 import type { FindScope } from "../services/document-find";
 import type { useSourceFind } from "../services/use-source-find";
@@ -81,6 +82,7 @@ export function DocumentFindBar({
         }
       }}
     >
+      {find.error && <CurrentMessage level="error" text={t("无法计算查找结果")} source={t("文档查找")} />}
       <input
         ref={input}
         className="document-find-input document-find-query"

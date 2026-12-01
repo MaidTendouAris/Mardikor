@@ -36,6 +36,8 @@ import {
   type MediaWindowAction,
 } from "../shared/media-viewer";
 import { EditorMenu } from "./components/EditorMenu";
+import { notify } from "./services/messages";
+import { CurrentMessage, MessageCenter } from "./components/MessageCenter";
 import { MediaPlayback } from "./components/MediaPlayer";
 import { desktopErrorMessage } from "./services/desktop";
 import "./styles/base.css";
@@ -163,7 +165,6 @@ function MediaViewer({
       stage.current?.focus({ preventScroll: true });
   }, []);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState("");
   const [details, setDetails] = useState(false);
   const isImage = info.kind === "image";
   const isVideo = info.kind === "video";
@@ -195,11 +196,6 @@ function MediaViewer({
     document.addEventListener("fullscreenchange", update);
     return () => document.removeEventListener("fullscreenchange", update);
   }, []);
-  useEffect(() => {
-    if (!message) return;
-    const timer = setTimeout(() => setMessage(""), 3500);
-    return () => clearTimeout(timer);
-  }, [message]);
   useEffect(() => {
     const element = stage.current;
     if (!isImage || !showTools || !element) return;
@@ -285,23 +281,23 @@ function MediaViewer({
   function windowAction(action: MediaWindowAction) {
     void api
       .window(action)
-      .catch((error) => setMessage(desktopErrorMessage(error)));
+      .catch((error) => notify(desktopErrorMessage(error), "error", info.name));
   }
   async function toggleFullscreen() {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
       else await document.documentElement.requestFullscreen();
     } catch (error) {
-      setMessage(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", info.name);
     }
   }
   async function save() {
     if (saving) return;
     setSaving(true);
     try {
-      if (await api.save()) setMessage(t("已保存原文件。"));
+      if (await api.save()) notify(t("已保存原文件。"), "success", info.name);
     } catch (error) {
-      setMessage(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", info.name);
     } finally {
       setSaving(false);
     }
@@ -322,9 +318,9 @@ function MediaViewer({
       if (!png || png.size > 64 * 1024 * 1024)
         throw new Error(t("无法复制图片。"));
       await api.copyImage(new Uint8Array(await png.arrayBuffer()));
-      setMessage(t("图片已复制。"));
+      notify(t("图片已复制。"), "success", info.name);
     } catch (error) {
-      setMessage(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", info.name);
     }
   }
   function metadata(element: HTMLMediaElement) {
@@ -368,7 +364,7 @@ function MediaViewer({
       data-fullscreen={fullscreen}
       tabIndex={-1}
       onKeyDown={(event) => {
-        if (event.defaultPrevented) return;
+        if (event.defaultPrevented || (event.target as Element).closest(".message-center, .toast")) return;
         const key = event.key.toLowerCase();
         if (
           isImage &&
@@ -439,6 +435,7 @@ function MediaViewer({
             {natural.width > 0 && ` · ${natural.width} × ${natural.height}`}
           </p>
         </div>
+        <MessageCenter />
         <div className="window-controls">
           <button
             type="button"
@@ -599,7 +596,6 @@ function MediaViewer({
         {isAttachment || failed ? (
           <div
             className="media-viewer-status"
-            role={failed ? "alert" : undefined}
           >
             {isAttachment ? (
               <File size={32} aria-hidden="true" />
@@ -611,9 +607,7 @@ function MediaViewer({
               <AudioLines size={32} />
             )}
             {failed && (
-              <strong>
-                {t("不支持此媒体格式或编解码器，文件也可能已损坏。")}
-              </strong>
+              <CurrentMessage level="error" link={t("无法显示媒体")} source={info.name} text={t("不支持此媒体格式或编解码器，文件也可能已损坏。")} />
             )}
             <AttachmentDetails info={info} />
             {info.text !== undefined && (
@@ -651,7 +645,8 @@ function MediaViewer({
           />
         ) : (
           <MediaPlayback kind={isVideo ? "video" : "audio"} label={info.name} src={info.src!}
-            onMetadata={metadata} onFailure={() => setFailed(true)}>
+            onMetadata={metadata} onFailure={() => setFailed(true)}
+            onVideoFrame={(action, frame) => api.videoFrame(action, frame)}>
             {fileTools}
           </MediaPlayback>
         )}
@@ -667,11 +662,6 @@ function MediaViewer({
           >
             <AttachmentDetails info={info} />
           </aside>
-        )}
-        {message && (
-          <div className="media-viewer-message" role="status">
-            {message}
-          </div>
         )}
       </div>
       {imageMenu && (

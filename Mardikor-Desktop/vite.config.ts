@@ -13,11 +13,7 @@ export default defineConfig({
       output: {
         codeSplitting: {
           groups: [
-            {
-              name: "editor",
-              test: /node_modules[\\/](?:@tiptap|prosemirror-|marked|lowlight)/,
-              priority: 30,
-            },
+            // The editor follows the workspace's lazy import boundary.
             {
               name: "react",
               test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,

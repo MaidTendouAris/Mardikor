@@ -228,11 +228,12 @@ export class StoreEntry {
       ? this.data.subarray(0, length)
       : this.data.read(0, Math.min(length, this.header.size));
   }
-  copyTo(fd?: number, sourceFd?: number) {
+  copyTo(fd?: number, sourceFd?: number, onChunk?: (chunk: Buffer) => void) {
     let crc = 0;
     const consume = (chunk: Buffer) => {
       crc = crc32(chunk, crc);
       if (fd !== undefined) writeAt(fd, chunk);
+      onChunk?.(chunk);
     };
     if (Buffer.isBuffer(this.data)) consume(this.data);
     else this.data.visit(consume, sourceFd);

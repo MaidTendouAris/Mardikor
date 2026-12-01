@@ -1,5 +1,6 @@
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import {
+  LoaderCircle,
   Maximize,
   Minimize,
   Pause,
@@ -47,6 +48,7 @@ export function MediaPlaybackBar({
   player,
   ready,
   canPlay,
+  loading,
   fullscreen,
   filter,
   onTogglePlayback,
@@ -56,6 +58,7 @@ export function MediaPlaybackBar({
   player: HTMLMediaElement | null;
   ready: boolean;
   canPlay: boolean;
+  loading: boolean;
   fullscreen: boolean;
   filter: string;
   onTogglePlayback: () => void;
@@ -131,10 +134,11 @@ export function MediaPlaybackBar({
         data-media-toggle
         onClick={onTogglePlayback}
       >
-        {playing ? <Pause size={18} /> : <Play size={18} />}
+        {loading ? <LoaderCircle className="media-loading-icon" size={14} /> :
+          playing ? <Pause size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
       </button>
       <span className="media-playback-time">
-        {elapsedTime} / {durationTime}
+        <b>{elapsedTime}</b><span> / </span>{ready ? durationTime : "–:––"}
       </span>
       <div className="media-playback-volume">
         <button
@@ -173,7 +177,7 @@ export function MediaPlaybackBar({
           title={rateLabel}
           value={String(speed)}
           disabled={!canPlay}
-          popupClassName={video ? "video-playback-popover" : undefined}
+          popupClassName="media-playback-popover"
           popupContainer={fullscreen ? document.fullscreenElement ?? undefined : undefined}
           onValueChange={(value) => {
             if (player) {

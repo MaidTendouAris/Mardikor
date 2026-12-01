@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { _electron as electron, expect } from "@playwright/test";
 import { decodeEnvelope, deriveEnvelopeKey, initEnvelopeCrypto, inspectEnvelope, readEnvelopeHeader } from "../electron/envelope";
-import { packMdk, readMdkTextFile } from "../electron/mdk";
+import { openMdkProject, packMdk, readMdkTextFile } from "../electron/mdk";
 import { AppState } from "../electron/state";
 
 const root = path.resolve(".test-artifacts");
@@ -14,7 +14,7 @@ const capsule = path.join(work, "book.mdke");
 const delivery = path.join(work, "delivery.mdk");
 const extracted = path.join(work, "extracted.mdk");
 const profile = path.join(work, "profile");
-packMdk("docs/examples/v2/book", file);
+packMdk("../docs/examples/v2/book", file);
 const state = new AppState(profile);
 state.preferences({
   ...state.preferences(),
@@ -158,13 +158,21 @@ try {
   await password("访问口令", " 新口令🙂 ", "解锁工程");
   await expect(page.locator(".titlebar-caption")).toHaveText("extracted.mdk");
   await expect(button("访问保护")).toHaveAttribute("aria-pressed", "true");
+  const home = page.locator('.project-tree-row[data-entry-id="node-home"]');
+  await home.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "上移", exact: true }).click();
+  await expect(home).toHaveAttribute("data-position", "2.1");
+  await expect(page.locator(".editor-statusbar")).toContainText("所有更改已保存");
+  assert.equal(inspectEnvelope(await fs.readFile(extracted)).kind, "MDKP");
   await button("访问保护").click();
   await button("移除访问保护").click();
   await button("确定").click();
   await expect(button("访问保护")).toHaveAttribute("aria-pressed", "false");
   assert.match(readMdkTextFile(extracted, "markdown/road.md").content, new RegExp(marker));
+  assert.equal(openMdkProject(extracted).contents.entries.find(({ id }) => id === "node-home")?.position, "2.1");
   assert.deepEqual(errors, []);
 } finally {
+  await page.evaluate(() => window.mardikor!.setDirty(false)).catch(() => {});
   await app.close();
 }
 console.log("Packaged Electron MDKP and MDKE smoke test passed");

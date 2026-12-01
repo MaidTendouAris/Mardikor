@@ -198,7 +198,7 @@ try {
   await filesTab.press("ArrowLeft");
   await expect(contentsTab).toHaveAttribute("aria-selected", "true");
   const previewTab = page.getByRole("tab", { name: "预览", exact: true });
-  const visualTab = page.getByRole("tab", { name: "可视化", exact: true });
+  const visualTab = page.getByRole("tab", { name: "编辑", exact: true });
   await previewTab.press("ArrowLeft");
   await expect(visualTab).toBeFocused();
   await expect(visualTab).toHaveAttribute("aria-selected", "true");
@@ -206,7 +206,7 @@ try {
     "background-color",
     "rgb(20, 20, 20)",
   );
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await expect(page.locator(".document-body")).toHaveCSS("user-select", "text");
   await expect(page.locator(".document-paper")).toHaveCSS(
     "background-color",
@@ -309,7 +309,7 @@ try {
   await expect(
     page.locator(".monaco-source .monaco-editor-background").first(),
   ).toHaveCSS("background-color", "rgb(20, 20, 20)");
-  for (const name of ["可视化", "预览"])
+  for (const name of ["编辑", "预览"])
     await expect(tab(name)).toBeDisabled();
   await expect(tab("工程设置")).toBeEnabled();
   await tab("整体目录").click();
@@ -326,12 +326,12 @@ try {
   await expect(page.locator(".monaco-source .view-lines")).toContainText(
     "source only",
   );
-  for (const name of ["可视化", "预览"])
+  for (const name of ["编辑", "预览"])
     await expect(tab(name)).toBeDisabled();
   for (const asset of [png.path, svgPath]) {
     await openEntry(asset);
     await expect(tab("预览")).toHaveAttribute("aria-selected", "true");
-    for (const name of ["源码", "可视化"])
+    for (const name of ["源码", "编辑"])
       await expect(tab(name)).toBeDisabled();
     await expect(
       page.getByRole("img", { name: asset, exact: true }),

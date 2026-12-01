@@ -4,6 +4,9 @@ import { setAppLocale, type AppLocale } from "../shared/i18n";
 import { archiveCheckpoint, withArchiveOperation } from "./archive-operation";
 import path from "node:path";
 import { archiveIndexSnapshot } from "./archive";
+import { withAccess, type AccessSession } from "./access-session";
+import { initEnvelopeCrypto } from "./envelope";
+import { isMarkdownFile } from "../shared/workspace";
 
 const methods = {
   open: mdk.openMdkProject,
@@ -22,11 +25,11 @@ const methods = {
   ) =>
     mdk.insertMdkResources(
       file,
-      sources.map((source) =>
+      Array.isArray(sources) ? sources.map((source) =>
         typeof source === "string"
           ? source
           : { ...source, bytes: Buffer.from(source.bytes) },
-      ),
+      ) : sources,
       insertion,
     ),
   extractPlan: (
@@ -54,34 +57,44 @@ const methods = {
 };
 
 export type ArchiveTask = keyof typeof methods;
-const { task, args, progress, locale, expected } = workerData as {
+const { task, args, progress, locale, expected, access } = workerData as {
   task: ArchiveTask;
   args: unknown[];
   progress: SharedArrayBuffer;
   locale: AppLocale;
   expected?: string;
+  access?: AccessSession;
 };
 setAppLocale(locale);
 
-try {
-  const result = withArchiveOperation(
-    new Int32Array(progress),
-    (state) => parentPort!.postMessage({ progress: state }),
-    () => {
-      archiveCheckpoint();
-      if (
-        expected !== undefined &&
-        mdk.fileRevision(args[0] as string) !== expected
-      )
-        throw new mdk.MdkRevisionError();
-      const value = (methods[task] as (...args: unknown[]) => unknown)(...args);
-      archiveCheckpoint();
-      return value;
-    },
-  );
-  parentPort!.postMessage({ result, index: archiveIndexSnapshot(path.resolve(args[0] as string)) });
-} catch (error) {
-  parentPort!.postMessage({
-    error: error instanceof Error ? error.message : String(error),
-  });
+async function run() {
+  try {
+    if (access) await initEnvelopeCrypto();
+    const execute = task === "saveSnapshot" && isMarkdownFile(args[0] as string)
+      ? (await import("./markdown-file")).saveMarkdownSnapshot
+      : methods[task];
+    const result = withAccess(access, () => withArchiveOperation(
+      new Int32Array(progress),
+      (state) => parentPort!.postMessage({ progress: state }),
+      () => {
+        archiveCheckpoint();
+        if (
+          expected !== undefined &&
+          mdk.fileRevision(args[0] as string) !== expected
+        )
+          throw new mdk.MdkRevisionError();
+        const value = (execute as (...args: unknown[]) => unknown)(...args);
+        archiveCheckpoint();
+        return value;
+      },
+    ));
+    parentPort!.postMessage({ result, index: archiveIndexSnapshot(path.resolve(args[0] as string)) });
+  } catch (error) {
+    parentPort!.postMessage({
+      error: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    access?.key.fill(0);
+  }
 }
+void run();

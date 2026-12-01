@@ -15,8 +15,9 @@ import type {
   ResourceInsertion,
   ResourceInsertionResult,
 } from "./mdk";
-import type { NativeDocumentDrag, NativeDocumentDrop } from "./resources";
+import type { NativeDocumentDrag, NativeDocumentDrop, PackagedResourceDrag } from "./resources";
 import type { DocumentPosition } from "./document-position";
+import type { AppLocale } from "./i18n";
 import type {
   PublicationConfiguration,
   PublicationFormat,
@@ -27,7 +28,7 @@ import type {
 } from "./publication";
 
 export interface MdkCommands {
-  publicationInfo: (path: string) => PublicationInfo;
+  publicationInfo: (path: string) => Promise<PublicationInfo>;
   packFont: (path: string, revision: string) => Promise<{ path: string; revision: string } | null>;
   readFont: (path: string, internalPath: string) => string;
   configurePublication: (
@@ -105,7 +106,7 @@ export interface MdkCommands {
   extractProjectFiles: MdkCommands["extractResources"];
   insertResources: (
     path: string,
-    token: string,
+    source: string | PackagedResourceDrag,
     insertion: ResourceInsertion,
   ) => ResourceInsertionResult | Promise<ResourceInsertionResult>;
   readText: (path: string, internalPath: string) => TextFileContent;
@@ -176,6 +177,11 @@ export type DialogKind =
   | "directory";
 export type EditAction =
   "cut" | "copy" | "paste" | "paste-text" | "select-all" | "copy-text";
+export interface WindowStartup {
+  locale: AppLocale;
+  hasDocument: boolean;
+}
+
 export interface DesktopApi {
   inspectEnvelope(file: string): Promise<import("./envelopes").EnvelopeInfo>;
   envelope(file: string, action: import("./envelopes").EnvelopeAction): Promise<
@@ -207,7 +213,7 @@ export interface DesktopApi {
   recent(): Promise<RecentProject[]>;
   documentPosition(file: string): Promise<DocumentPosition | undefined>;
   trackDocumentPosition(file: string, position: DocumentPosition): void;
-  locale(): Promise<import("./i18n").AppLocale>;
+  startup(): Promise<WindowStartup>;
   systemFonts(): Promise<import("./fonts").SystemFont[]>;
   preferences(value?: Preferences): Promise<Preferences>;
   readingPreferences(
@@ -233,6 +239,7 @@ export interface DesktopApi {
   openMedia(project: string, path: string, kind: import("./media-viewer").AttachmentViewerKind): Promise<void>;
   preparePlayback(project: string, path: string, kind: import("./media-viewer").PlaybackKind): Promise<string>;
   releasePlayback(url: string): Promise<void>;
+  videoFrame(url: string, action: import("./media-viewer").VideoFrameAction, frame: import("./media-viewer").VideoFrame): Promise<void>;
   revealFile(path: string): Promise<void>;
   renameArchive(name: string, revision: string, mode: string): Promise<string>;
   recovery(

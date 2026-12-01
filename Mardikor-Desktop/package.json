@@ -1,6 +1,6 @@
 {
   "name": "mardikor",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "A portable creative workspace for MDK projects.",
   "author": "Mardikor",
   "private": true,
@@ -25,6 +25,7 @@
     "test:heading-sections": "tsx scripts/smoke-heading-sections.ts",
     "test:groups": "tsx scripts/smoke-groups.ts",
     "test:native-drag": "tsx scripts/smoke-native-drag.ts",
+    "test:outline-sync": "tsx scripts/smoke-outline-sync.ts",
     "test:markdown-tools": "tsx scripts/smoke-markdown-tools.ts",
     "test:markdown-file": "tsx scripts/smoke-markdown-file.ts",
     "test:markdown-conversion": "tsx scripts/smoke-markdown-conversion.ts",
@@ -44,7 +45,7 @@
     "test:envelopes": "tsx scripts/smoke-envelope.ts",
     "package": "npm run build && electron-builder --dir",
     "dist": "npm run build && electron-builder --publish never",
-    "format": "prettier --write src electron shared scripts tests *.json *.ts README.md \"docs/**/*.md\"",
+    "format": "prettier --write src electron shared scripts tests *.json *.ts README.md ../README.md \"../docs/**/*.md\"",
     "test:windows": "tsx scripts/smoke-windows.ts",
     "test:updates": "tsx scripts/smoke-updates.ts",
     "pretest": "node -e \"require('node:fs').mkdirSync('.test-artifacts', {recursive:true})\"",
@@ -70,6 +71,7 @@
     "@xmldom/xmldom": "0.9.12",
     "adm-zip": "^0.6.1",
     "electron-updater": "6.8.12",
+    "jsonc-parser": "^3.3.1",
     "katex": "0.16.47",
     "libsodium-wrappers-sumo": "0.8.4",
     "lucide-react": "^0.468.0",
@@ -132,7 +134,11 @@
       "assets/unicode-license.txt",
       "package.json",
       "LICENSE",
-      "docs/THIRD_PARTY_NOTICES.txt",
+      {
+        "from": "../docs",
+        "to": "docs",
+        "filter": ["THIRD_PARTY_NOTICES.txt"]
+      },
       "!**/*.map",
       "!node_modules/monaco-editor{,/**}",
       "!node_modules/react{,/**}",
@@ -178,8 +184,7 @@
       "installerLanguages": [
         "zh_CN",
         "en_US"
-      ],
-      "license": "LICENSE"
+      ]
     },
     "mac": {
       "icon": "assets/icon.icns",

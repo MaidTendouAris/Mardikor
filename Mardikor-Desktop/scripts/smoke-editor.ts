@@ -96,7 +96,7 @@ try {
   await expect(page.locator(".editor-statusbar")).toContainText(
     `行 ${last.line}，列 1`,
   );
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await expect(
     page.getByRole("toolbar", { name: "正文格式", exact: true }),
   ).toBeVisible();

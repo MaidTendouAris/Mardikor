@@ -20,6 +20,7 @@ import type {
 import { desktop, desktopErrorMessage } from "../services/desktop";
 import { Select } from "./Select";
 import type { PublicationExportProps } from "./PublicationExport";
+import { IssueMessage } from "./MessageCenter";
 import { ValidationIssueRow } from "./ValidationIssueRow";
 
 type Options = PublicationPresetEdit["options"];
@@ -110,7 +111,6 @@ export function MdkPublicationExport({
   const [metadata, setMetadata] = useState<Partial<MdkPublicationMetadata>>({});
   const [busy, setBusy] = useState(true);
   const [progress, setProgress] = useState("");
-  const [error, setError] = useState("");
   const [plan, setPlan] = useState<PublicationPlan>();
   const fieldId = useId();
 
@@ -128,7 +128,7 @@ export function MdkPublicationExport({
           if (live) setInfo(value);
         },
         (error: unknown) => {
-          if (live) setError(desktopErrorMessage(error));
+          if (live) notify(desktopErrorMessage(error), "error", t("校验与导出"));
         },
       )
       .finally(() => {
@@ -137,7 +137,7 @@ export function MdkPublicationExport({
     return () => {
       live = false;
     };
-  }, [file]);
+  }, [file, notify]);
   useEffect(
     () =>
       window.mardikor?.onPublicationProgress((source, stage) => {
@@ -220,7 +220,6 @@ export function MdkPublicationExport({
   async function packFont() {
     if (!info || unavailable) return;
     setBusy(true);
-    setError("");
     try {
       if (!(await flush())) return;
       const latest = await readInfo();
@@ -231,7 +230,7 @@ export function MdkPublicationExport({
       changeFont(result.path);
       notify(t("字体已打包至 {0}。", result.path));
     } catch (error) {
-      setError(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", t("校验与导出"));
     } finally {
       setBusy(false);
     }
@@ -261,14 +260,13 @@ export function MdkPublicationExport({
     )
       return;
     setBusy(true);
-    setError("");
     try {
       setInfo(await readInfo());
       setEdits({});
       setMetadata({});
       setPlan(undefined);
     } catch (error) {
-      setError(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", t("校验与导出"));
     } finally {
       setBusy(false);
     }
@@ -280,7 +278,6 @@ export function MdkPublicationExport({
   ): Promise<boolean> {
     if (!info || !initial || busy) return false;
     setBusy(true);
-    setError("");
     setPlan(undefined);
     try {
       let id = preset?.id;
@@ -422,8 +419,7 @@ export function MdkPublicationExport({
       return true;
     } catch (error) {
       const message = desktopErrorMessage(error);
-      setError(message);
-      if (!flushDocument) notify(message, true);
+      notify(message, "error", t("校验与导出"));
       return false;
     } finally {
       setBusy(false);
@@ -501,11 +497,7 @@ export function MdkPublicationExport({
           <RefreshCw size={14} /> {t("重新读取配置")}
         </button>
       </div>
-      {error && (
-        <p className="publication-error" role="alert">
-          {error}
-        </p>
-      )}
+      {plan && <IssueMessage issueFiles={issueFiles} onOpen={onOpenIssue} issues={plan.report.issues} source={t("严格预检")} />}
       {progress && (
         <div className="publication-progress" role="status">
           {progress}
@@ -747,7 +739,7 @@ export function MdkPublicationExport({
                   issue={issue}
                   fallback={t("出版转换")}
                   onOpen={
-                    issue.path && issueFiles.has(issue.path)
+                    issueFiles.has(issue.location?.path ?? issue.path ?? "")
                       ? onOpenIssue
                       : undefined
                   }

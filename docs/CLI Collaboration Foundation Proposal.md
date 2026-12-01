@@ -14,7 +14,7 @@
 | 并发与通知 | `revision` 是磁盘文件字节的 SHA-256。桌面和 CLI 共用写锁，提交检查 `--if-revision`。`watch --json` 发出本机路径和最新修订，可能跳过中间状态。 | 可续读的提交记录、冲突详情、断线补齐、异机副本的一致性检查。 |
 | 校验与交付 | `validate/pack/unpack/deliver`、访问保护与 MDKE 命令已存在。桌面已有工程设置、资源管理、出版预设和 PDF／EPUB 出版入口。 | 机器可查询的能力、细分预检、无界面出版及与桌面一致的错误定位。 |
 
-基线来自[CLI 入口](../cli/mardikor.ts)、[CLI 回归用例](../tests/cli.test.ts)、[工程服务](../electron/mdk.ts)、[文件监视器](../electron/project-watch.ts)和[桌面命令接口](../shared/desktop.ts)。下列方案保留现有短命令、参数顺序、`apply` 的旧 JSON、`--quiet` 输出、编码选项和退出码。
+基线来自[CLI 入口](../Mardikor-Desktop/cli/mardikor.ts)、[CLI 回归用例](../Mardikor-Desktop/tests/cli.test.ts)、[工程服务](../Mardikor-Desktop/electron/mdk.ts)、[文件监视器](../Mardikor-Desktop/electron/project-watch.ts)和[桌面命令接口](../Mardikor-Desktop/shared/desktop.ts)。下列方案保留现有短命令、参数顺序、`apply` 的旧 JSON、`--quiet` 输出、编码选项和退出码。
 
 ## 2. 可在本机先交付的命令
 

@@ -3,6 +3,7 @@ import { MAX_OUTLINE_DEPTH } from "../../shared/mdk-v2";
 import { displayArchivePath } from "../../shared/schema";
 import {
   createContext,
+  memo,
   useContext,
   useEffect,
   useMemo,
@@ -23,7 +24,7 @@ import {
 } from "lucide-react";
 import {
   buildFileTree,
-  buildOutline,
+  buildNodeOutline,
   type OutlineNode,
   type FileNode,
 } from "../../shared/tree";
@@ -36,6 +37,7 @@ import { DocumentIcon } from "./DocumentIcon";
 import {
   isFixedResourceFolder,
   isResourcePath,
+  packagedResourceDragType,
   resourceCategories,
 } from "../../shared/resources";
 
@@ -52,6 +54,7 @@ interface TreeItem {
 interface TreeActions {
   menu: (item: TreeItem, x: number, y: number) => void;
   busy: boolean;
+  resourceProject?: string;
   selection?: ReadonlyMap<string, { checked: boolean; mixed: boolean }>;
   toggleSelection?: (item: TreeItem) => void;
   findPaths?: ReadonlySet<string>;
@@ -66,6 +69,10 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
     data = node.data;
   const children = !!data.children?.length;
   const selection = actions.selection?.get(data.id);
+  const resource = actions.resourceProject && data.exists && !data.directory &&
+    data.path?.startsWith("resources/")
+    ? { project: actions.resourceProject, path: data.path }
+    : undefined;
   const showMenu = (event: React.MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
@@ -73,8 +80,9 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
   };
   return (
     <div
-      ref={dragHandle}
+      ref={resource ? undefined : dragHandle}
       style={style as CSSProperties}
+      draggable={resource ? true : undefined}
       className={`project-tree-row ${node.isSelected ? "selected" : ""} ${node.willReceiveDrop ? "drop-target" : ""}`}
       data-entry-id={data.entry?.id}
       data-path={data.path}
@@ -96,6 +104,11 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
       onDoubleClick={() => {
         if (node.isInternal) node.toggle();
       }}
+      onDragStart={resource ? (event) => {
+        event.stopPropagation();
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData(packagedResourceDragType, JSON.stringify(resource));
+      } : undefined}
       onContextMenu={showMenu}
     >
       <button
@@ -176,7 +189,7 @@ export type TreeAction =
   | "import-folders"
   | "extract-resources"
   | "extract-file";
-export function ProjectTree({
+export const ProjectTree = memo(function ProjectTree({
   view,
   entries,
   files,
@@ -188,6 +201,7 @@ export function ProjectTree({
   busy,
   readOnly = false,
   showResources = false,
+  resourceProject,
   fileSelection,
   onFileSelection,
   onExtractSelection,
@@ -206,11 +220,12 @@ export function ProjectTree({
   busy: boolean;
   readOnly?: boolean;
   showResources?: boolean;
+  resourceProject?: string;
   fileSelection?: ReadonlySet<string>;
   onFileSelection?: (selection: Set<string>) => void;
   onExtractSelection?: (paths: string[]) => void;
   onOpen: (path: string, entryId?: string) => void;
-  onMove: (id: string, parentPosition: string | null, index: number) => void;
+  onMove: (id: string, parent: string | null, before: string | null) => void;
   onAction: (action: TreeAction, path: string, entry?: MdkEntry) => void;
 }) {
   const dndManager = useDragDropManager();
@@ -229,8 +244,8 @@ export function ProjectTree({
     observer.observe(host.current!);
     return () => observer.disconnect();
   }, []);
-  const data = useMemo(() => {
-    const present = new Set(files.map(({ path }) => path));
+  const outlineData = useMemo(() => {
+    if (view !== "outline") return [];
     const outline = (nodes: OutlineNode[]): TreeItem[] =>
       nodes.map((node) => ({
         id: node.entry?.id ?? "position:" + node.position,
@@ -244,6 +259,11 @@ export function ProjectTree({
         directory: node.entry?.kind === "group",
         children: outline(node.children),
       }));
+    return outline(buildNodeOutline(entries));
+  }, [view, entries]);
+  const fileData = useMemo(() => {
+    if (view !== "files") return [];
+    const present = new Set(files.map(({ path }) => path));
     const physical = (nodes: FileNode[]): TreeItem[] =>
       nodes.map((node) => ({
         id: node.path,
@@ -270,10 +290,9 @@ export function ProjectTree({
               is_text: false,
             }))
         : [];
-    return view === "outline"
-      ? outline(buildOutline(entries))
-      : physical(buildFileTree([...files, ...roots]));
-  }, [view, entries, files, showResources]);
+    return physical(buildFileTree([...files, ...roots]));
+  }, [view, files, showResources]);
+  const data = view === "outline" ? outlineData : fileData;
   const selection = useMemo(() => {
     if (view !== "files" || !fileSelection) return undefined;
     const states = new Map<string, { checked: boolean; mixed: boolean }>();
@@ -323,6 +342,9 @@ export function ProjectTree({
       : (selectedEntryId ?? entries.find((e) => e.path === selected)?.id);
   const actions: TreeActions = {
     busy,
+    resourceProject: view === "files" && showResources && !busy && !readOnly
+      ? resourceProject
+      : undefined,
     findPaths,
     findPath,
     selection,
@@ -368,9 +390,9 @@ export function ProjectTree({
                 Math.max(...dragNodes.map((n) => maxDepth(n.data))) >
                 MAX_OUTLINE_DEPTH)
           }
-          onMove={({ dragIds, parentNode, index }) => {
-            if (dragIds[0])
-              onMove(dragIds[0], parentNode?.data.position ?? null, index);
+          onMove={({ dragIds, parentId, parentNode, index }) => {
+            const siblings = parentNode?.children ?? tree.current?.root.children;
+            if (dragIds[0]) onMove(dragIds[0], parentId, siblings?.[index]?.data.entry?.id ?? null);
           }}
           onActivate={(node) => {
             if (busy) return;
@@ -506,7 +528,7 @@ export function ProjectTree({
       )}
     </div>
   );
-}
+});
 function maxDepth(item: TreeItem): number {
   return 1 + Math.max(0, ...(item.children ?? []).map(maxDepth));
 }

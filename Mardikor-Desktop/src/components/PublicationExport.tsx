@@ -13,9 +13,11 @@ import {
   FilePlus2,
   RefreshCw,
   Save,
-  TriangleAlert,
 } from "lucide-react";
 import { Select } from "./Select";
+import type { ValidationIssue } from "../../shared/mdk";
+import { ValidationIssueRow } from "./ValidationIssueRow";
+import { IssueMessage } from "./MessageCenter";
 import { MdkPublicationExport } from "./MdkPublicationExport";
 import { isMarkdownFile } from "../../shared/workspace";
 import { bundledFontChoices, projectFontChoices } from "../../shared/fonts";
@@ -61,7 +63,7 @@ export interface PublicationExportProps {
   onDirty: (dirty: boolean) => void;
   onBusy: (busy: boolean) => void;
   issueFiles: ReadonlySet<string>;
-  onOpenIssue: (path: string) => void;
+  onOpenIssue: (issue: ValidationIssue) => void;
 }
 
 function LocalPublicationExport({
@@ -72,14 +74,13 @@ function LocalPublicationExport({
   ask,
   handleRef,
   onDirty,
-  onBusy,
+  onBusy, issueFiles, onOpenIssue,
 }: PublicationExportProps) {
   const [info, setInfo] = useState<PublicationInfo | null>(null),
     [draft, setDraft] = useState<PublicationConfiguration | null>(null),
     [changed, setChanged] = useState(false),
     [busy, setBusy] = useState(false),
     [progress, setProgress] = useState(""),
-    [error, setError] = useState(""),
     [plan, setPlan] = useState<PublicationPlan | null>(null);
   useEffect(
     () =>
@@ -94,7 +95,6 @@ function LocalPublicationExport({
     let active = true;
     setInfo(null);
     setDraft(null);
-    setError("");
     setPlan(null);
     setChanged(false);
     if (file) {
@@ -108,7 +108,7 @@ function LocalPublicationExport({
           }
         })
         .catch((error) => {
-          if (active) setError(desktopErrorMessage(error));
+          if (active) notify(desktopErrorMessage(error), "error", t("校验与导出"));
         })
         .finally(() => {
           if (active) setBusy(false);
@@ -117,7 +117,7 @@ function LocalPublicationExport({
     return () => {
       active = false;
     };
-  }, [file]);
+  }, [file, notify]);
   const change = (mutate: (value: PublicationConfiguration) => void) => {
     setDraft((old) => {
       if (!old) return old;
@@ -145,9 +145,8 @@ function LocalPublicationExport({
       setDraft(value.configuration);
       setChanged(false);
       setPlan(null);
-      setError("");
     } catch (error) {
-      setError(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", t("校验与导出"));
     } finally {
       setBusy(false);
     }
@@ -156,7 +155,6 @@ function LocalPublicationExport({
   async function packFont() {
     if (!info || busy) return;
     setBusy(true);
-    setError("");
     try {
       if (!(await flush())) return;
       const latest = await desktop().invoke("publicationInfo", file);
@@ -166,7 +164,7 @@ function LocalPublicationExport({
       change((value) => { value.appearance.font_family = result.path; });
       notify(t("字体已打包至 {0}。", result.path));
     } catch (error) {
-      setError(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", t("校验与导出"));
     } finally {
       setBusy(false);
     }
@@ -199,7 +197,6 @@ function LocalPublicationExport({
   async function save(flushDocument = true): Promise<boolean> {
     if (busy) return false;
     setBusy(true);
-    setError("");
     try {
       if (flushDocument && !(await flush())) return false;
       const value = await persistConfiguration();
@@ -209,8 +206,7 @@ function LocalPublicationExport({
       return true;
     } catch (error) {
       const message = desktopErrorMessage(error);
-      setError(message);
-      if (!flushDocument) notify(message, true);
+      notify(message, "error", t("校验与导出"));
       return false;
     } finally {
       setBusy(false);
@@ -222,7 +218,6 @@ function LocalPublicationExport({
   async function perform(action: "preflight" | "preview" | "export") {
     if (!info || !draft) return;
     setBusy(true);
-    setError("");
     setPlan(null);
     setProgress(t("正在保存文稿与导出配置…"));
     try {
@@ -265,7 +260,7 @@ function LocalPublicationExport({
         ),
       );
     } catch (error) {
-      setError(desktopErrorMessage(error));
+      notify(desktopErrorMessage(error), "error", t("校验与导出"));
     } finally {
       setProgress("");
       setBusy(false);
@@ -373,6 +368,7 @@ function LocalPublicationExport({
   if (!file) return null;
   return (
     <section className="publication-export" aria-label={t("PDF 导出")}>
+      {plan && <IssueMessage issueFiles={issueFiles} onOpen={onOpenIssue} issues={plan.report.issues} source={t("严格预检")} />}
       {busy && progress && (
         <div className="publication-progress" role="status">
           <span>{progress}</span>
@@ -390,11 +386,6 @@ function LocalPublicationExport({
           {t("重新读取配置")}
         </button>
       </div>
-      {error && (
-        <p role="alert" className="publication-error">
-          {error}
-        </p>
-      )}
       {!draft || !info ? (
         <p>
           {busy ? t("正在读取导出设置…") : t("请修复控制文件或重新读取配置。")}
@@ -850,16 +841,8 @@ function LocalPublicationExport({
                 {plan.chapters} {t("篇文稿")}
               </strong>
               {plan.report.issues.map((issue, index) => (
-                <div className={`issue ${issue.severity}`} key={index}>
-                  <TriangleAlert size={16} />
-                  <div>
-                    <strong>
-                      {issue.path ?? t("出版转换")}
-                      <code>{issue.code}</code>
-                    </strong>
-                    <p>{issue.message}</p>
-                  </div>
-                </div>
+                <ValidationIssueRow key={index} issue={issue} fallback={t("出版转换")}
+                  onOpen={issueFiles.has(issue.location?.path ?? issue.path ?? "") ? onOpenIssue : undefined} />
               ))}
             </div>
           )}

@@ -17,9 +17,8 @@ import type {
   ResourceInsertionResult,
   ResourceFile,
 } from "../shared/mdk";
-import { checkMedia, detectMediaType, assertPassiveSvg } from "./media";
+import { checkMedia, detectMediaType, assertPassiveSvg, fontDataUrl } from "./media";
 import { loadInsertionAssets, type InsertionSource } from "./insertion-assets";
-import { fontDataUrl } from "./document-font";
 import { isFontFile } from "../shared/fonts";
 
 const limit = 64 * 1024 * 1024;
@@ -239,7 +238,7 @@ export function saveMarkdownSnapshot(file: string, snapshot: SaveSnapshot) {
   const current = read(file);
   if (!snapshot || snapshot.revision !== current.revision)
     throw new Error(t("磁盘 Markdown 已被其他进程修改，未覆盖文件。"));
-  if (snapshot.settings !== undefined || snapshot.positions !== undefined)
+  if (snapshot.settings !== undefined || snapshot.positions !== undefined || snapshot.outline !== undefined)
     throw new Error(t("单 Markdown 工程没有 TOML 设置或文稿编排。"));
   const texts = [
     ...(snapshot.text ? [snapshot.text] : []),
@@ -343,6 +342,7 @@ export function insertMarkdownResources(
   if (
     insertion.settings !== undefined ||
     insertion.positions !== undefined ||
+    insertion.outline !== undefined ||
     insertion.texts?.length
   )
     throw new Error(t("单 Markdown 工程只能修改当前文件。"));

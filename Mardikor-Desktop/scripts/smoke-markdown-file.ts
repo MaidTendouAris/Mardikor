@@ -157,7 +157,7 @@ try {
   await append("手动保存内容");
   await save();
   await expect.poll(() => fs.readFile(file, "utf8")).toContain("手动保存内容");
-  await page!.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page!.getByRole("tab", { name: "编辑", exact: true }).click();
   await expect(page!.locator(".document-body h1")).toHaveText("单 Markdown");
   await expect(
     page!.getByRole("treeitem", { name: "H2 第一节", exact: true }),

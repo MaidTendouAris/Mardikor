@@ -7,6 +7,11 @@ export type PlaybackKind = Exclude<PreviewMediaKind, "image">;
 export const defaultMediaVolume = 0.3;
 export type AttachmentViewerKind = PreviewMediaKind | "attachment";
 export type MediaWindowAction = "minimize" | "maximize" | "close";
+export type VideoFrameAction = "copy" | "view";
+export interface VideoFrame {
+  png: Uint8Array;
+  seconds: number;
+}
 
 export function formatPlaybackTime(seconds: number) {
   const whole = Math.floor(seconds);
@@ -74,6 +79,7 @@ export interface MediaViewerApi {
   onMaximized(callback: (maximized: boolean) => void): () => void;
   save(): Promise<boolean>;
   copyImage(png: Uint8Array): Promise<void>;
+  videoFrame(action: VideoFrameAction, frame: VideoFrame): Promise<void>;
 }
 
 declare global {

@@ -74,7 +74,7 @@ async function select(
   await expect(page.locator(".document-title")).toContainText(internalPath);
   await search.clear();
 }
-const visual = page.getByRole("tab", { name: "可视化", exact: true });
+const visual = page.getByRole("tab", { name: "编辑", exact: true });
 const rich = page.locator('.document-body[contenteditable="true"]');
 try {
   await expect(

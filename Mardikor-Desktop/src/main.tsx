@@ -25,13 +25,18 @@ class ErrorBoundary extends React.Component<
     );
   }
 }
-const locale = window.mardikor
-  ? await window.mardikor.locale().catch(() => "en" as const)
-  : resolveAppLocale("system", navigator.language);
+const { locale, hasDocument } = window.mardikor
+  ? await window.mardikor.startup().catch(() => ({
+      locale: "en" as const,
+      hasDocument: false,
+    }))
+  : { locale: resolveAppLocale("system", navigator.language), hasDocument: false };
 setAppLocale(locale);
 document.documentElement.lang = locale;
 
-const { default: App } = await import("./App");
+const appModule = import("./App");
+if (hasDocument) void import("./views/Workspace").catch(() => {});
+const { default: App } = await appModule;
 createRoot(document.getElementById("app")!).render(
   <ErrorBoundary>
     <DndProvider backend={HTML5Backend}>

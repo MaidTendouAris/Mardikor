@@ -57,6 +57,18 @@ mdk.saveMdkTextFile(
 add(comic, "second", "2", "# 漫画第二页\n\n图文混排。");
 add(comic, "third", "3", "# 漫画第三页");
 mdk.createMdkProject(general, "00");
+mdk.createTextFile(
+  general,
+  "settings.toml",
+  "[body]\nfont_size = 24\n[headings.h2]\nsize_scale = 1.48\nfont_weight = 800\n",
+);
+mdk.saveMdkTextFile(
+  general,
+  "markdown/001.md",
+  Array.from({ length: 6 }, (_, index) => `${"#".repeat(index + 1)} 标题 ${index + 1}`)
+    .concat("正文。")
+    .join("\n\n"),
+);
 const revisions = [book, comic, general].map(mdk.fileRevision);
 
 const executablePath = process.env.MARDIKOR_TEST_EXECUTABLE;
@@ -123,16 +135,26 @@ async function apply(page: Page) {
     .click();
 }
 
+async function expectHeadingSizes(body: ReturnType<Page["locator"]>, fontSize: number) {
+  await expect(body.getByText("正文。", { exact: true })).toHaveCSS("font-size", `${fontSize}px`);
+  for (const [index, scale] of [1.65, 1.48, 1.27, 1.17, 1.1, 1.05].entries()) {
+    const heading = body.getByRole("heading", { level: index + 1 });
+    const size = Number((scale * fontSize).toFixed(2));
+    await expect(heading).toHaveCSS("font-size", `${size}px`);
+    await expect(heading).toHaveCSS("font-weight", index === 1 ? "800" : "700");
+  }
+}
+
 try {
   const bookPage = await windowFor(book);
   const comicPage = await windowFor(comic);
   const generalPage = await windowFor(general);
-  await expect(
-    generalPage.getByRole("tab", { name: "预览", exact: true }),
-  ).toBeVisible();
-  await expect(
-    generalPage.getByRole("tab", { name: "阅读", exact: true }),
-  ).toBeEnabled();
+  await generalPage.getByRole("tab", { name: "编辑", exact: true }).click();
+  await expectHeadingSizes(generalPage.locator(".document-body"), 24);
+  await generalPage.getByRole("tab", { name: "预览", exact: true }).click();
+  await expectHeadingSizes(generalPage.locator(".preview-body"), 24);
+  await read(generalPage);
+  await expectHeadingSizes(reader(generalPage).locator(".reader-markdown"), 18);
   await read(bookPage);
   const bookReader = reader(bookPage);
   const viewport = bookReader.locator(".reader-viewport");
@@ -458,7 +480,7 @@ try {
   expect([book, comic, general].map(mdk.fileRevision)).toEqual(revisions);
   expect(errors).toEqual([]);
   console.log(
-    "Book landscape spreads, odd final pages, responsive margins and widths, comic RTL spreads, local presets and unchanged MDK bytes passed.",
+    "Markdown typography, book landscape spreads, odd final pages, responsive margins and widths, comic RTL spreads, local presets and unchanged MDK bytes passed.",
   );
 } finally {
   await app.close();

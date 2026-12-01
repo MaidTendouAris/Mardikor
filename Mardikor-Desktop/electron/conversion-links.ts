@@ -18,11 +18,7 @@ type Definition = { label?: string; destination?: Destination };
 type Edit = Span & { text: string };
 type ReferenceDecision = { href: string } | { skip: true } | undefined;
 
-export function rewriteConversionLinks(
-  source: string,
-  resolve: (url: string, media: boolean) => ReferenceDecision,
-) {
-  if (!source.includes("[") && !source.includes("<")) return source;
+function parseLinks(source: string) {
   const bom = source.startsWith("\uFEFF") ? 1 : 0;
   const chunks = preprocess()(source.slice(bom), undefined, true);
   const events = postprocess(
@@ -106,12 +102,27 @@ export function rewriteConversionLinks(
     }
   }
 
-  const edits = new Map<number, Edit>();
-  for (const link of links) {
+  return links.flatMap(link => {
     const reference = link.reference ?? link.implicitReference;
     const destination =
       link.destination ?? (reference ? definitions.get(reference) : undefined);
-    if (!destination?.url) continue;
+    return destination?.url ? [{ link, destination }] : [];
+  });
+}
+
+export function markdownDestinations(source: string) {
+  return parseLinks(source).map(({ link, destination }) => ({
+    origin: link.start, media: link.media, ...destination,
+  }));
+}
+
+export function rewriteConversionLinks(
+  source: string,
+  resolve: (url: string, media: boolean) => ReferenceDecision,
+) {
+  if (!source.includes("[") && !source.includes("<")) return source;
+  const edits = new Map<number, Edit>();
+  for (const { link, destination } of parseLinks(source)) {
     const result = resolve(destination.url, link.media);
     if (!result) continue;
     if ("skip" in result) {

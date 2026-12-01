@@ -50,6 +50,8 @@ import { inspectMdkInsertionAssets, type InsertionSource } from "./insertion-ass
 import { createMdkMarkdownParser } from "../shared/markdown-parser";
 import { v2HeadingAnchors } from "../shared/mdk-anchors";
 import { bundledFontPath, publicationMetadataFields, type PublicationPresetEdit } from "../shared/publication";
+import { tomlFieldLocations } from "../shared/diagnostic-location";
+import { locateMarkdownIssues } from "./markdown-diagnostics";
 import type Token from "markdown-it/lib/token.mjs";
 import { comparePosition } from "../shared/outline";
 import {
@@ -59,8 +61,7 @@ import {
   removeOutline,
 } from "../shared/tree";
 import { splitMarkdownByHeading } from "../shared/markdown";
-import { assertPassiveSvg, detectMediaType } from "./media";
-import { fontDataUrl } from "./document-font";
+import { assertPassiveSvg, classifyResource, detectMediaType, fontDataUrl } from "./media";
 import {
   createResourceFolder,
   extractResourceEntries,
@@ -79,6 +80,7 @@ import {
   controlFiles,
   inspectManifest,
   inspectOutline,
+  updateOutlineNodes,
   modeName,
   MAX_MANIFEST_BYTES,
   MAX_OUTLINE_DEPTH,
@@ -787,23 +789,25 @@ function commit(
     const bytes = doc.access && output
       ? encodeEnvelope(output, "MDKP", "store", doc.access)
       : (fd: number, temporary: string) => writeStoreArchive(fd, zip, temporary);
-    doc.revision = publishVerifiedFile(file, bytes, (temporary) => {
+    const verifiedProject = publishVerifiedFile(file, bytes, (temporary) => {
       const verified = withAccess(
         doc.access && { ...doc.access, file: path.resolve(temporary) },
         () => load(temporary),
       );
-      project(verified);
+      const metadata = project(verified);
       if (options.strict) {
         const errors = deliveryIssues(verified);
         if (errors.length)
           throw new Error(errors.map((issue) => issue.message).join("\n"));
       }
-      return verified.revision;
+      return metadata;
     }, {
       overwrite: options.overwrite,
       expectedRevision: doc.source === path.resolve(file) ? doc.revision : undefined,
     });
+    doc.revision = verifiedProject.revision;
     if (!doc.access && doc.source === path.resolve(file)) doc.zip = loadContainer(file, doc.revision).zip;
+    return verifiedProject;
   } finally {
     output?.fill(0);
   }
@@ -921,6 +925,7 @@ function uniqueName(
   directory: string,
   filename: string,
   except?: string,
+  formatDuplicate = (stem: string, sequence: number) => `${stem}-${sequence + 1}`,
 ) {
   filename = filename.normalize("NFC");
   const resourceNames = directory.startsWith("resources/") ? resourceNameIndex(doc.zip) : null;
@@ -937,11 +942,11 @@ function uniqueName(
   const extension = path.posix.extname(filename),
     stem = filename.slice(0, filename.length - extension.length);
   for (
-    let index = 2;
+    let index = 1;
     (resourceNames?.has(candidate.toLowerCase()) || doc.zip.getEntry(candidate)) && candidate !== except;
     index++
   )
-    candidate = `${directory}/${stem}-${index}${extension}`;
+    candidate = `${directory}/${formatDuplicate(stem, index)}${extension}`;
   validatePath(candidate);
   return candidate;
 }
@@ -1083,6 +1088,7 @@ export function addMdkEntry(
   afterId?: string,
   revision?: string,
   title?: string,
+  formatDuplicate?: (stem: string, sequence: number) => string,
 ) {
   const doc = load(file, revision),
     control = contents(doc);
@@ -1096,6 +1102,8 @@ export function addMdkEntry(
     doc,
     "markdown",
     filename.endsWith(".md") ? filename : `${filename}.md`,
+    undefined,
+    formatDuplicate,
   );
   const next =
     control.entries.reduce((max, entry) => {
@@ -1250,18 +1258,22 @@ export function reorderMdkEntries(
     )
   )
     throw new Error(t("目录更新格式无效。"));
-  const doc = load(file),
-    control = contents(doc);
+  const doc = load(file);
+  updatePositions(doc, updates);
+  assertEditable(doc);
+  return commit(file, doc);
+}
+
+function updatePositions(doc: Document, updates: EntryPositionUpdate[]) {
+  const control = contents(doc);
+  const byId = new Map(control.entries.map((entry) => [entry.id, entry]));
   for (const update of updates) {
-    const entry = control.entries.find((e) => e.id === update.id);
+    const entry = byId.get(update.id);
     if (!entry) throw new Error(t("目录项不存在：{0}", update.id));
     entry.position = update.position;
   }
   control.entries.sort((a, b) => comparePosition(a.position, b.position));
   putContents(doc, control);
-  assertEditable(doc);
-  commit(file, doc);
-  return project(doc);
 }
 export function splitMdkEntry(file: string, id: string) {
   const doc = load(file),
@@ -2056,6 +2068,7 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
       continue;
     }
     onText?.(entry.entryName, source);
+    const problems = new Map<Token, ValidationIssue[]>();
     const walk = (tokens: Token[]) => {
       for (const token of tokens) {
         const url =
@@ -2064,12 +2077,19 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
             : token.type === "link_open"
               ? token.attrGet("href")
               : null;
-        if (url !== null) check(entry.entryName, url, token.type === "image");
+        if (url !== null) {
+          const before = issues.length;
+          check(entry.entryName, url, token.type === "image");
+          if (issues.length > before) problems.set(token, issues.slice(before));
+        }
         if (token.children) walk(token.children);
       }
     };
-    if (source.includes("[") || source.includes("<"))
-      walk(markdownParser.parse(source, {}));
+    if (source.includes("[") || source.includes("<")) {
+      const tokens = markdownParser.parse(source, {});
+      walk(tokens);
+      locateMarkdownIssues(entry.entryName, source, tokens, problems, markdownParser.normalizeLink);
+    }
   }
   for (const name of files)
     if (name.startsWith("resources/") && !used.has(name))
@@ -2092,17 +2112,19 @@ function diagnostics(doc: Document, onText?: (path: string, source: string) => v
       .filter((entry) => !entry.isDirectory)
       .map((entry) => [entry.entryName, entry]),
   );
-  for (const entry of control.documents ?? [])
-    if (!files.has(entry.path))
-      issues.push({
-        scope: "content",
-        severity: "error",
-        code: "mdk.content.missing",
-        path: entry.path,
-        message: t(
-          "目录指向的文稿缺失；允许保存未完成工程，交付前需恢复文件或删除条目。",
-        ),
-      });
+  let outlineLocations: ReturnType<typeof tomlFieldLocations> | undefined;
+  for (const [index, entry] of (control.documents ?? []).entries()) {
+    if (files.has(entry.path)) continue;
+    outlineLocations ??= tomlFieldLocations("contents.toml", readText(doc, "contents.toml"));
+    issues.push({
+      scope: "content",
+      severity: "error",
+      code: "mdk.content.missing",
+      path: entry.path,
+      location: outlineLocations.get(`documents.${index}.path`) ?? outlineLocations.get("documents"),
+      message: t("目录指向的文稿缺失；允许保存未完成工程，交付前需恢复文件或删除条目。"),
+    });
+  }
   for (const field of header.required)
     issues.push({
       scope: "core",
@@ -2448,17 +2470,14 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
       readText(doc, internalPath);
     put(doc, internalPath, content);
   }
-  if (snapshot.positions) {
+  if (snapshot.positions || snapshot.outline) {
     if (texts.some((text) => text.path === "contents.toml"))
       throw new Error(t("目录源码与可视化目录存在冲突，不能相互覆盖。"));
-    const control = contents(doc);
-    for (const update of snapshot.positions) {
-      const entry = control.entries.find((e) => e.id === update.id);
-      if (!entry) throw new Error(t("目录项不存在。"));
-      entry.position = update.position;
-    }
-    control.entries.sort((a, b) => comparePosition(a.position, b.position));
-    putContents(doc, control);
+    if (snapshot.positions && snapshot.outline)
+      throw new Error(t("目录更新格式无效。"));
+    if (snapshot.outline)
+      put(doc, "contents.toml", stringify(updateOutlineNodes(coreTable(doc, "contents.toml"), snapshot.outline)));
+    else updatePositions(doc, snapshot.positions!);
   }
   if (snapshot.settings) {
     if (texts.some((text) => text.path === "settings.toml"))
@@ -2472,8 +2491,7 @@ export function saveMdkSnapshot(
 ): MdkProject {
   const doc = load(file);
   applySnapshot(doc, snapshot);
-  commit(file, doc);
-  return project(doc);
+  return commit(file, doc);
 }
 
 export function prepareMdkAccessSnapshot(
@@ -2486,7 +2504,7 @@ export function prepareMdkAccessSnapshot(
   const doc: Document = { mode: "00", zip: readArchive(bytes), revision };
   doc.mode = manifest(doc).mode;
   applySnapshot(doc, snapshot);
-  const changed = snapshot.text || snapshot.texts?.length || snapshot.positions || snapshot.settings;
+  const changed = snapshot.text || snapshot.texts?.length || snapshot.positions || snapshot.outline || snapshot.settings;
   const metadata = changed ? undefined : project(doc);
   if (metadata) return { bytes, project: metadata };
   const output = serializeProtected(orderedMdk(doc));
@@ -2575,7 +2593,7 @@ export function copyMdkDraft(
 }
 export function insertMdkResources(
   file: string,
-  sources: InsertionSource[],
+  sources: InsertionSource[] | { archivePath: string },
   insertion: ResourceInsertion,
 ): ResourceInsertionResult {
   const doc = load(file);
@@ -2595,16 +2613,28 @@ export function insertMdkResources(
     insertion.text.content.split(insertion.marker).length !== 2
   )
     throw new Error(t("资源插入位置无效。"));
-  const assets = inspectMdkInsertionAssets(sources);
-  const resources: ResourceFile[] = assets.map((asset) => {
-    const name = uniqueName(doc, "resources/" + asset.kind, asset.name);
-    doc.zip.set(asset.entry.renamed(name));
-    return { path: name, kind: asset.kind, bytes: asset.entry.header.size };
-  });
-  const markdown = resources
-    .map((resource, index) => {
+  let references: { name: string; resource: ResourceFile }[];
+  if (Array.isArray(sources)) {
+    references = inspectMdkInsertionAssets(sources).map(({ entry, name, kind }) => {
+      const path = uniqueName(doc, "resources/" + kind, name);
+      doc.zip.set(entry.renamed(path));
+      return { name, resource: { path, kind, bytes: entry.header.size } };
+    });
+  } else {
+    const { archivePath } = sources;
+    resourcePath(archivePath);
+    const entry = doc.zip.getEntry(archivePath);
+    if (!entry || entry.isDirectory || !archivePath.startsWith("resources/"))
+      throw new Error(t("资源不存在或是目录。"));
+    references = [{
+      name: path.posix.basename(archivePath),
+      resource: { path: archivePath, kind: classifyResource(entry), bytes: entry.header.size },
+    }];
+  }
+  const markdown = references
+    .map(({ name, resource }) => {
       const target = relativeReference(insertion.text.path, resource.path);
-      const label = assets[index].name.replace(
+      const label = name.replace(
         /[\\[\]]/g,
         (char) => "\\" + char,
       );
@@ -2627,7 +2657,7 @@ export function insertMdkResources(
     text: { path: insertion.text.path, content },
   });
   commit(file, doc);
-  return { project: project(doc), content, resources };
+  return { project: project(doc), content, resources: references.map(({ resource }) => resource) };
 }
 export function readMdkReadingUnits(file: string) {
   const doc = load(file);

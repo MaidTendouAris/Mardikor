@@ -29,10 +29,8 @@ import "monaco-editor/languages/features/json/register.js";
 import { language as iniLanguage } from "monaco-editor/languages/definitions/ini/ini.js";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker&inline";
 import JsonWorker from "monaco-editor/languages/features/json/json.worker?worker&inline";
-import { parseToml, validateSourceText } from "../../shared/schema";
-import { inspectOutline } from "../../shared/mdk-v2";
-import { inspectV2Settings } from "../../shared/settings-v2";
-import type { ProjectFile } from "../../shared/mdk";
+import { sourceIssue } from "../../shared/source-diagnostics";
+import type { ProjectFile, SourceLocation } from "../../shared/mdk";
 import type { ResolvedAppTheme } from "../../shared/desktop";
 
 (
@@ -224,6 +222,14 @@ function readModel(model: monaco.editor.ITextModel) {
   modelText.set(model, { version, value });
   return value;
 }
+// Monaco keeps a leading BOM in the model metadata, outside its visible columns.
+function diagnosticRange(model: monaco.editor.ITextModel, location: SourceLocation) {
+  const shift = location.line === 1 && readModel(model).startsWith("\uFEFF") ? 1 : 0;
+  return model.validateRange(new monaco.Range(
+    location.line, Math.max(1, location.column - shift),
+    location.line, Math.max(1, location.endColumn - shift),
+  ));
+}
 export const SourceEditor = forwardRef<
   SourceEditorHandle,
   {
@@ -241,6 +247,7 @@ export const SourceEditor = forwardRef<
     onScroll?: (ratio: number, firstLine: number) => void;
     onViewportReady?: () => void;
     reveal?: { path: string; line: number; key: number };
+    diagnostic?: SourceLocation;
     findReveal?: SearchHit;
     findMatches?: FindMatches;
     modelPool?: SourceModelPool;
@@ -261,6 +268,7 @@ export const SourceEditor = forwardRef<
     onScroll,
     onViewportReady,
     reveal,
+    diagnostic,
     findReveal,
     findMatches,
     modelPool,
@@ -483,39 +491,6 @@ export const SourceEditor = forwardRef<
     path,
     mdkV2Mode,
   };
-  const diagnostics = (model: monaco.editor.ITextModel) => {
-    const source = callbacks.current;
-    try {
-      const text = readModel(model);
-      if (source.mdkV2Mode && ["contents.toml", "settings.toml"].includes(source.path)) {
-        if (text.startsWith("\uFEFF")) throw new Error(t("MDK v2 控制文件必须使用无 BOM 的 UTF-8。"));
-        const raw = parseToml(text);
-        if (source.path === "contents.toml") inspectOutline(raw);
-        else {
-          const problems = inspectV2Settings(raw, source.mdkV2Mode).problems;
-          if (problems[0]) throw new Error(problems[0].message);
-        }
-      } else validateSourceText(source.path, text);
-      monaco.editor.setModelMarkers(model, "mdk", []);
-    } catch (error) {
-      const issue = error as {
-        message: string;
-        line?: number;
-        column?: number;
-      };
-      const line = Math.min(model.getLineCount(), Math.max(1, issue.line ?? 1));
-      monaco.editor.setModelMarkers(model, "mdk", [
-        {
-          severity: monaco.MarkerSeverity.Error,
-          message: issue.message,
-          startLineNumber: line,
-          endLineNumber: line,
-          startColumn: issue.column ?? 1,
-          endColumn: model.getLineMaxColumn(line),
-        },
-      ]);
-    }
-  };
   useEffect(() => {
     const editor = monaco.editor.create(element.current!, {
       model: null,
@@ -577,7 +552,6 @@ export const SourceEditor = forwardRef<
       const model = editor.getModel();
       if (!model || movingSection.has(model)) return;
       callbacks.current.onChange(readModel(model));
-      diagnostics(model);
     });
     const cursor = editor.onDidChangeCursorPosition((e) =>
       callbacks.current.onPosition(e.position.lineNumber, e.position.column),
@@ -662,7 +636,14 @@ export const SourceEditor = forwardRef<
         updating.current = false;
       }
     }
-    if (model) diagnostics(model);
+    if (model) {
+      const issue = sourceIssue(path, value, mdkV2Mode);
+      const location = issue?.location;
+      monaco.editor.setModelMarkers(model, "mdk", issue && location ? [{
+        severity: monaco.MarkerSeverity.Error, message: issue.message,
+        ...diagnosticRange(model, location),
+      }] : []);
+    }
   }, [path, value, mdkV2Mode]);
   useEffect(() => {
     const editor = instance.current;
@@ -786,6 +767,26 @@ export const SourceEditor = forwardRef<
       if (editor.getModel()) marks.clear();
     };
   }, [findReveal, path, value]);
+  useEffect(() => {
+    const editor = instance.current;
+    const model = editor?.getModel();
+    if (!editor || !model || !diagnostic || diagnostic.path !== path) return;
+    const range = diagnosticRange(model, diagnostic);
+    const marks = editor.createDecorationsCollection([
+      { range, options: { isWholeLine: true, className: "diagnostic-line", linesDecorationsClassName: "diagnostic-gutter" } },
+      { range, options: { inlineClassName: "diagnostic-range" } },
+    ]);
+    const frame = requestAnimationFrame(() => {
+      editor.layout();
+      editor.setPosition(range.getStartPosition());
+      editor.revealRangeInCenter(range);
+      editor.focus();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (editor.getModel()) marks.clear();
+    };
+  }, [diagnostic, path]);
   useEffect(() => {
     if (readOnly) setPalette(false);
   }, [readOnly, path]);

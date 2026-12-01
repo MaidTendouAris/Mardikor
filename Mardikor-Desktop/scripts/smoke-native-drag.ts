@@ -16,6 +16,7 @@ new AppState(userData).preferences({
   autosave: false,
   autosaveInterval: 30,
   directorySyncThreshold: 200,
+  language: "zh-CN",
 });
 const file = path.join(root, `native-drag-${Date.now()}.mdk`),
   second = path.join(root, `second-${Date.now()}.mdk`);
@@ -65,7 +66,7 @@ try {
   await expect(page.locator(".document-title")).toContainText(
     "markdown/001.md",
   );
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await page.evaluate(() => {
     const input = document.createElement("input");
     input.type = "file";
@@ -205,7 +206,7 @@ try {
     )
     .toBe("1.1");
   await page.locator('.project-tree-row[data-path="markdown/001.md"]').click();
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await page
     .getByRole("button", { name: "向右拆分编辑器", exact: true })
     .click();
@@ -227,6 +228,47 @@ try {
   ).toHaveCount(2);
   await page.getByRole("tab", { name: "整体目录", exact: true }).click();
   await healthy();
+  const packagedBefore = mdk.openMdkProject(file).files.filter(({ kind }) => kind === "resource");
+  for (const resource of [
+    "resources/image/拖入图片.png",
+    "resources/audio/拖入录音.m4a",
+    "resources/video/拖入视频.mov",
+    "resources/other/unsupported.exe",
+  ]) {
+    const filter = page.getByRole("textbox", { name: "搜索工程目录" });
+    await filter.fill(resource.split("/").at(-1)!);
+    const row = page.locator(`.project-tree-row[data-path="${resource}"]`);
+    await expect(row).toHaveAttribute("draggable", "true");
+    const target = page.locator(".editor-group-slot").nth(1).locator(".document-body p")
+      .filter({ hasText: "正文段落。" });
+    await target.scrollIntoViewIfNeeded();
+    const bounds = await target.boundingBox();
+    if (!bounds) throw new Error("The resource drop target is not visible.");
+    await row.hover();
+    await page.mouse.down();
+    try {
+      const x = bounds.x + 30, y = bounds.y + bounds.height * 0.75;
+      await page.mouse.move(x, y, { steps: 16 });
+      await page.mouse.move(x + 1, y);
+      const line = page.locator(".resource-drop-line");
+      await expect(line).toBeVisible();
+      const lineBounds = await line.boundingBox();
+      expect(Math.abs(lineBounds!.y - (bounds.y + bounds.height))).toBeLessThanOrEqual(3);
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(page.locator(".resource-drop-line")).toHaveCount(0);
+    const reference = resource.split("/").map(encodeURIComponent).join("/");
+    const imageMarkup = resource.startsWith("resources/image/") ? "!" : "";
+    await expect.poll(() => {
+      const content = mdk.readMdkTextFile(file, "markdown/001.md").content;
+      const after = content.slice(content.indexOf("正文段落。"), content.indexOf("## 下一节"));
+      return [...after.matchAll(/(!?)\[[^\]]*\]\(<?([^)>]+)>?\)/g)]
+        .filter((match) => match[1] === imageMarkup && match[2] === `../${reference}`).length;
+    }).toBe(2);
+    await filter.clear();
+  }
+  expect(mdk.openMdkProject(file).files.filter(({ kind }) => kind === "resource")).toEqual(packagedBefore);
   await page.getByRole("tab", { name: "文稿目录", exact: true }).click();
   await app.evaluate(({ dialog }, second) => {
     dialog.showOpenDialog = async () => ({
@@ -270,8 +312,31 @@ try {
   ).toBe(true);
   expect(mdk.validateMdk(second).valid).toBe(true);
   await healthy();
+  const addDocument = page.getByRole("button", { name: "新建文稿", exact: true });
+  for (const [input, suggested, filename] of [
+    [undefined, "新建文档", "新建文档.md"],
+    ["新建文档.MD", "新建文档（1）", "新建文档（1）.md"],
+    ["自定义.txt", "新建文档（2）", "自定义.txt.md"],
+  ] as const) {
+    await addDocument.click();
+    const field = page.getByRole("textbox", { name: "新建文稿", exact: true });
+    await expect(field).toHaveValue(suggested);
+    if (input) await field.fill(input);
+    await page.getByRole("button", { name: "创建文稿", exact: true }).click();
+    await expect(page.locator(".document-title")).toContainText(`markdown/${filename}`);
+    expect(mdk.openMdkProject(second).contents.entries.some(({ path }) => path === `markdown/${filename}`)).toBe(true);
+  }
+  await page.locator('.project-tree-row[data-path="markdown/新建文档.md"]').click({ button: "right" });
+  await page.getByRole("menuitem", { name: "新建子文稿", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "新建文稿", exact: true })).toHaveValue("新建文档（2）");
+  await page.getByRole("button", { name: "创建文稿", exact: true }).click();
+  await expect(page.locator(".document-title")).toContainText("markdown/新建文档（2）.md");
+  const entries = mdk.openMdkProject(second).contents.entries;
+  const parent = entries.find(({ path }) => path === "markdown/新建文档.md");
+  const child = entries.find(({ path }) => path === "markdown/新建文档（2）.md");
+  expect(child?.position).toBe(`${parent?.position}.1`);
   console.log(
-    "Mixed media drops, catch-all attachments, tree dragging, split insertion and project replacement passed.",
+    "External and packaged resource drops, tree dragging, split insertion, project replacement and document naming passed.",
   );
 } catch (error) {
   if (page && !executablePath)

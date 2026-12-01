@@ -6,7 +6,7 @@ import {
 import fs from "node:fs/promises";
 import path from "node:path";
 import { AppState } from "../electron/state";
-import { createMdkProject, saveMdkTextFile } from "../electron/mdk";
+import { createMdkProject, openMdkProject, saveMdkTextFile } from "../electron/mdk";
 import type { AppLocale, LanguagePreference } from "../shared/i18n";
 import { selectOption } from "./select-option.mjs";
 
@@ -44,6 +44,7 @@ async function check(
   app: ElectronApplication,
   locale: AppLocale,
   saved: LanguagePreference,
+  documentNames: readonly string[],
   next?: LanguagePreference,
 ) {
   const page = await app.firstWindow();
@@ -56,6 +57,9 @@ async function check(
   await expect(
     page.getByRole("tab", { name: en ? "Preview" : "预览", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
+  await expect(
+    page.getByRole("tab", { name: en ? "Edit" : "编辑", exact: true }),
+  ).toBeEnabled();
   await expect(page.locator(".preview-body")).toContainText("Broken link");
   await page
     .getByRole("tab", { name: en ? "Source" : "源码", exact: true })
@@ -113,6 +117,11 @@ async function check(
     exact: true,
   });
   await expect(language).toHaveAttribute("data-value", saved);
+  await page.getByRole("button", { name: en ? "Configure Shortcuts" : "配置快捷键", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: en ? "Text and Headings" : "文本与标题", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: en ? "Back to Settings" : "返回应用设置", exact: true }).click();
   if (en) {
     await page.getByText("Command-Line Guide", { exact: true }).click();
     await expect(
@@ -153,21 +162,33 @@ async function check(
     });
   });
   expect(clipped).toBe(false);
+  await page.getByRole("button", { name: en ? "Back to document" : "返回文稿", exact: true }).click();
+  const newDocument = en ? "New Document" : "新建文稿";
+  for (const name of documentNames) {
+    await page.getByRole("button", { name: newDocument, exact: true }).click();
+    await expect(page.getByRole("textbox", { name: newDocument, exact: true })).toHaveValue(name);
+    await page.getByRole("button", { name: en ? "Create Document" : "创建文稿", exact: true }).click();
+    await expect(page.locator(".document-title")).toHaveAttribute("title", `markdown/${name}.md`);
+  }
 }
 
-for (const [system, locale, saved, next] of [
-  ["fr-FR", "en", "system", "zh-CN"],
-  ["fr-FR", "zh-CN", "zh-CN", "en"],
-  ["zh-CN", "en", "en", "system"],
-  ["zh-Hans-SG", "zh-CN", "system", undefined],
-] as const) {
+const launches = [
+  ["fr-FR", "en", "system", ["New Document", "New Document (1)"], "zh-CN"],
+  ["fr-FR", "zh-CN", "zh-CN", ["新建文档", "新建文档（1）"], "en"],
+  ["zh-CN", "en", "en", ["New Document (2)"], "system"],
+  ["zh-Hans-SG", "zh-CN", "system", ["新建文档（2）"], undefined],
+] as const;
+for (const [system, locale, saved, names, next] of launches) {
   const app = await launch(system);
   try {
-    await check(app, locale, saved, next);
+    await check(app, locale, saved, names, next);
   } finally {
     await app.close();
   }
 }
+const paths = openMdkProject(file).files.map(({ path }) => path);
+for (const [, , , names] of launches)
+  for (const name of names) expect(paths).toContain(`markdown/${name}.md`);
 console.log(
-  "System fallback, explicit preferences, restart, Monaco, dialog filters, worker diagnostics and the built-in guide passed in both locales.",
+  "Language preferences, restart, localized document names and numbering, Monaco, dialog filters, diagnostics and the built-in guide passed.",
 );

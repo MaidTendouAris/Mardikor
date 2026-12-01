@@ -176,26 +176,34 @@ function properties(
   table: string,
   fields: readonly FieldRule[],
   inherit?: string,
+  explicitOnly = false,
 ) {
+  const readValue = explicitOnly
+    ? (path: string) => settings.v2?.values[path]
+    : (path: string) => v2StyleValue(settings, path);
   const style: Record<string, string> = {};
   for (const [field, prop, unit] of fields) {
     const value =
       settings.v2?.values[table + "." + field] ??
-      (inherit ? v2StyleValue(settings, inherit + "." + field) : undefined) ??
-      v2StyleValue(settings, table + "." + field);
+      (inherit ? readValue(inherit + "." + field) : undefined) ??
+      readValue(table + "." + field);
     if (value === undefined) continue;
+    if (unit === "scale") {
+      style[prop] = explicitOnly
+        ? `calc(var(--markdown-body-size) * ${value})`
+        : Number(value) * settings.appearance.font_size + "px";
+      continue;
+    }
     style[prop] =
-      unit === "scale"
-        ? Number(value) * settings.appearance.font_size + "px"
-        : prop === "font-synthesis" && value === "weight-style"
-          ? "weight style"
-          : prop === "break-after"
-            ? value
-              ? "avoid-page"
-              : "auto"
-            : prop === "background-color" && value === "none"
-              ? "transparent"
-              : String(value) + (unit ?? "");
+      prop === "font-synthesis" && value === "weight-style"
+        ? "weight style"
+        : prop === "break-after"
+          ? value
+            ? "avoid-page"
+            : "auto"
+          : prop === "background-color" && value === "none"
+            ? "transparent"
+            : String(value) + (unit ?? "");
   }
   return style;
 }
@@ -203,6 +211,10 @@ export const styleDeclarations = (style: Record<string, string>) =>
   Object.entries(style)
     .map(([property, value]) => property + ":" + value)
     .join(";");
+
+export function clientHeadingTypography(settings: MdkSettings, level: number) {
+  return properties(settings, `headings.h${level}`, headings, "headings", true);
+}
 
 export function bodyTypography(settings: MdkSettings) {
   if (!settings.v2) return {};
@@ -254,13 +266,12 @@ export function applyV2Typography(
     let style: Record<string, string> = {};
     switch (token.type) {
       case "heading_open":
-        style = properties(
-          settings,
-          "headings." + token.tag,
-          headings,
-          "headings",
-        );
-        style.color ??= settings.colors.text;
+        if (publishing) {
+          style = properties(settings, "headings." + token.tag, headings, "headings");
+          style.color ??= settings.colors.text;
+        } else {
+          style = clientHeadingTypography(settings, Number(token.tag.slice(1)));
+        }
         previousHeading = token.level === 0;
         break;
       case "paragraph_open":

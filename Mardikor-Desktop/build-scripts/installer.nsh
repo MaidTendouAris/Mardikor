@@ -51,40 +51,7 @@ LangString NewMdkProject 2052 "MDK 工程"
   !insertmacro ReadMarkdownAssociation
 !macroend
 
-!macro customPageAfterChangeDir
-  Page custom MarkdownAssociationPage MarkdownAssociationLeave
-
-  Function MarkdownAssociationPage
-    ${If} ${isUpdated}
-      Abort
-    ${EndIf}
-    ${If} $MarkdownAssociationScope != $installMode
-      !insertmacro ReadMarkdownAssociation
-    ${EndIf}
-    !insertmacro MUI_HEADER_TEXT "文件关联" "选择需要使用 Mardikor 打开的文件类型。"
-    nsDialogs::Create 1018
-    Pop $0
-    ${If} $0 == error
-      Abort
-    ${EndIf}
-    ${NSD_CreateLabel} 0 0 100% 28u ".mdk 工程文件将自动与 Mardikor 关联。"
-    Pop $0
-    ${NSD_CreateCheckbox} 0 36u 100% 16u "将 .md（Markdown）文件与 Mardikor 关联"
-    Pop $MarkdownCheckbox
-    ${If} $MarkdownAssociation == 1
-      ${NSD_Check} $MarkdownCheckbox
-    ${Else}
-      ${NSD_Uncheck} $MarkdownCheckbox
-    ${EndIf}
-    ${NSD_CreateLabel} 0 62u 100% 36u "首次安装默认勾选。取消勾选可保留现有 Markdown 打开方式。"
-    Pop $0
-    nsDialogs::Show
-  FunctionEnd
-
-  Function MarkdownAssociationLeave
-    ${NSD_GetState} $MarkdownCheckbox $MarkdownAssociation
-  FunctionEnd
-!macroend
+!include "${PROJECT_DIR}\build-scripts\installer-ui.nsh"
 
 !macro RemoveMarkdownAssociation
   ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.md" ""
@@ -114,7 +81,7 @@ LangString NewMdkProject 2052 "MDK 工程"
   Pop $1
   ${If} $0 != "0"
     DetailPrint "CLI PATH registration failed: $1"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "无法注册 mardikor 命令。可在安装目录的 bin 文件夹直接运行 mardikor.exe。$\r$\n$1" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(SetupPathWarning)$\r$\n$1" /SD IDOK
   ${EndIf}
   ${If} $MarkdownAssociation == 1
     ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.md" ""

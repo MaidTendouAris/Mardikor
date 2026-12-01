@@ -8,12 +8,13 @@ import MarkdownIt from 'markdown-it';
 import AdmZip from 'adm-zip';
 import { crc32 } from 'node:zlib';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
-const examples = path.join(root, 'docs/examples/v2');
-const output = path.join(root, '.test-artifacts/mdk-v2-examples');
+const desktopRoot = fileURLToPath(new URL('../', import.meta.url));
+const docsRoot = path.resolve(desktopRoot, '../docs');
+const examples = path.join(docsRoot, 'examples/v2');
+const output = path.join(desktopRoot, '.test-artifacts/mdk-v2-examples');
 const read = file => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-const spec = read(path.join(root, 'docs/MDK Format Specification v2.md'));
-const reference = read(path.join(root, 'docs/MDK v2 Settings Reference.md'));
+const spec = read(path.join(docsRoot, 'MDK Format Specification v2.md'));
+const reference = read(path.join(docsRoot, 'MDK v2 Settings Reference.md'));
 const mime = Buffer.from('application/vnd.mardikor.mdk+zip');
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 // oxlint-disable-next-line eslint/no-control-regex -- Format validation explicitly rejects C0 and C1 controls.
@@ -270,13 +271,13 @@ for (const [name, expectation] of Object.entries(expected)) {
 }
 assert(fs.readFileSync(path.join(examples, 'book/resources/cover.svg')).equals(fs.readFileSync(path.join(examples, 'comic/resources/scene.svg'))));
 
-const docs = ['docs/MDK Format Specification v2.md', 'docs/MDK v2 Settings Reference.md', 'docs/examples/v2/README.md', 'docs/MDK v2 Finalization.md', 'docs/MDK Protection and MDKE Proposal.md'];
+const docs = ['MDK Format Specification v2.md', 'MDK v2 Settings Reference.md', 'examples/v2/README.md', 'MDK v2 Finalization.md', 'MDK Protection and MDKE Proposal.md'];
 assert(read(path.join(examples, 'README.md')).startsWith('# MDK v2 定稿版工程示例'));
-for (const file of docs) walkTokens(markdown.parse(read(path.join(root, file)), {}), token => {
+for (const file of docs) walkTokens(markdown.parse(read(path.join(docsRoot, file)), {}), token => {
   if (token.type !== 'link_open') return;
   const target = token.attrGet('href');
   if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('#')) return;
-  const absolute = path.resolve(root, path.dirname(file), decodeURIComponent(target.split('#')[0]));
+  const absolute = path.resolve(docsRoot, path.dirname(file), decodeURIComponent(target.split('#')[0]));
   assert(fs.existsSync(absolute), `Broken local documentation link: ${file} -> ${target}`);
   report.localDocLinks++;
 });

@@ -7,7 +7,7 @@ build-output/
 dist-electron/
 .migration-backup/
 .test-artifacts/
-/Mardikor-Desktop/docs/test-report/
+/docs/test-report/
 /Mardikor-Android/
 
 *.log

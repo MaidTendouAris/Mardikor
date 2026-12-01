@@ -1,7 +1,18 @@
 import { t } from "../shared/i18n";
 import AdmZip from "adm-zip";
+import { createHash } from "node:crypto";
 import type { FileSnapshot } from "./archive-io";
-import { FileRegion, StoreArchive, StoreEntry, archiveLimit, classicSize, exactSize, hashFile, readAt } from "./archive-io";
+import {
+  BUFFERED_ENTRY_LIMIT,
+  FileRegion,
+  StoreArchive,
+  StoreEntry,
+  archiveLimit,
+  classicSize,
+  exactSize,
+  hashFile,
+  readAt,
+} from "./archive-io";
 import { displayArchivePath, validatePath } from "../shared/schema";
 import { MAX_MANIFEST_BYTES, MdkValidationError } from "../shared/mdk-v2";
 import { archiveCheckpoint } from "./archive-operation";
@@ -329,7 +340,7 @@ const verified = new Map<string, VerifiedArchive>();
 export function readArchiveFile(file: FileSnapshot) {
   let value = verified.get(file.path);
   if (value?.key !== file.key) {
-    const { entries, comment } = file.withFile((fd) => {
+    const { entries, comment, revision } = file.withFile((fd) => {
       // Cache small record reads without keeping the container or its directory in memory twice.
       const pages: { base: number; data: Buffer }[] = [];
       const subarray = (start: number, end = file.size) => {
@@ -352,10 +363,31 @@ export function readArchiveFile(file: FileSnapshot) {
         readUInt32LE: (at = 0) => subarray(at, at + 4).readUInt32LE(),
         readBigUInt64LE: (at = 0) => subarray(at, at + 8).readBigUInt64LE(),
       }, (offset, size) => new FileRegion(file, offset, size));
-      for (const entry of index.entries) entry.copyTo(undefined, fd);
-      return index;
+      if (file.size <= BUFFERED_ENTRY_LIMIT) {
+        for (const entry of index.entries) entry.copyTo(undefined, fd);
+        return { ...index, revision: undefined };
+      }
+      // The entries are in physical order. Feed their data to SHA-256 during
+      // CRC verification and hash every intervening ZIP record as well.
+      const hash = createHash("sha256");
+      const hashChunk = (chunk: Buffer) => {
+        hash.update(chunk);
+      };
+      let offset = 0;
+      const hashThrough = (end: number) => {
+        if (end > offset)
+          new FileRegion(file, offset, end - offset).visit(hashChunk, fd);
+      };
+      for (const entry of index.entries) {
+        const region = entry.data as FileRegion;
+        hashThrough(region.offset);
+        entry.copyTo(undefined, fd, hashChunk);
+        offset = region.offset + region.size;
+      }
+      hashThrough(file.size);
+      return { ...index, revision: hash.digest("hex") };
     });
-    value = { entries, comment, key: file.key, revision: hashFile(file) };
+    value = { entries, comment, key: file.key, revision: revision ?? hashFile(file) };
     verified.delete(file.path);
     const indexBytes = entries.reduce((size, entry) => size + entry.entryName.length * 2 + entry.comment.length, comment.length);
     if (entries.length < 10_000 && indexBytes < 2 * 1024 * 1024) {

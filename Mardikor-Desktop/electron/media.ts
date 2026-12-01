@@ -44,6 +44,13 @@ export function detectMediaType(data: Buffer): string | undefined {
   return undefined;
 }
 
+export function fontDataUrl(name: string, bytes: Buffer) {
+  const format = insertionFormat(name);
+  if (format?.kind !== "font" || format.mime !== detectMediaType(bytes))
+    throw new Error(t("字体文件格式无效。"));
+  return `data:${format.mime};base64,${bytes.toString("base64")}`;
+}
+
 const expected: Record<string, string> = {
   png: "image/png",
   jpg: "image/jpeg",

@@ -15,6 +15,8 @@ import type { EditorState } from "@tiptap/pm/state";
 import { isHistoryTransaction } from "@tiptap/pm/history";
 import { editorExtensions } from "../services/rich-markdown";
 import { chapterHeadingNumberer } from "../../shared/heading-numbering";
+import type { MdkSettings } from "../../shared/mdk";
+import { clientHeadingTypography, styleDeclarations } from "../../shared/v2-typography";
 import type { DocumentPages, EditPageWindow } from "../services/document-pages";
 import { richSectionHistory } from "../services/rich-section-history";
 import {
@@ -60,6 +62,7 @@ export function richWindowPages({
 
 export function RichEditor({
   content,
+  settings,
   revision,
   editable,
   onChange,
@@ -75,6 +78,7 @@ export function RichEditor({
   sectionRef,
 }: {
   content: string;
+  settings: MdkSettings;
   revision: number;
   editable: boolean;
   onChange: (value: string) => string | void;
@@ -272,35 +276,44 @@ export function RichEditor({
   }, [editor]);
   useEffect(() => {
     if (!editor) return;
+    const headingStyles = settings.v2
+      ? Array.from({ length: 6 }, (_, level) =>
+          styleDeclarations(clientHeadingTypography(settings, level + 1)),
+        )
+      : [];
     let previous: ProseMirrorNode | undefined;
     let decorations = DecorationSet.empty;
     editor.setOptions({
       editorProps: {
         ...editor.options.editorProps,
-        decorations: chapterPosition
+        decorations: chapterPosition || headingStyles.some(Boolean)
           ? ({ doc }) => {
               if (doc === previous) return decorations;
               previous = doc;
-              const number = chapterHeadingNumberer(
-                chapterPosition,
-                reservedSections,
-              );
-              for (const level of priorHeadingLevels ?? []) number(level);
+              const number = chapterPosition
+                ? chapterHeadingNumberer(chapterPosition, reservedSections)
+                : undefined;
+              for (const level of priorHeadingLevels ?? []) number?.(level);
               const headings: Decoration[] = [];
               doc.descendants((node, position) => {
-                if (node.type.name === "heading")
-                  headings.push(
-                    Decoration.node(position, position + node.nodeSize, {
-                      "data-heading-number": number(node.attrs.level),
-                    }),
-                  );
+                if (node.type.name !== "heading") return !node.isTextblock;
+                const headingNumber = number?.(node.attrs.level);
+                const style = headingStyles[node.attrs.level - 1];
+                if (headingNumber !== undefined || style) {
+                  const attributes: Record<string, string> = {};
+                  if (headingNumber !== undefined)
+                    attributes["data-heading-number"] = headingNumber;
+                  if (style) attributes.style = style;
+                  headings.push(Decoration.node(position, position + node.nodeSize, attributes));
+                }
+                return false;
               });
               return (decorations = DecorationSet.create(doc, headings));
             }
           : undefined,
       },
     });
-  }, [editor, chapterPosition, reservedSections, priorHeadingLevels]);
+  }, [editor, settings, chapterPosition, reservedSections, priorHeadingLevels]);
   useEffect(() => {
     if (editor) {
       editor.setEditable(editable, false);

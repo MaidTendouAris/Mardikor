@@ -1,5 +1,7 @@
 import { appLocale, t } from "../shared/i18n";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -8,7 +10,6 @@ import {
 } from "react";
 import {
   BookOpen,
-  Check,
   ChevronRight,
   FileInput,
   FilePlus2,
@@ -20,12 +21,14 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { desktop, desktopErrorMessage } from "./services/desktop";
+import { desktop } from "./services/desktop";
+import { MessageCenter } from "./components/MessageCenter";
+import { clearHistory, notify } from "./services/messages";
 import { Modal, type ModalRequest } from "./components/Modal";
 import { DocumentIcon } from "./components/DocumentIcon";
 import appIcon from "../assets/icon.svg";
-import { Workspace, type WorkspaceHandle } from "./views/Workspace";
-import { AppSettings, type AppSettingsDraft } from "./views/AppSettings";
+import type { WorkspaceHandle } from "./views/Workspace";
+import type { AppSettingsDraft } from "./views/AppSettings";
 import { UpdateNotice, useAppUpdate } from "./components/AppUpdate";
 import type { Preferences, RecentProject } from "../shared/desktop";
 import type { MdkProject } from "../shared/mdk";
@@ -42,8 +45,11 @@ import { normalizeUnicode151 } from "../shared/mdk-anchors";
 export type Ask = (
   options: Omit<ModalRequest, "resolve">,
 ) => Promise<string | null>;
-export type Notify = (message: string, error?: boolean) => void;
+export type { Notify } from "./services/messages";
 type Page = "home" | "editor" | "settings";
+const AppSettings = lazy(async () => ({
+  default: (await import("./views/AppSettings")).AppSettings,
+}));
 
 const modes = [
   { value: "markdown", title: t("单 Markdown 工程") },
@@ -64,12 +70,15 @@ const modes = [
 export default function App() {
   const update = useAppUpdate();
   const [page, setPage] = useState<Page>("home");
+  const openSettings = useCallback(() => setPage("settings"), []);
   const [settingsDraft, setSettingsDraft] = useState<AppSettingsDraft>({});
   const [documentProject, setDocumentProject] = useState<{
     file: string;
     project: MdkProject;
+    Workspace: typeof import("./views/Workspace").Workspace;
   }>();
   const currentPath = documentProject?.file ?? "";
+  const Workspace = documentProject?.Workspace;
   const [generation, setGeneration] = useState(0);
   const [initialView, setInitialView] = useState<EditorTab>("preview");
   const [initialFragment, setInitialFragment] = useState<string>();
@@ -112,9 +121,6 @@ export default function App() {
     document.documentElement.dataset.appTheme = theme;
   }, [theme]);
   const [request, setRequest] = useState<ModalRequest | null>(null);
-  const [toast, setToast] = useState<{ text: string; error: boolean } | null>(
-    null,
-  );
   const [busy, setBusy] = useState(false);
   const [converting, setConverting] = useState(false);
   const [processingEnvelope, setProcessingEnvelope] = useState(false);
@@ -138,19 +144,6 @@ export default function App() {
     (options) => new Promise((resolve) => setRequest({ ...options, resolve })),
     [],
   );
-  const notify: Notify = useCallback(
-    (text, error = false) =>
-      setToast({
-        text: desktopErrorMessage(text),
-        error,
-      }),
-    [],
-  );
-  useEffect(() => {
-    if (!toast) return;
-    const timer = setTimeout(() => setToast(null), toast.error ? 9000 : 3500);
-    return () => clearTimeout(timer);
-  }, [toast]);
   const run = useCallback(
     async (action: () => Promise<unknown>) => {
       setBusy(true);
@@ -223,8 +216,11 @@ export default function App() {
         throw new Error(t("请选择有效的 MDKE 分发包。"));
       }
     }
-    const project = await desktop().invoke("open", file);
-    setDocumentProject({ file, project });
+    const [project, { Workspace }] = await Promise.all([
+      desktop().invoke("open", file),
+      import("./views/Workspace"),
+    ]);
+    setDocumentProject({ file, project, Workspace });
     setInitialView(view);
     setInitialFragment(fragment);
     setGeneration((n) => n + 1);
@@ -299,7 +295,8 @@ export default function App() {
     if (!report || !("outer" in report)) return;
     const status = report.innerProject === "unverified" ? t("未验证") :
       report.innerProject === "pass" ? t("通过") : t("失败");
-    notify(t("外层校验通过。内层类型 {0}。工程校验 {1}。", report.innerIdentity, status));
+    notify(t("外层校验通过。内层类型 {0}。工程校验 {1}。", report.innerIdentity, status),
+      report.innerProject === "fail" ? "error" : report.innerProject === "unverified" ? "info" : "success");
   }
   async function openDistribution(file: string, encrypted: boolean, view: EditorTab) {
     const choice = await ask({
@@ -405,6 +402,7 @@ export default function App() {
       if (!(await editor.flush())) return;
       desktop().setDirty(false);
       await desktop().lockEnvelope(file);
+      clearHistory();
       setDocumentProject(undefined);
       setIsDirty(false);
       setGeneration((n) => n + 1);
@@ -465,6 +463,9 @@ export default function App() {
   async function windowAction(action: "minimize" | "maximize" | "close") {
     setMaximized(await desktop().window(action));
   }
+  const progress = (
+    <div className="progress-line" role="progressbar" aria-label={t("正在处理")} />
+  );
   return (
     <>
       <div
@@ -487,6 +488,7 @@ export default function App() {
               {isDirty ? " *" : ""}
             </div>
           )}
+          <MessageCenter />
           <div className="window-controls">
             <button
               aria-label={t("最小化")}
@@ -703,68 +705,62 @@ export default function App() {
             </div>
           )}
           <div className="workspace-container" hidden={page !== "editor"}>
-            <Workspace
-              key={generation}
-              ref={workspace}
-              file={currentPath}
-              initialProject={documentProject?.project}
-              initialView={initialView}
-              initialFragment={initialFragment}
-              visible={page === "editor"}
-              preferences={preferences}
-              reading={reading}
-              changeReading={changeReading}
-              shortcutsEnabled={
-                page === "editor" && !request && update?.phase !== "preparing"
-              }
-              theme={theme}
-              ask={ask}
-              notify={notify}
-              onDirty={setIsDirty}
-              onOpen={() => void run(chooseProject)}
-              onManageAccess={(isProtected) => void run(() => manageAccess(isProtected))}
-              onPackDistribution={() => void run(() => packDistribution(currentPath))}
-              onRename={(file) => {
-                setDocumentProject((current) => current && { ...current, file });
-                void desktop()
-                  .recent()
-                  .then(setRecent)
-                  .catch((error) => notify(String(error), true));
-              }}
-            />
+            {Workspace ? (
+              <Workspace
+                key={generation}
+                ref={workspace}
+                file={currentPath}
+                initialProject={documentProject?.project}
+                initialView={initialView}
+                initialFragment={initialFragment}
+                visible={page === "editor"}
+                showEditor={() => setPage("editor")}
+                preferences={preferences}
+                reading={reading}
+                changeReading={changeReading}
+                shortcutsEnabled={
+                  page === "editor" && !request && update?.phase !== "preparing"
+                }
+                theme={theme}
+                ask={ask}
+                notify={notify}
+                onDirty={setIsDirty}
+                onManageAccess={(isProtected) => void run(() => manageAccess(isProtected))}
+                onPackDistribution={() => void run(() => packDistribution(currentPath))}
+                onRename={(file) => {
+                  setDocumentProject((current) => current && { ...current, file });
+                  void desktop()
+                    .recent()
+                    .then(setRecent)
+                    .catch((error) => notify(String(error), true));
+                }}
+              />
+            ) : page === "editor" && (
+              <div className="workspace-empty">
+                <h1>{t("未打开工程")}</h1>
+                <button className="button primary" onClick={() => void run(chooseProject)}>
+                  <FolderOpen size={17} />
+                  {t("打开工程")}
+                </button>
+              </div>
+            )}
           </div>
           {page === "settings" && (
-            <AppSettings
-              value={preferences}
-              draftState={settingsDraft}
-              onDraftChange={setSettingsDraft}
-              onChange={receivePreferences}
-              notify={notify}
-              update={update}
-            />
+            <Suspense fallback={busy ? null : progress}>
+              <AppSettings
+                value={preferences}
+                draftState={settingsDraft}
+                onDraftChange={setSettingsDraft}
+                onChange={receivePreferences}
+                notify={notify}
+                update={update}
+              />
+            </Suspense>
           )}
         </main>
-        {busy && (
-          <div
-            className="progress-line"
-            role="progressbar"
-            aria-label={t("正在处理")}
-          />
-        )}
-        {toast && (
-          <div
-            className={`toast ${toast.error ? "error" : ""}`}
-            role={toast.error ? "alert" : "status"}
-          >
-            <span>{toast.error ? "!" : <Check size={15} />}</span>
-            <p>{toast.text}</p>
-            <button aria-label={t("关闭提示")} onClick={() => setToast(null)}>
-              <X size={15} />
-            </button>
-          </div>
-        )}
+        {busy && progress}
         {request && <Modal key={request.title} request={request} close={() => setRequest(null)} />}
-        <UpdateNotice status={update} onOpen={() => setPage("settings")} />
+        <UpdateNotice status={update} onOpen={openSettings} />
       </div>
       {processingEnvelope && (
         <div className="update-preparing" role="dialog" aria-label={t("正在处理封装")}>

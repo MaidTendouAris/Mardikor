@@ -122,7 +122,7 @@ try {
     "markdown/001.md",
   );
   const tree = page.getByRole("tree", { name: "文稿目录树", exact: true });
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await tree.locator('[data-path="markdown/second.md"]').click();
   await expect(page.locator(".document-title")).toContainText(
     "markdown/second.md",
@@ -170,7 +170,7 @@ try {
       (await left.boundingBox())!.width - (await right.boundingBox())!.width,
     ),
   ).toBeLessThan(2);
-  await right.getByRole("tab", { name: "可视化", exact: true }).click();
+  await right.getByRole("tab", { name: "编辑", exact: true }).click();
   await selectOption(
     page,
     page.getByLabel("右栏文件", { exact: true }),
@@ -234,7 +234,7 @@ try {
   await wheel(page, right, 1400, "preview");
   await synced(left, right, "preview");
   const beforeVisual = await ratio(left);
-  await right.getByRole("tab", { name: "可视化", exact: true }).click();
+  await right.getByRole("tab", { name: "编辑", exact: true }).click();
   await synced(left, right, "write");
   await wheel(page, right, -500, "write");
   await expect.poll(() => ratio(left)).toBeLessThan(beforeVisual);

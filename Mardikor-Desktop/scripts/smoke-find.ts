@@ -174,7 +174,7 @@ try {
   await expect(bar(single)).toHaveCount(0);
   await renderedMatch(single, "");
   await renderedMatch(single, "", false);
-  await tab(single, "可视化").click();
+  await tab(single, "编辑").click();
   await button(single).click();
   await search(single, "同词", "0 / 2");
   await renderedMatch(single, "同词同词", false);
@@ -184,7 +184,7 @@ try {
   await search(single, "case", "0 / 2");
   await jumpNumber(single).fill("2");
   await jumpNumber(single).press("Enter");
-  await expect(tab(single, "可视化")).toHaveAttribute("aria-selected", "true");
+  await expect(tab(single, "编辑")).toHaveAttribute("aria-selected", "true");
   await renderedMatch(single, "case");
   await expect(
     single.locator(".document-body[contenteditable=true]"),
@@ -328,14 +328,14 @@ try {
   await renderedMatch(left, "层级命中");
   await close(left).click();
 
-  await tab(left, "可视化").click();
+  await tab(left, "编辑").click();
   await expect(
     left.locator(".document-body[contenteditable=true]"),
   ).toBeVisible();
   await button(left).click();
   await search(left, "另一章", "0 / 1");
   await query(left).press("Enter");
-  await expect(tab(left, "可视化")).toHaveAttribute("aria-selected", "true");
+  await expect(tab(left, "编辑")).toHaveAttribute("aria-selected", "true");
   await renderedMatch(left, "另一章");
   await search(left, "不存在", "0 / 0");
   await bookPage

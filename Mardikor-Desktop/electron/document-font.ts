@@ -1,7 +1,6 @@
 import fontkit from "@pdf-lib/fontkit";
 import { t } from "../shared/i18n";
 import { isFontFile } from "../shared/fonts";
-import { insertionFormat } from "../shared/resources";
 import { detectMediaType } from "./media";
 import { BUFFERED_ENTRY_LIMIT } from "./archive-io";
 
@@ -38,13 +37,6 @@ export function parsedFont(data: Buffer) {
       t("字体的嵌入许可或子集限制不允许此导出，请换用可嵌入的字体。"),
     );
   return font;
-}
-
-export function fontDataUrl(name: string, bytes: Buffer) {
-  const format = insertionFormat(name);
-  if (format?.kind !== "font" || format.mime !== detectMediaType(bytes))
-    throw new Error(t("字体文件格式无效。"));
-  return `data:${format.mime};base64,${bytes.toString("base64")}`;
 }
 
 export function systemFontFace(bytes: Buffer, name: string): Buffer {

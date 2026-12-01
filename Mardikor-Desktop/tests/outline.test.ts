@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildOutline,
+  buildNodeOutline,
   buildFileTree,
+  changedOutlineNodes,
+  moveOutlineNode,
+  recoverOutline,
   moveOutline,
   moveOutlineToIndex,
   adjustOutline,
@@ -111,4 +115,58 @@ test("deletion promotes only actual children and retains unrelated missing-paren
       ["gap", "4.1"],
     ],
   );
+});
+
+test("v2 moves change only the moved node when the destination has an order gap", () => {
+  const entries = fixture().map((entry, i) => ({
+    ...entry,
+    parent: entry.id === "b" ? "a" : entry.id === "c" ? "b" : undefined,
+    order: (i + 1) * 10,
+  }));
+  assert.strictEqual(moveOutlineNode(entries, "a", null, "d"), entries);
+  assert.throws(() => moveOutlineNode(entries, "a", "c", null));
+  const reordered = moveOutlineNode(entries, "e", null, "d");
+  assert.deepEqual(changedOutlineNodes(entries, reordered), [
+    { id: "e", parent: null, order: 25 },
+  ]);
+  const nested = moveOutlineNode(reordered, "a", "d", null);
+  assert.deepEqual(nested.map(({ id, position }) => [id, position]), [
+    ["e", "1"], ["d", "2"], ["a", "2.1"], ["b", "2.1.1"], ["c", "2.1.1.1"],
+  ]);
+  assert.deepEqual(changedOutlineNodes(reordered, nested), [
+    { id: "a", parent: "d", order: 1024 },
+  ]);
+  assert.equal(buildNodeOutline(nested)[1].children[0].children[0].entry?.id, "b");
+  const recovered = recoverOutline(entries, nested);
+  assert.deepEqual(recovered.map(({ id, position }) => [id, position]), nested.map(({ id, position }) => [id, position]));
+  assert.equal(recovered.find(({ id }) => id === "b")?.order, 20);
+  assert.equal(recovered.find(({ id }) => id === "c")?.order, 30);
+});
+
+test("v2 moves of many aliases reassign only the destination siblings when keys have no room", () => {
+  const aliases: MdkEntry[] = Array.from({ length: 5000 }, (_, index) => ({
+    id: `n${index + 1}`,
+    path: "markdown/shared.md",
+    documentId: "shared",
+    position: `1.${index + 1}`,
+    order: (index + 1) * 10,
+    parent: "root",
+  }));
+  const entries: MdkEntry[] = [
+    { id: "root", path: "", position: "1", order: 1 },
+    ...aliases,
+    { id: "last", path: "", position: "2", order: 2 },
+  ];
+  const moved = moveOutlineNode(entries, "n5000", "root", "n1");
+  assert.deepEqual(changedOutlineNodes(entries, moved), [
+    { id: "n5000", parent: "root", order: 5 },
+  ]);
+  assert.strictEqual(moved.at(-1), entries.at(-1));
+  assert.equal(moved[1].documentId, "shared");
+  const noGap = moveOutlineNode(entries, "n5000", null, "last");
+  assert.deepEqual(changedOutlineNodes(entries, noGap), [
+    { id: "root", parent: null, order: 1024 },
+    { id: "n5000", parent: null, order: 2048 },
+    { id: "last", parent: null, order: 3072 },
+  ]);
 });

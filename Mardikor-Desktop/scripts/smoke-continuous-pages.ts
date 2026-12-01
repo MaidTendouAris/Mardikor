@@ -81,7 +81,7 @@ try {
   await expect(input).toHaveValue("31");
   await expect(slice(30).locator("h2").first()).toBeInViewport();
 
-  await pane.getByRole("tab", { name: "可视化", exact: true }).click();
+  await pane.getByRole("tab", { name: "编辑", exact: true }).click();
   const editor = pane.locator('.document-body[contenteditable="true"]');
   await go(1);
   await expect(slice(0).locator(".document-body")).toBeVisible();
@@ -181,7 +181,7 @@ try {
   await expect
     .poll(() => fs.readFile(file, "utf8"))
     .toContain("第二页编辑验证");
-  await expect(page.locator(".document-topbar .save-label")).toHaveText("已保存");
+  await expect(page.locator(".editor-statusbar")).toContainText("所有更改已保存");
   await expect(editor).toBeFocused();
   await page.keyboard.press("Control+End");
   await expect(pane.locator(`[data-editor-page="${target + 2}"]`)).toHaveCount(
@@ -272,7 +272,7 @@ try {
   await expect(input).toBeEnabled({ timeout: 15000 });
   const count = Number(await input.getAttribute("max"));
   expect(count).toBeGreaterThan(1000);
-  await expect(window.getByRole("tab", { name: "可视化" })).toBeDisabled();
+  await expect(window.getByRole("tab", { name: "编辑" })).toBeDisabled();
   await input.fill(String(count));
   await input.press("Enter");
   await expect(input).toHaveValue(String(count));

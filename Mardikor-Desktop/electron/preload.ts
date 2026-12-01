@@ -1,8 +1,13 @@
-import { setAppLocale, t, type AppLocale } from "../shared/i18n";
+import { setAppLocale, t } from "../shared/i18n";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { DesktopApi } from "../shared/desktop";
+import type { DesktopApi, WindowStartup } from "../shared/desktop";
 
-import type { NativeDocumentDrag, NativeDocumentDrop } from "../shared/resources";
+import {
+  isPackagedResourceDrag,
+  packagedResourceDragType,
+  type NativeDocumentDrag,
+  type NativeDocumentDrop,
+} from "../shared/resources";
 
 const dropListeners = new Set<(drop: NativeDocumentDrop) => void>();
 const dragListeners = new Set<(point: NativeDocumentDrag | null) => void>();
@@ -44,8 +49,9 @@ function isFileDrag(event: DragEvent) {
     !!event.dataTransfer?.files.length
   );
 }
-function fileDrag(event: DragEvent) {
-  if (!isFileDrag(event) && !(event.type === "dragleave" && dragPoint)) return;
+function resourceDrag(event: DragEvent) {
+  const packaged = event.dataTransfer?.types.includes(packagedResourceDragType);
+  if (!packaged && !isFileDrag(event) && !(event.type === "dragleave" && dragPoint)) return;
   event.preventDefault();
   event.stopImmediatePropagation();
   const zone = dropZone(event.target);
@@ -53,13 +59,15 @@ function fileDrag(event: DragEvent) {
     if (!zone || zone !== dropZone(event.relatedTarget)) reportDrag(null);
     return;
   }
-  if (event.dataTransfer)
-    event.dataTransfer.dropEffect = zone ? "copy" : "none";
   const point = documentPoint(event, zone);
+  if (event.dataTransfer)
+    event.dataTransfer.dropEffect = point.target && (!packaged || point.target === "write")
+      ? "copy" : "none";
   reportDrag(point.target === "write" ? point : null);
 }
-function fileDrop(event: DragEvent) {
-  if (!isFileDrag(event)) return;
+function resourceDrop(event: DragEvent) {
+  const packaged = event.dataTransfer?.types.includes(packagedResourceDragType);
+  if (!packaged && !isFileDrag(event)) return;
   event.preventDefault();
   event.stopImmediatePropagation();
   reportDrag(null);
@@ -73,6 +81,17 @@ function fileDrop(event: DragEvent) {
     for (const listener of listeners)
       if (dropListeners.has(listener)) listener(drop);
   };
+  if (packaged) {
+    if (point.target !== "write") return;
+    try {
+      const resource: unknown = JSON.parse(event.dataTransfer!.getData(packagedResourceDragType));
+      if (!isPackagedResourceDrag(resource)) throw new Error();
+      emit({ ...point, resource, names: [resource.path.split("/").at(-1)!] });
+    } catch {
+      emit({ ...point, error: t("资源不存在或是目录。") });
+    }
+    return;
+  }
   if (!point.target) {
     emit({
       ...point,
@@ -94,11 +113,11 @@ function fileDrop(event: DragEvent) {
     .then((result) => emit({ ...point, ...result }))
     .catch((error) => emit({ ...point, error: String(error) }));
 }
-// Install before renderer libraries: a native file drag must never start the
+// Install before renderer libraries: a resource drag must never start the
 // directory tree's HTML5 backend while its terminal drop is handled here.
 for (const type of ["dragenter", "dragover", "dragleave"])
-  window.addEventListener(type, fileDrag as EventListener, true);
-window.addEventListener("drop", fileDrop, true);
+  window.addEventListener(type, resourceDrag as EventListener, true);
+window.addEventListener("drop", resourceDrop, true);
 window.addEventListener("blur", () => reportDrag(null));
 window.addEventListener("dragend", () => reportDrag(null), true);
 
@@ -173,10 +192,10 @@ const api: DesktopApi = {
     ipcRenderer.invoke("app:dialog", kind, defaultPath),
   recent: () => ipcRenderer.invoke("app:recent"),
   systemFonts: () => ipcRenderer.invoke("app:system-fonts"),
-  locale: async () => {
-    const locale: AppLocale = await ipcRenderer.invoke("app:locale");
-    setAppLocale(locale);
-    return locale;
+  startup: async () => {
+    const startup: WindowStartup = await ipcRenderer.invoke("app:startup");
+    setAppLocale(startup.locale);
+    return startup;
   },
   preferences: (value) => ipcRenderer.invoke("app:preferences", value),
   readingPreferences: (change) =>
@@ -213,6 +232,7 @@ const api: DesktopApi = {
   preparePlayback: (project, path, kind) =>
     ipcRenderer.invoke("app:prepare-playback", project, path, kind),
   releasePlayback: (url) => ipcRenderer.invoke("app:release-playback", url),
+  videoFrame: (url, action, frame) => ipcRenderer.invoke("app:video-frame", url, action, frame),
   revealFile: (path) => ipcRenderer.invoke("app:reveal-file", path),
   onWindowMaximized: (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, maximized: boolean) =>

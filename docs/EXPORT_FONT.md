@@ -12,6 +12,6 @@ MDK v2 的通用出版字体对应应用内置的 Noto Sans CJK SC、Noto Serif 
 - [Noto Serif CJK SC Regular，Serif2.003](https://github.com/notofonts/noto-cjk/blob/Serif2.003/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf)，SHA-256 `2a2eae2628df83556c54018c41e20fa532c1b862c5256ae8b3f23feb918d12ca`。
 - [Noto Sans Mono CJK SC Regular，Sans2.004](https://github.com/notofonts/noto-cjk/blob/Sans2.004/Sans/Mono/NotoSansMonoCJKsc-Regular.otf)，SHA-256 `ec04cc376b34887cedbdf84074e2e226ed2761eeabdcB9173fc1dd7bfd153ef7`。
 
-三种内置 Noto CJK 字体附带 [SIL OFL](../assets/export/OFL.txt)。使用内置字体的 EPUB 会随子集携带许可证。
+三种内置 Noto CJK 字体附带 [SIL OFL](../Mardikor-Desktop/assets/export/OFL.txt)。使用内置字体的 EPUB 会随子集携带许可证。
 
 `renderer.json` 由 `scripts/build-electron.mjs` 自动生成，记录出版渲染源码及依赖锁定文件的 SHA-256。安装包包含清单、字体和许可证。

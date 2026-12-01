@@ -12,8 +12,8 @@
 
 ## 发布流程
 
-更新 `package.json` 和锁定文件中的版本号，在 `docs/releases/v<版本>.md` 编写发布说明，提交源码后推送同名 `v<版本>` 标签。GitHub Actions 的 [release.yml](../../.github/workflows/release.yml) 会执行测试、构建、打包产物与图标核对、打包程序回归，以及更新清单 SHA-512 检查，再创建草稿、上传完整资源并公开发布。已有版本不会被覆盖。
+更新 `Mardikor-Desktop/` 下的 `package.json` 和锁定文件中的版本号，在仓库根目录的 `docs/releases/v<版本>.md` 编写发布说明，提交源码后推送同名 `v<版本>` 标签。GitHub Actions 的 [release.yml](../.github/workflows/release.yml) 会执行测试、构建、打包产物与图标核对、打包程序回归，以及更新清单 SHA-512 检查，再创建草稿、上传完整资源并公开发布。已有版本不会被覆盖。
 
 发布包含安装包、便携版、CLI 归档、安装包 `.blockmap`、`latest.yml` 和 `CHECKSUMS.sha256`。`latest.yml` 中的版本、文件名、SHA-512 和大小必须与安装包一致。标准 GitHub Actions `GITHUB_TOKEN` 仅在发布作业获得仓库内容写权限，无需在仓库保存个人访问令牌。
 
-本地构建使用 `npm run dist`，默认不上传。`node scripts/release-checksums.mjs` 验证清单并生成校验文件。应用使用 `electron-updater`，明确关闭 `autoDownload` 和 `autoInstallOnAppQuit`，不调用自动下载通知接口。
+在 `Mardikor-Desktop/` 下本地构建使用 `npm run dist`，默认不上传。`node scripts/release-checksums.mjs` 验证清单并生成校验文件。应用使用 `electron-updater`，明确关闭 `autoDownload` 和 `autoInstallOnAppQuit`，不调用自动下载通知接口。

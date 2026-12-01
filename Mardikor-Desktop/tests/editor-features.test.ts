@@ -262,6 +262,34 @@ test("automatic folder import applies the same allowlist and preserves source su
   );
 });
 
+test("packaged insertions reuse existing entries and leave rejected changes atomic", () => {
+  const file = path.join(root, "packaged-reference.mdk");
+  const source = path.join(root, "图 [封面].png");
+  fs.writeFileSync(source, png);
+  mdk.createMdkProject(file, "00");
+  const { path: archivePath, kind, bytes } = mdk.importMdkResource(file, source, "image");
+  const resource = { path: archivePath, kind, bytes };
+  const initial = mdk.openMdkProject(file);
+  const marker = "MDKDROP012345678901234567890123456789";
+  const insertion = {
+    revision: initial.revision,
+    text: { path: "markdown/001.md", content: `# 编辑中的正文\n\n${marker}` },
+    marker,
+  };
+  const before = fs.readFileSync(file);
+  for (const archivePath of ["resources/image/missing.png", "markdown/001.md", "resources/image/../image"])
+    assert.throws(() => mdk.insertMdkResources(file, { archivePath }, insertion));
+  assert.deepEqual(fs.readFileSync(file), before);
+  const result = mdk.insertMdkResources(file, { archivePath: resource.path }, insertion);
+  const expected = "![图 \\[封面\\].png](<../resources/image/%E5%9B%BE%20%5B%E5%B0%81%E9%9D%A2%5D.png>)";
+  assert.equal(result.content, `# 编辑中的正文\n\n${expected}`);
+  assert.deepEqual(result.resources, [resource]);
+  assert.deepEqual(result.project.files.filter(({ kind }) => kind === "resource"),
+    initial.files.filter(({ kind }) => kind === "resource"));
+  assert.deepEqual(mdk.mdkAttachment(file, resource.path).getData(), png);
+  assert.throws(() => mdk.insertMdkResources(file, { archivePath: resource.path }, insertion));
+});
+
 test("multi-editor snapshots save all files atomically and retain both recovery buffers", () => {
   const file = path.join(root, "groups.mdk");
   mdk.createMdkProject(file, "00");

@@ -1,4 +1,5 @@
 import { t } from "../../shared/i18n";
+import { CurrentMessage } from "./MessageCenter";
 import { usePreviewPlayback } from "./usePreviewPlayback";
 import {
   forwardRef,
@@ -228,7 +229,7 @@ function PreviewSlice({
   const playback = usePreviewPlayback(element, playbackFile, args[5], html);
 
   return output?.error ? (
-    <p role="alert">{output.error}</p>
+    <CurrentMessage level="error" link={t("查看错误详情")} source={t("预览")} text={output.error} />
   ) : (
     <>
       <div ref={element} className="preview-body" dangerouslySetInnerHTML={markup} />

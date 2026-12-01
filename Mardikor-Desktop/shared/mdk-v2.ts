@@ -12,7 +12,7 @@ export const controlFiles = [
 ];
 export const MAX_MANIFEST_BYTES = 65536;
 export const MAX_OUTLINE_DEPTH = 128;
-const MAX_ORDER = 2147483647;
+export const MAX_ORDER = 2147483647;
 export const validOutlinePosition = (value: unknown): value is string =>
   typeof value === "string" &&
   /^[1-9]\d*(?:\.[1-9]\d*)*$/.test(value) &&
@@ -373,6 +373,34 @@ export function inspectOutline(raw: Table) {
     nodes: [...nodesById.values()],
     entries,
   };
+}
+
+export function updateOutlineNodes(raw: Table, updates: unknown): Table {
+  if (!Array.isArray(updates) || !Array.isArray(raw.nodes))
+    throw new Error(t("目录更新格式无效。"));
+  const byId = new Map<string, { parent: string | null; order: number }>();
+  for (const update of updates) {
+    if (!isTable(update) || !validId(update.id) || byId.has(update.id) ||
+        !(update.parent === null || validId(update.parent)) ||
+        typeof update.order !== "number" || !Number.isInteger(update.order) ||
+        update.order < 1 || update.order > MAX_ORDER)
+      throw new Error(t("目录更新格式无效。"));
+    byId.set(update.id, { parent: update.parent, order: update.order });
+  }
+  const nodes = raw.nodes.map((item) => {
+    if (!isTable(item) || typeof item.id !== "string") return item;
+    const update = byId.get(item.id);
+    if (!update) return item;
+    byId.delete(item.id);
+    const node: Table = { ...item, order: BigInt(update.order) };
+    if (update.parent === null) delete node.parent;
+    else node.parent = update.parent;
+    return node;
+  });
+  if (byId.size) throw new Error(t("目录项不存在。"));
+  const result = { ...raw, nodes };
+  inspectOutline(result);
+  return result;
 }
 
 // Positions are view coordinates. Persist only node IDs, parent IDs and sibling keys.

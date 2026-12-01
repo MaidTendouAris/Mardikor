@@ -143,7 +143,7 @@ try {
   await chooseView("write");
   await secondInstance(markdown);
   await expect(
-    page!.getByRole("tab", { name: "可视化", exact: true }),
+    page!.getByRole("tab", { name: "编辑", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
   await expect(page!.locator(".document-body h1")).toHaveText("Markdown 预览");
   await page!.evaluate(() => window.mardikor!.setDirty(false));
@@ -151,7 +151,7 @@ try {
   app = await launch(archive);
   await prepare();
   await expect(
-    page!.getByRole("tab", { name: "可视化", exact: true }),
+    page!.getByRole("tab", { name: "编辑", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
   await expect(page!.locator(".document-body h1")).toHaveText("MDK 预览");
   await chooseView("preview");
@@ -180,7 +180,7 @@ try {
   const header = left.locator(".document-tabs");
   const pager = header.getByRole("navigation", { name: "翻页" });
   const pageNumber = pager.getByRole("spinbutton", { name: "页码" });
-  await expect(left.getByRole("tab", { name: "可视化" })).toBeDisabled();
+  await expect(left.getByRole("tab", { name: "编辑" })).toBeDisabled();
   await expect(left.getByRole("tab", { name: "预览" })).toHaveAttribute(
     "aria-selected",
     "true",
@@ -246,13 +246,9 @@ try {
   await expect.poll(() => app.windows().length).toBe(1);
   await page!.locator(".nav-projects").getByTitle(archive, { exact: true }).click();
   await preview("markdown/001.md", "MDK 预览");
-  const visual = page!.getByRole("tab", { name: "可视化", exact: true });
+  const visual = page!.getByRole("tab", { name: "编辑", exact: true });
   await visual.click();
   const renamed = path.join(run, "改名后的工程.mdk");
-  const save = page!.locator(".document-topbar").getByRole("button", {
-    name: "保存",
-    exact: true,
-  });
   await page!.getByRole("button", { name: "重命名 MDK 工程" }).click();
   await page!.getByRole("textbox", { name: "重命名 MDK 工程" }).fill("改名后的工程");
   await page!.getByRole("dialog").getByRole("button", { name: "重命名" }).click();
@@ -270,7 +266,7 @@ try {
   await page!.keyboard.press("Control+End");
   await page!.keyboard.insertText(" 改名后继续编辑");
   await page!.keyboard.press("Control+s");
-  await expect(save).toContainText("已保存");
+  await expect(page!.locator(".editor-statusbar")).toContainText("所有更改已保存");
   await expect(page!.locator(".toast").filter({ hasText: "工程已保存" })).toHaveCount(0);
   await expect(body).toBeFocused();
   expect(readMdkTextFile(renamed, "markdown/001.md").content)

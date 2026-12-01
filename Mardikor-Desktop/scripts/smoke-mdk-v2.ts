@@ -31,9 +31,9 @@ const fontProject = path.join(run, "fonts.mdk");
 const sampleFont = path.resolve("assets/export/NotoSerifCJKsc-Regular.otf");
 const packedFont = "resources/font/NotoSerifCJKsc-Regular.otf";
 const profile = path.join(run, "profile");
-packMdk("docs/examples/v2/book", file);
-packMdk("docs/examples/v2/comic", comic);
-packMdk("docs/examples/v2/minimal", minimal);
+packMdk("../docs/examples/v2/book", file);
+packMdk("../docs/examples/v2/comic", comic);
+packMdk("../docs/examples/v2/minimal", minimal);
 createMdkProject(defaultProject, "00");
 createMdkProject(fontProject, "00");
 createTextFile(fontProject, "settings.toml", '[body]\nfont = "resources/font/Missing.otf"\n');
@@ -389,6 +389,7 @@ try {
     tablePlan.report.issues.map(({ code }) => code),
     ["E_PDF_TABLE_WIDTH", "E_PDF_TABLE_WIDTH"],
   );
+  assert.deepEqual(tablePlan.report.issues.map(issue => issue.location?.line), [9, 13]);
   const blockedPdf = path.join(run, "tables-narrow.pdf");
   await app.evaluate(({ dialog }, filePath) => {
     dialog.showSaveDialog = async () => ({ canceled: false, filePath });
@@ -460,13 +461,36 @@ try {
   await page.getByRole("tab", { name: "预览", exact: true }).click();
   await expect(preview).toHaveCSS("font-family", /MardikorProjectFont/);
 
+  const sourceDraft = path.join(run, "source-diagnostics.mdk");
+  await fs.copyFile(minimal, sourceDraft);
+  await openProject(sourceDraft);
+  await page.getByRole("tab", { name: "工程设置", exact: true }).click();
+  await page.getByRole("button", { name: "编辑出版预设" }).click();
+  await expect(
+    page.getByRole("tab", { name: "源码", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  const sourceInput = page.getByRole("textbox", { name: "源码编辑器" });
+  await expect(sourceInput).toBeVisible();
+  await sourceInput.focus();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.insertText("[draft]\nvalue = @");
+  const syntaxError = page.getByRole("alert").filter({ hasText: "Invalid TOML" });
+  const jump = syntaxError.getByRole("button", { name: /跳转到第 2 行/ });
+  await expect(jump).toBeVisible();
+  await page.keyboard.press("Control+s");
+  await jump.click();
+  await expect(page.locator(".monaco-source:visible .diagnostic-range")).toHaveText("@");
+  await expect(sourceInput).toBeFocused();
+  await page.keyboard.press("Delete");
+  await page.keyboard.insertText("1");
+  await expect(page.locator(".monaco-source:visible .diagnostic-line")).toHaveCount(0);
+  await expect(syntaxError).toBeHidden();
   await openProject(minimal);
   await page.getByRole("tab", { name: "工程设置", exact: true }).click();
   await page.getByRole("button", { name: "编辑出版预设" }).click();
   await expect(
     page.getByRole("tab", { name: "源码", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("textbox", { name: "源码编辑器" })).toBeVisible();
   await page.getByRole("tab", { name: "工程设置", exact: true }).click();
   await page.getByRole("button", { name: "编辑出版预设" }).click();
   await expect(
@@ -491,7 +515,7 @@ try {
   await expect(paperWidth).toHaveAttribute("aria-invalid", "true");
   await expect(paperWidth).toHaveAccessibleDescription("边距总和必须小于纸张尺寸。");
   await saveOptions.click();
-  await expect(options.getByRole("alert")).toHaveText("边距总和必须小于纸张尺寸。");
+  await expect(page.locator('.toast[role="alert"]')).toContainText("边距总和必须小于纸张尺寸。");
   assert.equal(new AdmZip(await fs.readFile(minimal)).getEntry("publication.toml"), null);
   await paperWidth.fill("148");
   await expect(paperWidth).not.toHaveAttribute("aria-invalid", "true");
@@ -515,7 +539,7 @@ try {
   await page.getByRole("button", { name: "校验与导出", exact: true }).click();
   await expect(options.getByRole("spinbutton", { name: "页面宽度（px）", exact: true })).toHaveValue("900");
   await page.keyboard.press("Control+s");
-  await expect(page.locator(".save-label")).toHaveText("已保存");
+  await expect(page.locator(".editor-statusbar")).toContainText("所有更改已保存");
   await expect(saveOptions).toBeDisabled();
   await expect(options.getByRole("button", { name: "导出 EPUB", exact: true })).toBeVisible();
   assert.match(readMdkTextFile(minimal, "mdk.toml").content, /测试作品/);
@@ -570,11 +594,26 @@ try {
   const issue = page.locator(".issue").filter({ hasText: "missing.png" });
   await issue.getByRole("button", { name: "markdown/001.md", exact: true }).click();
   await expect(page.locator(".delivery-page")).toBeHidden();
+  const manuscript = page.locator('.monaco-source[data-file="markdown/001.md"]');
+  await expect(manuscript.locator(".diagnostic-range")).toHaveText("../resources/missing.png");
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "工程", exact: true }).click();
+  await expect(manuscript).toBeHidden();
+  await page.getByRole("button", { name: "消息中心", exact: true }).click();
+  const center = page.getByRole("dialog", { name: "消息中心", exact: true });
+  const projectMessage = center.locator("li").filter({ hasText: "工程诊断" }).first();
+  await projectMessage.locator("summary").click();
+  await projectMessage.locator(".message-detail").filter({ hasText: "missing.png" }).getByRole("button").click();
+  await expect(center).toBeHidden();
+  await expect(manuscript).toBeVisible();
+  await expect(manuscript.locator(".diagnostic-range")).toHaveText("../resources/missing.png");
 
   await openProject(readonly);
-  await expect(page.locator(".project-diagnostics summary")).toContainText(
-    "工程为只读",
-  );
+  await page.getByRole("button", { name: "消息中心", exact: true }).click();
+  const messages = page.getByRole("dialog", { name: "消息中心", exact: true });
+  await expect(messages).toContainText("工程只读");
+  await messages.getByText("查看详情", { exact: true }).first().click();
+  await expect(messages.locator("details[open] p").first()).not.toBeEmpty();
+  await messages.getByRole("button", { name: "关闭消息中心" }).click();
   await expect(
     page.getByRole("button", { name: "保存", exact: true }),
   ).toBeDisabled();

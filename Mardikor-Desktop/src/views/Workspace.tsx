@@ -3,22 +3,22 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   useMemo,
+  useCallback,
   lazy,
   Suspense,
+  type ComponentProps,
 } from "react";
 import {
-  Check,
   FileCode2,
   FilePlus2,
   FolderPlus,
   ListChecks,
-  FolderOpen,
   FolderSearch,
   GripVertical,
-  LoaderCircle,
   Minus,
   PencilLine,
   Plus,
@@ -43,7 +43,9 @@ import { Delivery } from "./Delivery";
 import type { PublicationHandle } from "../components/PublicationExport";
 import { navigateTabs } from "../services/tab-navigation";
 import type { AccessChangeResult } from "../../shared/envelopes";
-import type { SaveSnapshot } from "../../shared/mdk";
+import { fieldLocation, currentLocation } from "../../shared/diagnostic-location";
+import { sourceIssue } from "../../shared/source-diagnostics";
+import type { ValidationIssue, SaveSnapshot } from "../../shared/mdk";
 import { EditorGroup, type EditorGroupHandle } from "../components/EditorGroup";
 import { SplitHandle } from "../components/SplitHandle";
 import { EditorDialog } from "../components/EditorMenu";
@@ -57,9 +59,11 @@ import {
 import { ProjectTree, type TreeAction } from "../components/ProjectTree";
 import { desktop } from "../services/desktop";
 import {
-  adjustOutline,
+  adjustOutlineNode,
+  changedOutlineNodes,
   moveOutline,
-  moveOutlineToIndex,
+  moveOutlineNode,
+  recoverOutline,
 } from "../../shared/tree";
 import { comparePosition } from "../../shared/outline";
 import { MAX_OUTLINE_DEPTH } from "../../shared/mdk-v2";
@@ -72,7 +76,7 @@ import {
   type SectionSide,
 } from "../../shared/markdown";
 import { defaultSettings } from "../../shared/defaults";
-import { isManuscript } from "../../shared/workspace";
+import { isManuscript, nextManuscriptName } from "../../shared/workspace";
 import {
   editorFileKind,
   editorView,
@@ -88,6 +92,7 @@ import {
   type MdkEntry,
   type MdkProject,
   type MdkSettings,
+  type ProjectFile,
 } from "../../shared/mdk";
 import {
   defaultPageLength,
@@ -97,6 +102,7 @@ import {
 import type { Ask, Notify } from "../App";
 import type { ReadingChange, ReadingPreferences } from "../../shared/reading";
 import { countDocumentCharacters, type DocumentPosition } from "../../shared/document-position";
+import { CurrentMessage, IssueMessage, SourceIssueMessage } from "../components/MessageCenter";
 import { fallbackFontFamily, fallbackFontUrl, systemFontName } from "../../shared/fonts";
 import { previewTextLimit } from "../services/document-size";
 import { replacePages, type DocumentPages } from "../services/document-pages";
@@ -115,6 +121,12 @@ export interface WorkspaceHandle {
   showEditor: () => void;
 }
 const basename = (path: string) => path.split(/[\\/]/).pop() ?? path;
+const emptyEntries: MdkEntry[] = [];
+const emptyFiles: ProjectFile[] = [];
+type ProjectTreeHandlers = Pick<
+  ComponentProps<typeof ProjectTree>,
+  "onOpen" | "onMove" | "onAction" | "onExtractSelection"
+>;
 const sourceOnly = requiresSourceMode;
 const [saveShortcut, splitShortcut] = shortcuts;
 const ConflictDiff = lazy(async () => {
@@ -132,6 +144,7 @@ export const Workspace = forwardRef<
     initialView?: Tab;
     initialFragment?: string;
     visible: boolean;
+    showEditor: () => void;
     preferences: Preferences;
     reading: ReadingPreferences;
     changeReading: (change: ReadingChange) => Promise<ReadingPreferences>;
@@ -140,7 +153,6 @@ export const Workspace = forwardRef<
     ask: Ask;
     notify: Notify;
     onDirty: (dirty: boolean) => void;
-    onOpen: () => void;
     onManageAccess: (isProtected: boolean) => void;
     onPackDistribution: () => void;
     onRename: (path: string) => void;
@@ -152,6 +164,7 @@ export const Workspace = forwardRef<
     initialView = "preview",
     initialFragment,
     visible,
+    showEditor,
     preferences,
     reading,
     changeReading,
@@ -160,7 +173,6 @@ export const Workspace = forwardRef<
     ask,
     notify,
     onDirty,
-    onOpen,
     onManageAccess,
     onPackDistribution,
     onRename,
@@ -170,9 +182,20 @@ export const Workspace = forwardRef<
   const [draftReady, setDraftReady] = useState(false);
   const [project, setProjectState] = useState<MdkProject | null>(null);
   const projectRef = useRef(project);
-  function setProject(loaded: MdkProject) {
+  const savedOutline = useRef<MdkEntry[]>([]);
+  const [directoryDraft, setDirectoryDraftState] = useState<MdkEntry[]>();
+  const directoryRef = useRef(directoryDraft);
+  function setDirectoryDraft(entries?: MdkEntry[]) {
+    directoryRef.current = entries;
+    setDirectoryDraftState(entries);
+  }
+  function displayProject(loaded: MdkProject) {
     projectRef.current = loaded;
     setProjectState(loaded);
+  }
+  function setProject(loaded: MdkProject, entries = directoryRef.current) {
+    savedOutline.current = loaded.contents.entries;
+    displayProject(entries ? { ...loaded, contents: { ...loaded.contents, entries } } : loaded);
   }
   const standalone = project?.format === "markdown";
   const [deliveryOpen, setDeliveryOpen] = useState(false);
@@ -188,20 +211,20 @@ export const Workspace = forwardRef<
   const [treeView, setTreeView] = useState<"outline" | "files">("outline");
   const [settings, setSettings] = useState<MdkSettings>(defaultSettings);
   const [settingsDirty, setSettingsDirty] = useState(false);
-  const [directoryDirty, setDirectoryDirty] = useState(false);
-  const [operation, setOperation] = useState<"work" | "save" | null>(null);
-  const busy = operation !== null || publicationBusy;
+  const directoryDirty = !!directoryDraft;
+  const liveDirectorySync = useMemo(() => (project?.files.filter(
+    ({ path, kind }) => kind !== "directory" && path.startsWith("markdown/") && path.endsWith(".md"),
+  ).length ?? 0) <= preferences.directorySyncThreshold, [project?.files, preferences.directorySyncThreshold]);
+  const [operation, setOperation] = useState<"work" | null>(null);
+  const busy = operation === "work" || publicationBusy;
   const [query, setQuery] = useState("");
   const [fileSelection, setFileSelection] = useState<Set<string>>();
   useEffect(() => setFileSelection(undefined), [file]);
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [lastSaved, setLastSaved] = useState("");
-  const [manualSave, setManualSave] = useState<"saving" | "saved">();
-  const manualSavePending = useRef(false);
-  const saveFeedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
-    undefined,
-  );
-  useEffect(() => () => clearTimeout(saveFeedbackTimer.current), []);
+  const failedDirectorySave = useRef<MdkEntry[]>(undefined);
+  const settingsRef = useRef({ value: settings, dirty: settingsDirty });
+  settingsRef.current = { value: settings, dirty: settingsDirty };
   const [diskChange, setDiskChange] = useState<{ revision: string | null }>();
   const lastAutoReload = useRef<typeof diskChange>(undefined);
   const [comparison, setComparison] = useState<{
@@ -212,6 +235,7 @@ export const Workspace = forwardRef<
   }>();
   const [cliInfo, setCliInfo] = useState(false);
   const [loadedFontPath, setLoadedFontPath] = useState("");
+  const [failedSource, setFailedSource] = useState({ path: "", attempt: 0 });
   const [buffers, setBuffers] = useState<Record<string, Buffer>>({});
   const buffersRef = useRef(buffers);
   const contentVersions = useRef(new Map<string, number>());
@@ -320,8 +344,11 @@ export const Workspace = forwardRef<
     setGroups(next);
   }
   function putBuffer(next: Buffer) {
-    if (buffersRef.current[next.path]?.content !== next.content)
+    if (buffersRef.current[next.path]?.content !== next.content) {
       contentVersions.current.set(next.path, (contentVersions.current.get(next.path) ?? 0) + 1);
+      for (const group of groupsRef.current)
+        if (group.diagnostic?.path === next.path) patchGroup(group.id, { diagnostic: undefined });
+    }
     buffersRef.current = { ...buffersRef.current, [next.path]: next };
     setBuffers(buffersRef.current);
   }
@@ -419,7 +446,7 @@ export const Workspace = forwardRef<
       const current = buffersRef.current[activePath];
       const group = groupsRef.current.find(({ id }) => id === activeId);
       if (
-        currentSectionMove.current !== move || locked.current || !current ||
+        currentSectionMove.current !== move || (locked.current && !pendingSave.current) || !current ||
         current.content !== outlineSource || contentVersions.current.get(activePath) !== contentVersion ||
         group?.path !== activePath || group.tab !== tab
       ) return false;
@@ -529,7 +556,7 @@ export const Workspace = forwardRef<
         }
       })()
       .catch(() => {
-        if (live) notify(t("字体 {0} 无法加载，已使用内置回退字体。", installedFont ?? fontSource), true);
+        if (live) notify(t("字体 {0} 无法加载，已使用内置回退字体。", installedFont ?? fontSource), "warning");
       });
     return () => {
       live = false;
@@ -553,27 +580,7 @@ export const Workspace = forwardRef<
       ? 3000
       : 500;
     const timer = setTimeout(() => {
-      void desktop()
-        .recovery(
-          file,
-          dirty
-            ? {
-                revision: project.revision,
-                ...textSnapshot(dirtyBuffers),
-                ...(directoryDirty
-                  ? {
-                      positions: project.contents.entries.map(
-                        ({ id, position }) => ({ id, position }),
-                      ),
-                    }
-                  : {}),
-                ...(settingsDirty ? { settings } : {}),
-              }
-            : null,
-        )
-        .catch((error) =>
-          notify(t("恢复草稿保存失败：") + String(error), true),
-        );
+      void persistRecovery();
     }, delay);
     return () => clearTimeout(timer);
   }, [
@@ -589,6 +596,7 @@ export const Workspace = forwardRef<
     notify,
   ]);
   async function execute(work: () => Promise<unknown>) {
+    while (pendingSave.current) await pendingSave.current;
     if (locked.current || publicationBusy) return;
     locked.current = true;
     setOperation("work");
@@ -616,7 +624,6 @@ export const Workspace = forwardRef<
       });
       return;
     }
-    if (tab !== "source" && !(await flush(false))) return;
     patchGroup(activeId, {
       tab: "source",
       reveal: { path: activePath, line: heading.line, key: Date.now() },
@@ -630,15 +637,19 @@ export const Workspace = forwardRef<
     const target = groupsRef.current.find(
       (g) => g.id === (drop.group ?? activeId),
     );
+    const project = projectRef.current;
     const current = target && buffersRef.current[target.path];
+    const source = drop.resource ?? drop.token;
     if (
-      !drop.token ||
+      !source ||
       !project ||
       !target ||
       !current ||
       project.readonly ||
       drop.document !== current.path ||
       drop.target !== target.tab ||
+      (drop.resource && (drop.resource.project !== file || target.tab !== "write")) ||
+      project.files.some((item) => item.path === current.path && item.readonly) ||
       !isManuscript(project, current.path)
     ) {
       notify(
@@ -647,8 +658,8 @@ export const Workspace = forwardRef<
       );
       return;
     }
-    if (locked.current) {
-      notify(t("正在处理工程，请稍后重新拖入。"), true);
+    if (locked.current && !pendingSave.current) {
+      notify(t("正在处理工程，请稍后重新拖入。"), "warning");
       return;
     }
     const marker = "MDKDROP" + crypto.randomUUID().replaceAll("-", "");
@@ -657,28 +668,25 @@ export const Workspace = forwardRef<
     if (!draft || !editor) throw new Error(t("编辑器尚未就绪。"));
     setActiveId(target.id);
     await execute(async () => {
+      const group = groupsRef.current.find(({ id }) => id === target.id);
+      if (group?.path !== target.path || group.tab !== target.tab ||
+          buffersRef.current[current.path]?.content !== current.content)
+        throw new Error(t("资源插入位置已变化，请重新插入。"));
       const others = Object.values(buffersRef.current).filter(
         (b) => b.path !== current.path && b.content !== b.saved,
       );
       const result = await desktop().invoke(
         "insertResources",
         file,
-        drop.token!,
+        source,
         {
-          revision: project.revision,
+          revision: projectRef.current!.revision,
           text: { path: current.path, content: draft.content },
           marker,
           ...(others.length
             ? { texts: others.map(({ path, content }) => ({ path, content })) }
             : {}),
-          ...(directoryDirty
-            ? {
-                positions: project.contents.entries.map(({ id, position }) => ({
-                  id,
-                  position,
-                })),
-              }
-            : {}),
+          outline: directoryRef.current ? changedOutlineNodes(savedOutline.current, directoryRef.current) : undefined,
           ...(settingsDirty ? { settings } : {}),
         },
       );
@@ -690,9 +698,9 @@ export const Workspace = forwardRef<
         content: result.content,
         saved: result.content,
       });
+      setDirectoryDraft();
       setProject(result.project);
       setSettings(result.project.settings);
-      setDirectoryDirty(false);
       setSettingsDirty(false);
       await desktop().recovery(file, null);
       notify(t("已插入 ") + result.resources.length + t(" 个资源。"));
@@ -700,7 +708,7 @@ export const Workspace = forwardRef<
   }
   async function insertFromPicker(groupId: string) {
     const group = groupsRef.current.find((item) => item.id === groupId);
-    if (!group || project?.readonly || locked.current) return;
+    if (!group || projectRef.current?.readonly || (locked.current && !pendingSave.current)) return;
     const picked = await desktop().pickDocumentResources();
     if (picked)
       await insertDrop({
@@ -714,7 +722,7 @@ export const Workspace = forwardRef<
   }
   async function pasteImage(groupId: string, image: File) {
     const group = groupsRef.current.find((item) => item.id === groupId);
-    if (!group || project?.readonly || locked.current) return;
+    if (!group || projectRef.current?.readonly || (locked.current && !pendingSave.current)) return;
     if (image.size > 16 * 1024 * 1024)
       throw new Error(t("剪贴板图片超过 16 MiB。"));
     const pasted = await desktop().pasteDocumentImage(
@@ -762,14 +770,17 @@ export const Workspace = forwardRef<
           : loaded.projectId
             ? ""
             : stringify(loaded.settings);
-        current = {
-          path,
-          content,
-          saved: item ? content : "",
-          pagination:
-            current?.content === content ? current.pagination : undefined,
-        };
-        putBuffer(current);
+        const latest = buffersRef.current[path];
+        if (latest && latest !== current) current = latest;
+        else {
+          current = {
+            path,
+            content,
+            saved: item ? content : "",
+            pagination: current?.content === content ? current.pagination : undefined,
+          };
+          putBuffer(current);
+        }
       }
     } else if (current) {
       const next = { ...buffersRef.current };
@@ -818,6 +829,7 @@ export const Workspace = forwardRef<
       outlinePath: undefined,
       revision: g.revision + 1,
       reveal: undefined,
+      diagnostic: undefined,
       heading,
       cursor: resume?.cursor ?? { line: 1, column: 1 },
       visualCursor: undefined,
@@ -912,14 +924,7 @@ export const Workspace = forwardRef<
       ) {
         if (!live) return;
         if (draft.positions) {
-          const positions = new Map(
-            draft.positions.map((item) => [item.id, item.position]),
-          );
-          loaded.contents.entries = loaded.contents.entries.map((entry) => ({
-            ...entry,
-            position: positions.get(entry.id) ?? entry.position,
-          }));
-          setDirectoryDirty(true);
+          setDirectoryDraft(recoverOutline(loaded.contents.entries, draft.positions));
         }
         const texts = [
           ...(draft.text ? [draft.text] : []),
@@ -952,6 +957,8 @@ export const Workspace = forwardRef<
           setSettings(draft.settings);
           setSettingsDirty(true);
         }
+        if (draft.revision !== loaded.revision)
+          setDiskChange({ revision: loaded.revision });
         loaded.revision = draft.revision;
         setProject({ ...loaded });
       } else if (live && draft) await desktop().recovery(file, null);
@@ -966,21 +973,34 @@ export const Workspace = forwardRef<
     };
   }, [initialProject, initialView, initialFragment]);
 
-  function makeSnapshot(submitted = Object.values(buffersRef.current)) {
+  function captureSave() {
+    return {
+      buffers: buffersRef.current,
+      directory: directoryRef.current,
+      settings: settingsRef.current,
+    };
+  }
+  function makeSnapshot(submitted = Object.values(buffersRef.current), {
+    syncDirectory = true, directoryOnly = false, draft = false,
+    captured = captureSave(),
+  } = {}): SaveSnapshot {
     const project = projectRef.current!;
+    const entries = syncDirectory ? captured.directory : undefined;
+    const settings = captured.settings;
+    const outline = entries && !draft ? changedOutlineNodes(savedOutline.current, entries) : undefined;
     return {
       revision: project.revision,
-      ...textSnapshot(submitted),
-      ...(directoryDirty
-        ? {
-            positions: project.contents.entries.map(({ id, position }) => ({
-              id,
-              position,
-            })),
-          }
-        : {}),
-      ...(settingsDirty ? { settings } : {}),
+      ...(!directoryOnly && textSnapshot(submitted)),
+      ...(outline?.length ? { outline } : {}),
+      ...(entries && draft ? { positions: entries.map(({ id, position }) => ({ id, position })) } : {}),
+      ...(!directoryOnly && settings.dirty ? { settings: settings.value } : {}),
     };
+  }
+  function persistRecovery() {
+    const snapshot = makeSnapshot(undefined, { draft: true });
+    return desktop().recovery(file,
+      snapshot.text || snapshot.texts || snapshot.positions || snapshot.settings ? snapshot : null,
+    ).catch((error) => notify(t("恢复草稿保存失败：") + String(error), true));
   }
   async function reloadDisk(discard = false) {
     if (
@@ -1034,10 +1054,10 @@ export const Workspace = forwardRef<
       groupsRef.current = updated;
       setBuffers(next);
       setGroups(updated);
+      setDirectoryDraft();
       setProject(loaded);
       setSettings(loaded.settings);
       setSettingsDirty(false);
-      setDirectoryDirty(false);
       setLastSaved("");
       setDiskChange((previous) =>
         !previous ||
@@ -1068,7 +1088,7 @@ export const Workspace = forwardRef<
       basename(file).replace(/\.(mdk|md)$/i, "") + t("-草稿") + extension,
     );
     if (!output) return;
-    await desktop().invoke("copyDraft", file, output, makeSnapshot());
+    await desktop().invoke("copyDraft", file, output, makeSnapshot(undefined, { draft: true }));
     notify(t("已另存草稿副本。"));
   }
   async function compareDisk() {
@@ -1082,23 +1102,33 @@ export const Workspace = forwardRef<
     });
   }
 
-  async function flush(
-    syncDirectory = true,
+  async function commitChanges(
+    syncDirectory: boolean,
     changeAccess?: (snapshot: SaveSnapshot) => Promise<AccessChangeResult>,
+    directoryOnly = false,
+    captured = captureSave(),
   ): Promise<boolean> {
     const project = projectRef.current;
-    // The watcher is advisory. The atomic save verifies the current revision,
-    // even if the original bytes were restored after a conflict notification.
-    const submitted = Object.values(buffersRef.current).filter(
-      (b) => b.content !== b.saved,
-    );
-    if (
-      !project ||
-      !file ||
-      !(changeAccess || submitted.length || directoryDirty || settingsDirty)
-    )
+    if (!project || !file) return true;
+    const submittedDirectory = syncDirectory ? captured.directory : undefined;
+    const submitted = directoryOnly ? [] : Object.values(captured.buffers).flatMap((buffer) => {
+      const current = buffersRef.current[buffer.path];
+      if (!current || current.saved === buffer.content) return [];
+      // A generated control may have been updated by the preceding snapshot.
+      if (buffer.content === buffer.saved && (
+        (buffer.path === "contents.toml" && submittedDirectory) ||
+        (buffer.path === "settings.toml" && captured.settings.dirty) ||
+        (buffer.path === CONTENTS_MARKDOWN_PATH && project.files.some(({ path, readonly }) => path === buffer.path && readonly))
+      )) return [];
+      return [{ ...buffer, saved: current.saved }];
+    });
+    const snapshot = makeSnapshot(submitted, { syncDirectory, directoryOnly, captured });
+    if (!(changeAccess || submitted.length || snapshot.outline?.length || snapshot.settings)) {
+      if (submittedDirectory && directoryRef.current === submittedDirectory)
+        setDirectoryDraft();
       return true;
-    const snapshot = makeSnapshot(submitted);
+    }
+
     let loaded: MdkProject;
     let recoveryWarning: string | undefined;
     if (changeAccess) {
@@ -1106,113 +1136,135 @@ export const Workspace = forwardRef<
       loaded = result.project;
       recoveryWarning = result.recoveryWarning;
     } else {
-      await desktop()
-        .recovery(file, snapshot)
-        .catch((error) => notify(t("恢复草稿保存失败：") + String(error), true));
-      loaded = await desktop().invoke("saveSnapshot", file, {
-        ...snapshot,
-        ...(!syncDirectory ? { positions: undefined } : {}),
-      });
+      await persistRecovery();
+      try {
+        loaded = await desktop().invoke("saveSnapshot", file, snapshot);
+      } catch (error) {
+        const invalid = submitted.find(buffer => {
+          const issue = sourceIssue(buffer.path, buffer.content, project.projectId ? project.mode : undefined);
+          return issue && String(error).includes(issue.message);
+        });
+        if (!invalid) throw error;
+        setFailedSource(previous => ({ path: invalid.path, attempt: previous.attempt + 1 }));
+        return false;
+      }
     }
-    for (const b of submitted)
-      putBuffer({ ...buffersRef.current[b.path], saved: b.content });
-    if (directoryDirty && syncDirectory) setDirectoryDirty(false);
-    if (directoryDirty && !syncDirectory)
-      loaded.contents.entries = project.contents.entries;
-    if (settingsDirty) setSettingsDirty(false);
-    setProject(loaded);
-    setSettings(loaded.settings);
+    for (const b of submitted) {
+      const current = buffersRef.current[b.path];
+      if (current) putBuffer({ ...current, saved: b.content });
+    }
+    if (submittedDirectory && directoryRef.current === submittedDirectory)
+      setDirectoryDraft();
+    const contentsSaved = submitted.some(({ path }) => path === "contents.toml");
+    setProject(loaded, directoryRef.current ??
+      (!contentsSaved && !snapshot.outline?.length ? projectRef.current?.contents.entries : undefined));
+    const latestSettings = settingsRef.current;
+    if (snapshot.settings && latestSettings.value === snapshot.settings) {
+      settingsRef.current = { value: loaded.settings, dirty: false };
+      setSettingsDirty(false);
+      setSettings(loaded.settings);
+    } else if (!latestSettings.dirty && (changeAccess || submitted.some(({ path }) => path === "settings.toml" || path === "mdk.toml"))) {
+      setSettings(loaded.settings);
+    }
     setDiskChange((previous) =>
       previous === diskChange ? undefined : previous,
     );
+    // The commit only changed these control buffers. Do not reload or bump the
+    // revisions of manuscripts, even if they are open in both editor groups.
     for (const control of [
-      directoryDirty && syncDirectory ? "contents.toml" : "",
-      settingsDirty ? "settings.toml" : "",
-      loaded.files.some(
-        (item) => item.path === CONTENTS_MARKDOWN_PATH && item.readonly,
-      )
-        ? CONTENTS_MARKDOWN_PATH
-        : "",
+      ...(submittedDirectory ? ["contents.toml"] : []),
+      ...(snapshot.settings ? ["settings.toml"] : []),
+      ...(loaded.files.some((item) => item.path === CONTENTS_MARKDOWN_PATH && item.readonly)
+        ? [CONTENTS_MARKDOWN_PATH] : []),
     ]) {
       const current = buffersRef.current[control];
-      if (current && current.content === current.saved) {
-        const content = (await desktop().invoke("readText", file, control))
-          .content;
+      if (!current || current.content !== current.saved) continue;
+      try {
+        const { content } = await desktop().invoke("readText", file, control);
         const latest = buffersRef.current[control];
-        if (latest)
-          putBuffer(
-            latest === current
-              ? { path: control, content, saved: content }
-              : { ...latest, saved: content },
-          );
+        if (latest && content !== latest.saved)
+          putBuffer(latest === current
+            ? { path: control, content, saved: content }
+            : { ...latest, saved: content });
+      } catch (error) {
+        notify(String(error), true);
       }
     }
-    if (
-      buffersRef.current[CONTENTS_MARKDOWN_PATH] &&
-      !loaded.files.some((item) => item.path === CONTENTS_MARKDOWN_PATH)
-    )
-      await refreshBuffers(loaded);
-    if (syncDirectory && !changeAccess) {
-      const unsaved = textSnapshot(Object.values(buffersRef.current));
-      await desktop().recovery(
-        file,
-        unsaved.text || unsaved.texts
-          ? { revision: loaded.revision, ...unsaved }
-          : null,
-      );
+    if (buffersRef.current[CONTENTS_MARKDOWN_PATH] &&
+        !loaded.files.some((item) => item.path === CONTENTS_MARKDOWN_PATH)) {
+      const { [CONTENTS_MARKDOWN_PATH]: removed, ...remaining } = buffersRef.current;
+      if (removed.content === removed.saved) {
+        buffersRef.current = remaining;
+        setBuffers(remaining);
+      }
+      const fallback = loaded.contents.entries.find((entry) => entry.path)?.path ?? "contents.toml";
+      for (const group of groupsRef.current)
+        if (group.path === CONTENTS_MARKDOWN_PATH)
+          await loadFile(fallback, loaded, "source", group.id, undefined, true);
     }
+    if (!changeAccess) await persistRecovery();
     setLastSaved(
       new Date().toLocaleTimeString(appLocale(), {
         hour: "2-digit",
         minute: "2-digit",
       }),
     );
-    if (recoveryWarning) notify(recoveryWarning, true);
+    if (recoveryWarning) notify(recoveryWarning, "warning");
     else if (changeAccess) notify(t("访问保护已更新。"));
     return true;
   }
+
+  const committing = useRef<Promise<boolean> | null>(null);
+  async function flush(
+    syncDirectory = true,
+    changeAccess?: (snapshot: SaveSnapshot) => Promise<AccessChangeResult>,
+    directoryOnly = false,
+    captured = captureSave(),
+  ): Promise<boolean> {
+    while (committing.current) await committing.current.catch(() => false);
+    const task = commitChanges(syncDirectory, changeAccess, directoryOnly, captured);
+    committing.current = task;
+    try {
+      return await task;
+    } finally {
+      committing.current = null;
+    }
+  }
+
   const flushRef = useRef(flush);
   flushRef.current = flush;
-  function startSave() {
-    if (pendingSave.current) return pendingSave.current;
-    if (locked.current) return Promise.resolve(false);
+  function startSave(kind: "auto" | "manual" | "directory" = "auto", savePublication?: () => Promise<boolean>) {
+    const previous = pendingSave.current;
+    if (previous && kind !== "manual") return previous;
+    if (locked.current && !previous) return Promise.resolve(false);
+    const captured = captureSave();
     locked.current = true;
-    setOperation("save");
-    const saving = flushRef
-      .current()
+    const run = async () => (await flushRef.current(true, undefined, kind === "directory", captured)) &&
+      ((await savePublication?.()) ?? true);
+    const saving = (previous ? previous.then(run) : run())
       .catch((error) => {
+        if (captured.directory) failedDirectorySave.current = captured.directory;
         notify(String(error).replace(/^Error: /, ""), true);
         return false;
       })
       .finally(() => {
-        pendingSave.current = null;
-        locked.current = false;
-        setOperation(null);
+        if (pendingSave.current === saving) {
+          pendingSave.current = null;
+          locked.current = false;
+        }
       });
     pendingSave.current = saving;
     return saving;
   }
-  async function saveDocument() {
+  function saveDocument() {
     if (
       !projectRef.current ||
       projectRef.current.readonly ||
       publicationBusy ||
-      manualSavePending.current ||
       (locked.current && !pendingSave.current)
     )
       return;
-    manualSavePending.current = true;
-    clearTimeout(saveFeedbackTimer.current);
-    setManualSave("saving");
-    let saved = false;
-    try {
-      saved = (!pendingSave.current || (await pendingSave.current)) &&
-        (await startSave()) && ((await publicationRef.current?.save()) ?? true);
-    } finally {
-      manualSavePending.current = false;
-      setManualSave(saved ? "saved" : undefined);
-      if (saved) saveFeedbackTimer.current = setTimeout(() => setManualSave(undefined), 2400);
-    }
+    void startSave("manual", deliveryOpen ? publicationRef.current?.save : undefined);
   }
   async function renameArchive() {
     if (standalone || !projectRef.current) return;
@@ -1261,8 +1313,7 @@ export const Workspace = forwardRef<
     publicationBusy,
   };
   async function saveWorkspace(changeAccess?: (snapshot: SaveSnapshot) => Promise<AccessChangeResult>) {
-    while (pendingSave.current)
-      if (!(await pendingSave.current)) return false;
+    while (pendingSave.current) await pendingSave.current;
     if (locked.current) throw new Error(t("正在处理工程，请稍后再试。"));
     locked.current = true;
     setOperation("work");
@@ -1296,6 +1347,21 @@ export const Workspace = forwardRef<
     }, preferences.autosaveInterval * 1000);
     return () => clearInterval(timer);
   }, [file, preferences.autosave, preferences.autosaveInterval]);
+  useEffect(() => {
+    if (!draftReady || !directoryDraft || !liveDirectorySync || operation || publicationBusy ||
+        (diskChange && diskChange.revision !== project?.revision) ||
+        failedDirectorySave.current === directoryDraft) return;
+    const attempt = () => {
+      if (directoryRef.current !== directoryDraft) return;
+      if (locked.current) {
+        timer = setTimeout(attempt, 60);
+        return;
+      }
+      void startSave("directory");
+    };
+    let timer = setTimeout(attempt, 60);
+    return () => clearTimeout(timer);
+  }, [draftReady, directoryDraft, liveDirectorySync, operation, publicationBusy, diskChange, project?.revision]);
   async function openFile(path: string, groupId = activeId, entryId?: string, fragment?: string) {
     if (!project) return;
     const group = groupsRef.current.find(({ id }) => id === groupId);
@@ -1322,7 +1388,7 @@ export const Workspace = forwardRef<
       );
       return;
     }
-    if (path === "contents.toml" && directoryDirty) {
+    if (path === "contents.toml" && directoryRef.current) {
       if (
         !(await ask({
           title: t("更新目录后打开源码？"),
@@ -1333,24 +1399,52 @@ export const Workspace = forwardRef<
         }))
       )
         return;
-      if (!(await flush(true))) return;
-    } else if (!(await flush(false))) return;
+      while (pendingSave.current) await pendingSave.current;
+      if (!(await flush())) return;
+    }
     const loaded = projectRef.current ?? project;
     await loadFile(path, loaded, "preview", groupId, entryId, true, fragment);
   }
+  const navigateIssue = useRef<(issue: ValidationIssue) => Promise<void>>(async () => {});
+  navigateIssue.current = async issue => {
+    if ((locked.current && !pendingSave.current) || publicationBusy) {
+      notify(t("正在处理工程，请稍后再试。"), "info");
+      return;
+    }
+    const loaded = projectRef.current;
+    const path = issue.location?.path ?? issue.path;
+    if (!loaded || !path || (!issueFiles.has(path) && !buffersRef.current[path])) return;
+    const open = groupsRef.current.filter(group => group.path === path);
+    const group = open.find(group => group.id === activeId) ?? open[0] ??
+      groupsRef.current.find(group => group.id === activeId);
+    if (!group) return;
+    try {
+      showEditor();
+      setDeliveryOpen(false);
+      setActiveId(group.id);
+      await loadFile(path, loaded, "source", group.id, group.path === path ? group.entryId : undefined, true);
+      const buffer = buffersRef.current[path];
+      if (!buffer) return;
+      const diagnostic = issue.field ? fieldLocation(path, buffer.content, issue.field) : undefined;
+      const location = diagnostic ?? (issue.location && currentLocation(buffer.content, issue.location));
+      if (location) patchGroup(group.id, { diagnostic: { ...location } });
+      else if (issue.location) notify(t("报错位置已更改，请重新校验。"), "info", path);
+    } catch (error) {
+      notify(String(error), "error", path);
+    }
+  };
+  const openIssue = useCallback((issue: ValidationIssue) => { void navigateIssue.current(issue); }, []);
   async function selectFile(
     path: string,
     groupId = activeId,
     entryId?: string,
     fragment?: string,
   ) {
-    if (pendingSave.current && !(await pendingSave.current)) return;
-    if (publicationBusy || (locked.current && !navigating.current)) return;
+    if (publicationBusy || (locked.current && !pendingSave.current)) return;
     setDeliveryOpen(false);
     queuedNavigation.current.set(groupId, { path, entryId, fragment });
     if (navigating.current) return;
     navigating.current = true;
-    locked.current = true;
     try {
       for (const [id, target] of queuedNavigation.current) {
         queuedNavigation.current.delete(id);
@@ -1362,16 +1456,13 @@ export const Workspace = forwardRef<
       notify(error instanceof Error ? error.message : String(error), true);
     } finally {
       navigating.current = false;
-      locked.current = false;
     }
   }
   async function changeTab(next: Tab, groupId = activeId) {
     if (standalone && next === "settings")
       throw new Error(t("单 Markdown 工程没有 settings.toml。"));
     const target = groupsRef.current.find((g) => g.id === groupId);
-    if (!target || (next !== "reader" && target.tab !== "reader" && !(await flush(false))))
-      return false;
-    if (groupsRef.current.find((g) => g.id === groupId)?.path !== target.path) return false;
+    if (!target) return false;
     const targetBuffer = buffersRef.current[target.path];
     next = editorView(
       editorFileKind(project, target.path),
@@ -1391,7 +1482,7 @@ export const Workspace = forwardRef<
     return true;
   }
   async function resumeDocument() {
-    if (!resumePosition || !project || !(await flush(false))) return;
+    if (!resumePosition || !project) return;
     const loaded = projectRef.current ?? project;
     const entry = loaded.contents.entries.find(({ id, path }) =>
       id === resumePosition.entryId && path === resumePosition.path,
@@ -1424,58 +1515,48 @@ export const Workspace = forwardRef<
       }))
     )
       return;
-    setBuffer({ ...buffer, content: buffer.saved, pagination: undefined });
+    const current = buffersRef.current[buffer.path];
+    if (!current) return;
+    setBuffer({ ...current, content: current.saved, pagination: undefined });
     setRevision((value) => value + 1);
   }
-  async function applyOutline(entries: MdkEntry[]) {
-    if (!project) return;
-    if (project.readonly)
-      throw new Error(t("未知 mode 的内容只读，请显式切换到 00 后编辑。"));
-    if (dirtyBuffers.some((b) => b.path === "contents.toml"))
-      throw new Error(t("请先保存或撤销 contents.toml 的源码更改。"));
-    if (settingsDirty) throw new Error(t("请先保存工程设置，再调整目录。"));
-    if (
-      project.files.filter(
-        (item) =>
-          item.path.startsWith("markdown/") && item.path.endsWith(".md"),
-      ).length > preferences.directorySyncThreshold
-    ) {
-      setProject({ ...project, contents: { ...project.contents, entries } });
-      setDirectoryDirty(true);
-    } else {
-      const loaded = await desktop().invoke(
-        "reorderEntries",
-        file,
-        entries.map(({ id, position }) => ({ id, position })),
-      );
-      setProject(loaded);
-      setDirectoryDirty(false);
-      await refreshBuffers(loaded);
+  function applyOutline(move: (entries: MdkEntry[]) => MdkEntry[]) {
+    const project = projectRef.current;
+    if (!project || busy || (locked.current && !pendingSave.current)) return;
+    try {
+      if (project.readonly)
+        throw new Error(t("未知 mode 的内容只读，请显式切换到 00 后编辑。"));
+      const control = buffersRef.current["contents.toml"];
+      if (control && control.content !== control.saved)
+        throw new Error(t("请先保存或撤销 contents.toml 的源码更改。"));
+      if (settingsRef.current.dirty) throw new Error(t("请先保存工程设置，再调整目录。"));
+      const entries = move(project.contents.entries);
+      if (entries === project.contents.entries) return;
+      setDirectoryDraft(entries);
+      displayProject({ ...project, contents: { ...project.contents, entries } });
+    } catch (error) {
+      notify(String(error).replace(/^Error: /, ""), true);
     }
   }
   async function addEntry(parent?: MdkEntry) {
     if (parent && parent.position.split(".").length >= MAX_OUTLINE_DEPTH)
       throw new Error(t("目录超过实现支持的 128 层。"));
     if (!project || !(await flush())) return;
-    let index = 1;
-    while (
-      project.files.some(
-        (item) => item.path === `markdown/${String(index).padStart(3, "0")}.md`,
-      )
-    )
-      index++;
     const filename = await ask({
       title: t("新建文稿"),
       input: true,
-      initial: String(index).padStart(3, "0") + ".md",
+      initial: nextManuscriptName(projectRef.current!.files),
       confirm: t("创建文稿"),
     });
     if (!filename) return;
-    const before = new Set(project.contents.entries.map((entry) => entry.id));
+    const name = filename.trim().replace(/(?:\.md)+$/i, "").trimEnd();
+    if (!name || name === "." || name === "..")
+      throw new Error(t("文件名为空或包含非法字符。"));
+    const before = new Set(projectRef.current!.contents.entries.map((entry) => entry.id));
     let loaded = await desktop().invoke(
       "addEntry",
       file,
-      filename,
+      name,
       parent?.id ?? activeEntry?.id,
     );
     const added = loaded.contents.entries.find(
@@ -1538,11 +1619,6 @@ export const Workspace = forwardRef<
       await refreshBuffers(loaded);
       return;
     }
-    if (action === "open-side") {
-      const target = splitEditor();
-      await openFile(path, target);
-      return;
-    }
     if (standalone)
       throw new Error(t("单 Markdown 工程不支持文稿编排或工程文件管理。"));
     if (action === "extract-resources") return extractResources([path]);
@@ -1551,14 +1627,6 @@ export const Workspace = forwardRef<
       return importResource(
         isFixedResourceFolder(path) ? resourceRoot : path,
         action === "import-files" ? "files" : "folders",
-      );
-    if (entry && ["up", "down", "indent", "outdent"].includes(action))
-      return applyOutline(
-        adjustOutline(
-          project.contents.entries,
-          entry.id,
-          action as "up" | "down" | "indent" | "outdent",
-        ),
       );
     if (action === "child") return addEntry(entry);
     if (!(await flush())) return;
@@ -1794,7 +1862,7 @@ export const Workspace = forwardRef<
       const state = shortcutActions.current;
       if (!event.repeat) {
         if (action.id === "save") void state.saveDocument();
-        else if (!locked.current) {
+        else if (!locked.current || pendingSave.current) {
           if (action.id === "split") state.splitEditor();
           else {
             const group = groupsRef.current[action.id === "left" ? 0 : 1];
@@ -1832,21 +1900,58 @@ export const Workspace = forwardRef<
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", stop);
   }
-  if (!file)
-    return (
-      <div className="workspace-empty">
-        <h1>{t("未打开工程")}</h1>
-        <button className="button primary" onClick={onOpen}>
-          <FolderOpen size={17} />
-          {t("打开工程")}
-        </button>
-      </div>
-    );
+  const currentTreeHandlers: ProjectTreeHandlers = {
+    onExtractSelection: (paths) =>
+      void execute(() => extractResources(paths, true)),
+    onOpen: (path, entryId) => void selectFile(path, activeId, entryId),
+    onMove: (id, parent, before) =>
+      applyOutline((entries) => moveOutlineNode(entries, id, parent, before)),
+    onAction: (action, path, entry) => {
+      if (action === "open-side") {
+        void selectFile(path, splitEditor());
+        return;
+      }
+      if (
+        entry &&
+        (action === "up" || action === "down" || action === "indent" || action === "outdent")
+      )
+        applyOutline((entries) => adjustOutlineNode(entries, entry.id, action));
+      else void execute(() => treeAction(action, path, entry));
+    },
+  };
+  const latestTreeHandlers = useRef(currentTreeHandlers);
+  useLayoutEffect(() => {
+    latestTreeHandlers.current = currentTreeHandlers;
+  });
+  // Changes to editor text or cursor state do not rebuild the project tree.
+  const treeHandlers = useMemo<ProjectTreeHandlers>(
+    () => ({
+      onExtractSelection: (paths) =>
+        latestTreeHandlers.current.onExtractSelection?.(paths),
+      onOpen: (...args) => latestTreeHandlers.current.onOpen(...args),
+      onMove: (...args) => latestTreeHandlers.current.onMove(...args),
+      onAction: (...args) => latestTreeHandlers.current.onAction(...args),
+    }),
+    [],
+  );
   const documentPath = (tab === "reader" ? outlinePath : activePath) || t("未选择文件");
   return (
     <div
       className={`editor-workspace ${project?.mode === "00" ? "mode-default" : ""} ${busy ? "is-busy" : ""} ${!deliveryOpen && tab === "reader" && supportsReadingMode(project) && reading.style.hideSidebars ? "reader-hide-sidebars" : ""}`}
     >
+      {project && Object.values(buffers)
+        .filter(buffer => (buffer.path === "mimetype" || /\.(?:json|toml)$/i.test(buffer.path)) &&
+          (buffer.content !== buffer.saved || groups.some(group => group.path === buffer.path && group.tab === "source")))
+        .map(buffer => (
+          <SourceIssueMessage
+            key={buffer.path + ":" + (failedSource.path === buffer.path ? failedSource.attempt : 0)}
+            path={buffer.path}
+            content={buffer.content}
+            mode={project.projectId ? project.mode : undefined}
+            onOpen={openIssue}
+          />
+        ))}
+      {project && <IssueMessage issueFiles={issueFiles} onOpen={openIssue} issues={project.issues} readonly={project.readonly} source={t("工程诊断")} />}
       <aside className="outline-panel" style={{ width: sidebarWidth }}>
         <div className="project-heading">
           <span className="project-caption">{t("当前工程")}</span>
@@ -1991,8 +2096,8 @@ export const Workspace = forwardRef<
             </div>
             <ProjectTree
               view={treeView}
-              entries={project?.contents.entries ?? []}
-              files={project?.files ?? []}
+              entries={project?.contents.entries ?? emptyEntries}
+              files={project?.files ?? emptyFiles}
               selected={tab === "reader" ? outlinePath : activePath}
               selectedEntryId={
                 tab === "reader" && outlinePath !== activePath
@@ -2005,29 +2110,10 @@ export const Workspace = forwardRef<
               busy={busy}
               readOnly={standalone || project?.readonly}
               showResources={!!project && !standalone}
+              resourceProject={file}
               fileSelection={fileSelection}
               onFileSelection={setFileSelection}
-              onExtractSelection={(paths) =>
-                void execute(() => extractResources(paths, true))
-              }
-              onOpen={(path, entryId) =>
-                void selectFile(path, activeId, entryId)
-              }
-              onMove={(id, parent, index) =>
-                void execute(() =>
-                  applyOutline(
-                    moveOutlineToIndex(
-                      project!.contents.entries,
-                      id,
-                      parent,
-                      index,
-                    ),
-                  ),
-                )
-              }
-              onAction={(action, path, entry) =>
-                void execute(() => treeAction(action, path, entry))
-              }
+              {...treeHandlers}
             />
           </section>
           <SplitHandle
@@ -2061,7 +2147,7 @@ export const Workspace = forwardRef<
         {directoryDirty && (
           <button
             className="pending-directory"
-            onClick={() => void execute(() => flush())}
+            onClick={() => void saveDocument()}
           >
             {t("目录有待同步变更 · 更新目录")}
           </button>
@@ -2122,7 +2208,7 @@ export const Workspace = forwardRef<
             {!deliveryOpen && resumePosition && project && isManuscript(project, resumePosition.path) &&
               project.files.some(({ path, is_text }) => path === resumePosition.path && is_text) && (
               <button type="button" className="button small" disabled={busy}
-                title={resumePosition.path} onClick={() => void execute(resumeDocument)}>
+                title={resumePosition.path} onClick={() => void resumeDocument().catch((error) => notify(String(error), true))}>
                 {t("从上次关闭的位置开始")}
               </button>
             )}
@@ -2181,20 +2267,8 @@ export const Workspace = forwardRef<
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => void saveDocument()}
             >
-              {manualSave === "saving" ? (
-                <LoaderCircle size={15} className="save-spinner" />
-              ) : manualSave === "saved" ? (
-                <Check size={15} />
-              ) : (
-                <Save size={15} />
-              )}
-              <span role="status" className="save-label">
-                {manualSave === "saving"
-                  ? t("正在保存…")
-                  : manualSave === "saved" && !hasUnsavedChanges
-                    ? t("已保存")
-                    : t("保存")}
-              </span>
+              <Save size={15} />
+              <span className="save-label">{t("保存")}</span>
               {saveKey && <kbd>{saveKey}</kbd>}
             </button>
             <button
@@ -2211,6 +2285,9 @@ export const Workspace = forwardRef<
         </div>
         {diskChange && (
           <div className="disk-change-bar" role="status">
+            <CurrentMessage level="warning" source={basename(file)} announce={false}
+              text={[diskChange.revision ? t("磁盘文件已变化") : t("磁盘文件暂不可读取"),
+                dirty && t("本地修改已保留。另存副本将把本地草稿应用到磁盘版本。")].filter(Boolean).join(" ")} />
             <strong>
               {diskChange.revision
                 ? t("磁盘文件已变化")
@@ -2266,7 +2343,7 @@ export const Workspace = forwardRef<
             onPublicationDirty={setPublicationDirty}
             onPublicationBusy={setPublicationBusy}
             issueFiles={issueFiles}
-            onOpenIssue={(path) => void selectFile(path)}
+            onOpenIssue={openIssue}
             busy={busy}
           />
         )}
@@ -2334,7 +2411,6 @@ export const Workspace = forwardRef<
                 directoryDirty={directoryDirty}
                 notify={notify}
                 execute={execute}
-                flush={() => flushRef.current()}
                 saveDocument={saveDocument}
                 openFile={(path, fragment) => selectFile(path, group.id, undefined, fragment)}
                 onFindState={(results, hit) => {

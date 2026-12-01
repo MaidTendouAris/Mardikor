@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import type { AppTheme } from "../shared/desktop";
 import { appLocale, t } from "../shared/i18n";
 import {
+  formatPlaybackTime,
   previewMediaKind,
   previewMediaMime,
   type MediaViewerInfo,
@@ -33,6 +34,43 @@ import {
 
 export const mediaScheme = "mardikor-media";
 const src = `${mediaScheme}://viewer/resource`;
+
+type MediaWindowSource = {
+  owner: BrowserWindow;
+  project: string;
+  resource: string;
+  theme: AppTheme;
+  devUrl?: string;
+};
+
+function mediaPng(png: unknown, message: string) {
+  if (!(png instanceof Uint8Array) || png.byteLength > 64 * 1024 * 1024)
+    throw new Error(message);
+  const data = Buffer.from(png);
+  if (detectMediaType(data) !== "image/png") throw new Error(message);
+  publicationRasterSize(data);
+  return data;
+}
+
+function copyMediaPng(data: Buffer<ArrayBuffer>) {
+  return clipboard.write([
+    new ClipboardItem({ "image/png": new Blob([data], { type: "image/png" }) }),
+  ]);
+}
+
+export function handleVideoFrame(source: MediaWindowSource, action: unknown, frame: unknown) {
+  const message = t("无法读取当前视频帧。");
+  if ((action !== "copy" && action !== "view") || !frame || typeof frame !== "object" ||
+      !("png" in frame) || !("seconds" in frame) || typeof frame.seconds !== "number" ||
+      !Number.isFinite(frame.seconds) || frame.seconds < 0)
+    throw new Error(message);
+  const data = mediaPng(frame.png, message);
+  if (action === "copy") return copyMediaPng(data);
+  const timestamp = formatPlaybackTime(frame.seconds).replaceAll(":", "-");
+  const milliseconds = String(Math.floor((frame.seconds % 1) * 1000)).padStart(3, "0");
+  const name = `${path.posix.parse(source.resource).name}-${t("视频帧")}-${timestamp}-${milliseconds}.png`;
+  return openMediaWindow({ ...source, resource: name, kind: "image", entry: new StoreEntry(name, data) });
+}
 
 export function serveMedia(
   request: Request,
@@ -110,14 +148,9 @@ export function openMediaWindow({
   entry,
   theme,
   devUrl,
-}: {
-  owner: BrowserWindow;
-  project: string;
-  resource: string;
+}: MediaWindowSource & {
   kind: AttachmentViewerKind;
   entry: StoreEntry;
-  theme: AppTheme;
-  devUrl?: string;
 }) {
   const extensionMime = previewMediaMime(resource);
   const sample = entry.prefix(128 * 1024);
@@ -179,8 +212,8 @@ export function openMediaWindow({
           ? t("音频播放器")
           : t("附件详情");
   const { workArea } = screen.getDisplayMatching(owner.getBounds());
-  const width = Math.min(workArea.width, kind === "audio" ? 720 : 1040);
-  const height = Math.min(workArea.height, kind === "audio" ? 176 : 740);
+  const width = Math.min(workArea.width, kind === "audio" ? 640 : 1040);
+  const height = Math.min(workArea.height, kind === "audio" ? 400 : 740);
   const window = new BrowserWindow({
     title: `${info.name} — ${title}`,
     icon: path.join(app.getAppPath(), "assets/icon.png"),
@@ -307,26 +340,23 @@ export function openMediaWindow({
     }
     return true;
   });
-  contents.ipc.handle("media:copy-image", (event, png: Uint8Array) => {
+  contents.ipc.handle("media:copy-image", (event, png: unknown) => {
     checkSender(event);
-    if (
-      info.kind !== "image" ||
-      !info.src ||
-      !(png instanceof Uint8Array) ||
-      png.byteLength > 64 * 1024 * 1024
-    )
-      throw new Error(t("无法复制图片。"));
-    const data = Buffer.from(png);
-    if (detectMediaType(data) !== "image/png")
-      throw new Error(t("无法复制图片。"));
-    publicationRasterSize(data);
-    return clipboard.write([
-      new ClipboardItem({
-        "image/png": new Blob([data], { type: "image/png" }),
-      }),
-    ]);
+    const message = t("无法复制图片。");
+    if (info.kind !== "image" || !info.src) throw new Error(message);
+    return copyMediaPng(mediaPng(png, message));
+  });
+  const frameWindows = new Set<BrowserWindow>();
+  contents.ipc.handle("media:video-frame", (event, action: unknown, frame: unknown) => {
+    checkSender(event);
+    if (info.kind !== "video" || !info.src) throw new Error(t("无法读取当前视频帧。"));
+    const result = handleVideoFrame({ owner: window, project, resource, theme, devUrl }, action, frame);
+    if (!(result instanceof BrowserWindow)) return result;
+    frameWindows.add(result);
+    result.once("closed", () => frameWindows.delete(result));
   });
   window.once("closed", () => {
+    for (const frame of frameWindows) frame.destroy();
     if (info.src) session.protocol.unhandle(mediaScheme);
     session.setPermissionRequestHandler(null);
     session.setPermissionCheckHandler(null);

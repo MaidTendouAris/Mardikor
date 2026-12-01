@@ -43,10 +43,10 @@ await Promise.all([
     path.join(destination, "UNICODE-LICENSE.txt"),
   ),
   fs.copyFile(
-    "docs/THIRD_PARTY_NOTICES.txt",
+    "../docs/THIRD_PARTY_NOTICES.txt",
     path.join(destination, "THIRD_PARTY_NOTICES.txt"),
   ),
-  fs.copyFile("docs/CLI.md", path.join(destination, "README.md")),
+  fs.copyFile("../docs/CLI.md", path.join(destination, "README.md")),
 ]);
 if (process.platform === "win32") {
   const csc = path.join(

@@ -120,7 +120,7 @@ test("protected project writes, recovery and all four distribution combinations 
   const root = fs.mkdtempSync(path.resolve(".test-artifacts", "envelope-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "book.mdk");
-  packMdk("docs/examples/v2/book", file);
+  packMdk("../docs/examples/v2/book", file);
   const plain = fs.readFileSync(file);
   const protectedOutput = await runEnvelopeTask({
     kind: "set-access",

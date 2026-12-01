@@ -17,6 +17,7 @@ import {
 import { publicationRasterSize } from "./media";
 import type { PublicationWork } from "./publication-worker";
 import type { PublicationStage } from "../shared/publication";
+import { sourceLocation } from "../shared/diagnostic-location";
 import type { ValidationIssue } from "../shared/mdk";
 
 const publicationTimeout = 300_000;
@@ -195,8 +196,11 @@ async function withRenderer<T>(
         })()`);
         const issues: ValidationIssue[] = [];
         const reported = new Set<string>();
+        const tableSources = new Map<string, string[]>();
         for (const { chapter, line } of layout.wideTables) {
-          const source = prepared.chapters[chapter - 1].unit.path;
+          const { path: source, markdown } = prepared.chapters[chapter - 1].unit;
+          if (!tableSources.has(source)) tableSources.set(source, (markdown ?? "").split(/\r\n|\n|\r/));
+          const row = tableSources.get(source)![line - 1];
           const key = JSON.stringify([source, line]);
           if (reported.has(key)) continue;
           reported.add(key);
@@ -204,6 +208,7 @@ async function withRenderer<T>(
             code: "E_PDF_TABLE_WIDTH",
             severity: "error",
             path: source,
+            location: row === undefined ? undefined : sourceLocation(source, row, line),
             message: t("第 {0} 行的表格无法完整排入 PDF 正文宽度。请加宽纸张、缩小左右边距或拆分表格。", line),
           });
         }

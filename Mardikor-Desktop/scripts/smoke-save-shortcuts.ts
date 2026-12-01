@@ -25,6 +25,15 @@ mdk.saveMdkTextFile(
   "# 光标测试\n\n甲乙丙丁\n\n" +
     "用于触发可视化编辑分页的正文。".repeat(5).concat("\n\n").repeat(140),
 );
+const attachment = path.join(run, "attachment.bin");
+const attachmentFile = await fs.open(attachment, "wx");
+try {
+  await attachmentFile.truncate(65 * 1024 * 1024);
+} finally {
+  await attachmentFile.close();
+}
+mdk.importMdkResource(file, attachment, "other");
+await fs.unlink(attachment);
 
 const env = {
   ...process.env,
@@ -45,8 +54,13 @@ const page = await app.firstWindow();
 page.setDefaultTimeout(15000);
 const body = page.locator(".document-body[contenteditable]");
 const saved = () => mdk.readMdkTextFile(file, entry).content.slice(0, 150);
+const workspace = page.locator(".editor-workspace");
+const ribbon = page.getByRole("toolbar", { name: "正文格式", exact: true });
+const undo = ribbon.getByRole("button", { name: "撤销", exact: true });
+const redo = ribbon.getByRole("button", { name: "重做", exact: true });
 type SaveGate = { arm: boolean; release?: () => void };
 type TestMain = typeof globalThis & { saveGate: SaveGate };
+type TestWindow = Window & { modalSaveProgress: number };
 try {
   // Hold a real save open so the test can type between snapshot and commit.
   await app.evaluate(({ ipcMain }) => {
@@ -69,6 +83,15 @@ try {
           gate.release = resolve;
         });
         gate.release = undefined;
+        // Exercise the worker's delayed progress path even on a fast disk.
+        const now = Date.now;
+        const task = original(event, command, ...args);
+        Date.now = () => now() + 1000;
+        try {
+          return await task;
+        } finally {
+          Date.now = now;
+        }
       }
       return original(event, command, ...args);
     });
@@ -88,6 +111,10 @@ try {
     app.evaluate(() => {
       (globalThis as TestMain).saveGate.release?.();
     });
+  const expectBackgroundSave = async () => {
+    await expect(workspace).not.toHaveClass(/is-busy/);
+    expect(await page.evaluate(() => (window as TestWindow).modalSaveProgress)).toBe(0);
+  };
   const caret = () =>
     page.evaluate(() => {
       const selection = window.getSelection();
@@ -110,16 +137,32 @@ try {
     before: string,
     extra: string,
     after: string,
+    later?: string,
   ) => {
     await waitForSave();
     await expect(body).toHaveAttribute("contenteditable", "true");
     await expect(body).toBeFocused();
+    await expect(undo).toBeEnabled();
+    await expect(workspace.getByRole("tab", { name: "预览", exact: true })).toBeEnabled();
+    await expect(page.locator(".save-label")).toHaveText("保存");
     await expect.poll(caret).toEqual([before, 2]);
     await page.keyboard.insertText(extra);
+    if (key && later) {
+      await page.keyboard.press(key);
+      await page.keyboard.insertText(later);
+      await arm();
+    }
     await release();
     await expect.poll(saved).toContain(before);
     await expect(body).toBeFocused();
-    await expect.poll(caret).toEqual([after, 3]);
+    const visible = later ? after.slice(0, 3) + later + after.slice(3) : after;
+    await expect.poll(caret).toEqual([visible, later ? 4 : 3]);
+    if (key && later) {
+      await waitForSave();
+      await release();
+      await expect.poll(saved).toContain(after);
+      expect(saved()).not.toContain(visible);
+    }
     await expect
       .poll(() =>
         page.evaluate(
@@ -128,19 +171,22 @@ try {
           file,
         ),
       )
-      .toContain(after);
-    if (key) {
-      await page.keyboard.press(key);
-      await expect.poll(saved).toContain(after);
-    }
+      .toContain(visible);
+    await expectBackgroundSave();
   };
   await expect(page.locator(".paged-preview .document-body")).toBeVisible();
+  await page.evaluate(() => {
+    const target = window as TestWindow;
+    target.modalSaveProgress = 0;
+    window.mardikor!.onArchiveProgress((progress) => {
+      if (progress) target.modalSaveProgress++;
+    });
+  });
   await focusLine();
   await page.keyboard.insertText("A");
   await arm();
   await page.keyboard.press("Control+s");
-  await checkHeldSave("Control+s", "甲A乙丙丁", "B", "甲AB乙丙丁");
-  await page.keyboard.insertText("C");
+  await checkHeldSave("Control+s", "甲A乙丙丁", "B", "甲AB乙丙丁", "C");
   await expect(body).toContainText("甲ABC乙丙丁");
 
   for (const level of [1, 2, 3, 4, 5, 6]) {
@@ -156,20 +202,42 @@ try {
   await expect.poll(saved).toContain("甲ABC乙丙丁");
 
   await page.getByRole("button", { name: "应用设置", exact: true }).click();
-  await page.getByRole("button", { name: "配置快捷键" }).click();
+  const editSettings = page.getByRole("region", { name: "编辑与保存" });
+  await expect(editSettings.locator(".setting-row strong")).toHaveText([
+    "双击文件时打开的视图",
+    "键盘快捷键",
+    "每页目标字符数",
+    "显示分页标记",
+    "允许表格横向滚动",
+    "标题大纲跟随窗格",
+    "自动保存",
+    "保存间隔",
+    "目录实时同步阈值",
+  ]);
+  const configure = editSettings.getByRole("button", { name: "配置快捷键" });
+  await configure.click();
   await expect(
     page.getByRole("heading", { name: "键盘快捷键", exact: true }),
   ).toBeVisible();
-  const heading2 = page.getByRole("button", { name: "录制设为标题 2快捷键" });
+  const shortcutPage = page.locator(".app-settings-page");
+  await expect(shortcutPage.getByRole("heading", { level: 2 })).toHaveText([
+    "保存与窗格", "文本与标题", "段落与列表", "插入与链接", "表格操作",
+  ]);
+  const heading2 = shortcutPage.getByRole("region", { name: "文本与标题" })
+    .getByRole("button", { name: "录制设为标题 2快捷键" });
   await heading2.click();
   await page.keyboard.press("Control+1");
-  await expect(page.getByRole("alert")).toContainText("已同时分配");
+  await expect(page.locator('.toast[role="alert"]')).toContainText("已同时分配");
+  await expect(heading2).toBeFocused();
+  await page.keyboard.press("Control+1");
+  await expect(page.locator(".toast")).toContainText("×2");
   await page.keyboard.press("Control+Shift+h");
   await expect(heading2).toHaveText("Ctrl+Shift+H");
   await page
     .getByRole("button", { name: "取消绑定设为标题 1", exact: true })
     .click();
-  const save = page.getByRole("button", { name: "录制保存工程快捷键" });
+  const save = shortcutPage.getByRole("region", { name: "保存与窗格" })
+    .getByRole("button", { name: "录制保存工程快捷键" });
   await save.click();
   await page.keyboard.press("Control+Shift+g");
   const bold = page.getByRole("button", {
@@ -202,6 +270,14 @@ try {
     .getByRole("button", { name: "取消绑定移除链接", exact: true })
     .click();
   await page.getByRole("button", { name: "保存快捷键", exact: true }).click();
+  await page.getByRole("button", { name: "消息中心", exact: true }).click();
+  const messages = page.getByRole("dialog", { name: "消息中心", exact: true });
+  await expect(messages).toContainText("快捷键已保存");
+  await expect(messages.locator("li").filter({ hasText: "已同时分配" })).toContainText("×2");
+  await messages.getByRole("button", { name: "清空记录" }).click();
+  await expect(messages).not.toContainText("已同时分配");
+  await page.keyboard.press("Escape");
+  await expect(messages).toBeHidden();
   await expect
     .poll(() => new AppState(profile).preferences().shortcuts)
     .toEqual({
@@ -214,7 +290,14 @@ try {
       palette: "Ctrl+Shift+/",
       unlink: null,
     });
-  await page.getByRole("button", { name: "返回应用设置", exact: true }).click();
+  const back = shortcutPage.locator(".app-settings-header")
+    .getByRole("button", { name: "返回应用设置", exact: true });
+  await shortcutPage.getByRole("region", { name: "表格操作" })
+    .getByRole("button", { name: "录制默认对齐快捷键", exact: true })
+    .scrollIntoViewIfNeeded();
+  await expect(back).toBeInViewport();
+  await back.click();
+  await expect(configure).toBeFocused();
   await page.getByRole("button", { name: "编辑器", exact: true }).click();
   await focusLine();
   await expect.poll(caret).toEqual(["甲ABC乙丙丁", 1]);
@@ -244,6 +327,13 @@ try {
   await arm();
   await page.keyboard.insertText("E");
   await checkHeldSave(null, "甲EDABC乙丙丁", "F", "甲EFDABC乙丙丁");
+  await expect.poll(saved, { timeout: 12000 }).toContain("甲EFDABC乙丙丁");
+  await expectBackgroundSave();
+  await undo.click();
+  await expect(body).toContainText("甲EDABC乙丙丁");
+  await redo.click();
+  await expect(body).toBeFocused();
+  await expect(body).toContainText("甲EFDABC乙丙丁");
   await page.keyboard.insertText("G");
   await expect(body).toContainText("甲EFGDABC乙丙丁");
   await page.keyboard.press("Control+Shift+g");
@@ -269,8 +359,36 @@ try {
   await expect(body.locator("pre")).toContainText("甲EFGDABC乙丙丁");
   await page.keyboard.press("Control+Shift+g");
   await expect.poll(saved).toMatch(/```\s+甲EFGDABC乙丙丁/);
+
+  await page.getByRole("tab", { name: "源码", exact: true }).click();
+  const source = page.getByRole("textbox", { name: "源码编辑器", exact: true });
+  const sourceLines = page.locator(".monaco-source .view-lines");
+  await source.focus();
+  await page.keyboard.press("Control+Home");
+  await arm();
+  await page.keyboard.insertText("# 源码自动保存");
+  await waitForSave();
+  await expect(source).toBeFocused();
+  await page.keyboard.insertText("继续输入");
+  await expect(sourceLines).toContainText("# 源码自动保存继续输入# 光标测试");
+  const preview = page.getByRole("tab", { name: "预览", exact: true });
+  await preview.click();
+  await expect(preview).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "源码", exact: true }).click();
+  await source.focus();
+  await expect(sourceLines).toContainText("# 源码自动保存继续输入# 光标测试");
+  await release();
+  await expect.poll(saved).toContain("# 源码自动保存# 光标测试");
+  await expectBackgroundSave();
+  await expect.poll(saved, { timeout: 12000 }).toContain("# 源码自动保存继续输入# 光标测试");
+  await expectBackgroundSave();
+  await expect(source).toBeFocused();
+  await page.keyboard.press("Control+z");
+  await expect(sourceLines).not.toContainText("继续输入");
+  await page.keyboard.press("Control+y");
+  await expect(sourceLines).toContainText("# 源码自动保存继续输入# 光标测试");
   console.log(
-    "Manual and automatic saves preserved focus, caret and in-flight edits. Heading and custom shortcuts passed.",
+    "Background saves with a large attachment preserved focus, in-flight edits, undo and redo in visual and source views. Heading and custom shortcuts passed.",
   );
 } finally {
   await app
@@ -458,7 +576,7 @@ await checkStandalone(async (page) => {
   await expect
     .poll(() => fs.readFile(standalone, "utf8"))
     .toMatch(/\| 项目\s+\| 状态\s+\|[\s\S]*\| 复习\s+\| 完成\s+\|/);
-  await expect(page.locator(".save-label")).toHaveText("已保存");
+  await expect(page.locator(".editor-statusbar")).toContainText("所有更改已保存");
 });
 await checkStandalone(async (page) => {
   await expect(standaloneBody(page).locator("th")).toHaveText(["项目", "状态"]);

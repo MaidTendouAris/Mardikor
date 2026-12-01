@@ -14,5 +14,6 @@ const api: MediaViewerApi = {
   },
   save: () => ipcRenderer.invoke("media:save"),
   copyImage: (png) => ipcRenderer.invoke("media:copy-image", png),
+  videoFrame: (action, frame) => ipcRenderer.invoke("media:video-frame", action, frame),
 };
 contextBridge.exposeInMainWorld("mardikorMedia", api);

@@ -1,4 +1,4 @@
-import type { MdkProject, SaveSnapshot } from "../../shared/mdk";
+import type { MdkProject, SaveSnapshot, SourceLocation } from "../../shared/mdk";
 import type { DocumentPosition } from "../../shared/document-position";
 import { isManuscript } from "../../shared/workspace";
 import { canEditVisually } from "./document-size";
@@ -61,6 +61,7 @@ export interface EditorGroupState {
   resume?: DocumentPosition;
   activeHeading: number;
   outlinePath?: string;
+  diagnostic?: SourceLocation;
   reveal?: { path: string; line: number; key: number };
   heading?: { path: string; index: number; key: number };
 }

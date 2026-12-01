@@ -3,12 +3,13 @@ import { useState, type Ref } from "react";
 import { Archive, CheckCircle2, ShieldCheck } from "lucide-react";
 import { desktop } from "../services/desktop";
 import type { Ask, Notify } from "../App";
-import type { ValidationReport, ExportPlan } from "../../shared/mdk";
+import type { ValidationIssue, ValidationReport, ExportPlan } from "../../shared/mdk";
 import { isMarkdownFile } from "../../shared/workspace";
 import {
   PublicationExport,
   type PublicationHandle,
 } from "../components/PublicationExport";
+import { IssueMessage } from "../components/MessageCenter";
 import { ValidationIssueRow } from "../components/ValidationIssueRow";
 
 const scopeLabels = {
@@ -55,7 +56,7 @@ export function Delivery({
   onPublicationDirty: (dirty: boolean) => void;
   onPublicationBusy: (busy: boolean) => void;
   issueFiles: ReadonlySet<string>;
-  onOpenIssue: (path: string) => void;
+  onOpenIssue: (issue: ValidationIssue) => void;
   busy: boolean;
 }) {
   const standalone = isMarkdownFile(file);
@@ -176,6 +177,7 @@ export function Delivery({
       hidden={hidden}
       aria-label={t("校验与导出")}
     >
+      {report && <IssueMessage issueFiles={issueFiles} onOpen={onOpenIssue} issues={report.issues} source={t("校验与导出")} />}
       <div className="delivery-heading">
         <div>
           <h1>{t("校验与导出")}</h1>
@@ -387,7 +389,7 @@ export function Delivery({
                         issue={issue}
                         fallback={t("工程容器")}
                         onOpen={
-                          issue.path && issueFiles.has(issue.path)
+                          issueFiles.has(issue.location?.path ?? issue.path ?? "")
                             ? onOpenIssue
                             : undefined
                         }

@@ -47,8 +47,21 @@ export interface NativeDocumentDrag {
 }
 export interface NativeDocumentDrop extends NativeDocumentDrag {
   token?: string;
+  resource?: PackagedResourceDrag;
   names: string[];
   error?: string;
+}
+export const packagedResourceDragType = "application/x-mardikor-resource";
+export interface PackagedResourceDrag {
+  project: string;
+  path: string;
+}
+export function isPackagedResourceDrag(value: unknown): value is PackagedResourceDrag {
+  return !!value && typeof value === "object" &&
+    "project" in value && typeof value.project === "string" &&
+    value.project.length > 0 && value.project.length <= 65535 &&
+    "path" in value && typeof value.path === "string" &&
+    value.path.length <= 65535 && value.path.startsWith(resourceRoot + "/");
 }
 export interface InsertionDraft {
   content: string;

@@ -139,7 +139,7 @@ await session(async (page) => {
   await expect(status(page)).toContainText(
     `行 ${source.cursor!.line}，列 ${sourceColumn}`,
   );
-  await tab(page, "可视化").click();
+  await tab(page, "编辑").click();
   const pageNumber = page.getByRole("spinbutton", {
     name: "页码",
     exact: true,
@@ -162,7 +162,7 @@ expect(visual.visual?.offset).toBeGreaterThan(0);
 
 await session(async (page) => {
   await resume(page).click();
-  await expect(tab(page, "可视化")).toHaveAttribute("aria-selected", "true");
+  await expect(tab(page, "编辑")).toHaveAttribute("aria-selected", "true");
   await expect
     .poll(() =>
       page.evaluate(() => window.getSelection()?.anchorNode?.textContent),

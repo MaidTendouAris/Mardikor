@@ -11,6 +11,7 @@ import { fallbackFontFile, isFontFile, systemFontName } from "../shared/fonts";
 import katex from "katex";
 import math from "@vscode/markdown-it-katex";
 import Token from "markdown-it/lib/token.mjs";
+import { locateMarkdownIssues } from "./markdown-diagnostics";
 import { DOMParser } from "@xmldom/xmldom";
 import { createMarkdownParser } from "../shared/markdown-parser";
 import {
@@ -635,6 +636,7 @@ export function preparePublication(
   };
   const chapters: PublicationChapter[] = [];
   const tokensByChapter: Token[][] = [];
+  const problemsByChapter: Map<Token, ValidationIssue[]>[] = [];
   const renderedText: string[] = [];
   const parser = v2
     ? createMdkMarkdownParser()
@@ -670,6 +672,8 @@ export function preparePublication(
     !v2 && project.mode === "01" && configuration.book.chapter_numbering;
   source.units.forEach((unit, index) => {
     const markdown = unit.markdown ?? "";
+    const tokenProblems = new Map<Token, ValidationIssue[]>();
+    problemsByChapter.push(tokenProblems);
     if (unit.markdown === null)
       issue("E_CHAPTER_MISSING", t("目录项的 Markdown 文件缺失。"), unit.path);
     if (!validXmlText(markdown))
@@ -737,8 +741,10 @@ export function preparePublication(
             inline ? markup : `<p class="katex-block">${markup}</p>\n`,
           );
         } catch (error) {
-          if (!formulaError)
+          if (!formulaError) {
             issue("E_MATH", t("公式无法排版：") + String(error), unit.path);
+            tokenProblems.set(token, [issues[issues.length - 1]]);
+          }
           formulaError = true;
         }
       }
@@ -873,6 +879,7 @@ export function preparePublication(
     return referenced.file + fragment;
   };
   parser.renderer.rules.image = (tokens, index, options) => {
+    const before = issues.length;
     const token = tokens[index],
       alt = parser.renderer.renderInlineAsText(
         token.children ?? [],
@@ -891,19 +898,22 @@ export function preparePublication(
         chapters[renderIndex].unit.path,
         "warning",
       );
+    if (issues.length > before) problemsByChapter[renderIndex].set(token, issues.slice(before));
     const { attributes, caption } = imageStyleMarkup(token, alt, escapeXml);
     return `<img src="${escapeXml(src)}" alt="${escapeXml(alt)}"${attributes} />${caption}`;
   };
   const renderLink = parser.renderer.rules.link_open;
   parser.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
     const token = tokens[index];
-    token.attrSet(
-      "href",
-      destination(chapters[renderIndex], token.attrGet("href") ?? "", false),
-    );
-    return renderLink
+    const before = issues.length;
+    const href = token.attrGet("href") ?? "";
+    token.attrSet("href", destination(chapters[renderIndex], href, false));
+    if (issues.length > before) problemsByChapter[renderIndex].set(token, issues.slice(before));
+    const html = renderLink
       ? renderLink(tokens, index, options, env, renderer)
       : renderer.renderToken(tokens, index, options);
+    token.attrSet("href", href);
+    return html;
   };
   let renderIndex = 0;
   chapters.forEach((chapter, index) => {
@@ -915,6 +925,7 @@ export function preparePublication(
         (_match, attributes: string) =>
           `<span class="task-marker">${attributes.includes("checked=") ? "[x]" : "[ ]"}</span>`,
       );
+    locateMarkdownIssues(chapter.unit.path, chapter.unit.markdown ?? "", tokensByChapter[index], problemsByChapter[index], parser.normalizeLink);
   });
   const coverFile =
     metadata.cover &&

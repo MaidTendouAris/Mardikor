@@ -1,10 +1,16 @@
 import { appLocale, t, type LanguagePreference } from "../../shared/i18n";
-import { useState, type Dispatch, type SetStateAction } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { Check, ChevronRight, ExternalLink, Keyboard } from "lucide-react";
 import { license, version } from "../../package.json";
 import licenseText from "../../LICENSE?raw";
-import cliGuide from "../../docs/CLI.md?raw";
-import cliGuideEnglish from "../../docs/CLI.en.md?raw";
+import cliGuide from "../../../docs/CLI.md?raw";
+import cliGuideEnglish from "../../../docs/CLI.en.md?raw";
 import {
   defaultPageLength,
   minPageLength,
@@ -50,6 +56,14 @@ export function AppSettings({
   const language = draftLanguage ?? value.language ?? "system";
   const [busy, setBusy] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const shortcutsButton = useRef<HTMLButtonElement>(null);
+  const returningFromShortcuts = useRef(false);
+  useLayoutEffect(() => {
+    if (!showShortcuts && returningFromShortcuts.current) {
+      returningFromShortcuts.current = false;
+      shortcutsButton.current?.focus();
+    }
+  }, [showShortcuts]);
   const changed = language !== (value.language ?? "system") || Object.entries(draft).some(
     ([key, field]) => key !== "shortcuts" && key !== "language" && field !== value[key as keyof Preferences],
   );
@@ -83,7 +97,10 @@ export function AppSettings({
     return (
       <ShortcutSettings
         value={value.shortcuts}
-        onBack={() => setShowShortcuts(false)}
+        onBack={() => {
+          returningFromShortcuts.current = true;
+          setShowShortcuts(false);
+        }}
         onSave={async (shortcuts) => {
           onChange(await desktop().preferences({ ...value, shortcuts }));
           notify(t("快捷键已保存。"));
@@ -118,11 +135,60 @@ export function AppSettings({
             <option value="zh-CN">简体中文</option>
           </Select>
         </label>
+        <label className="setting-row">
+          <span>
+            <strong>{t("软件主题")}</strong>
+            <small>
+              {t("应用于窗口、侧栏和编辑器。工程可单独设置文稿配色。")}
+            </small>
+          </span>
+          <Select
+            aria-label={t("软件主题")}
+            className="short-input"
+            value={draft.appTheme ?? "light"}
+            onValueChange={(value) =>
+              setDraft({
+                ...draft,
+                appTheme: value as Preferences["appTheme"],
+              })
+            }
+          >
+            <option value="light">{t("浅色")}</option>
+            <option value="dark">{t("深色")}</option>
+            <option value="warm">{t("护眼")}</option>
+            <option value="system">{t("跟随系统")}</option>
+          </Select>
+        </label>
       </div>
-      <div className="settings-card">
+      <section className="settings-card" aria-labelledby="editing-preferences">
         <div className="settings-card-heading">
-          <h2>{t("编辑与保存")}</h2>
+          <h2 id="editing-preferences">{t("编辑与保存")}</h2>
         </div>
+        <label className="setting-row">
+          <span>
+            <strong>{t("双击文件时打开的视图")}</strong>
+            <small>
+              {t(
+                "从文件管理器打开 .md/.mdk 或启动时直接打开文件时使用，不影响新建工程。可视化不支持的内容将以源码打开。",
+              )}
+            </small>
+          </span>
+          <Select
+            aria-label={t("双击文件时打开的视图")}
+            className="short-input"
+            value={draft.externalOpenView ?? "preview"}
+            onValueChange={(value) =>
+              setDraft({
+                ...draft,
+                externalOpenView: value as Preferences["externalOpenView"],
+              })
+            }
+          >
+            <option value="preview">{t("预览")}</option>
+            <option value="source">{t("源码")}</option>
+            <option value="write">{t("编辑")}</option>
+          </Select>
+        </label>
         <div className="setting-row">
           <span>
             <strong>{t("键盘快捷键")}</strong>
@@ -130,6 +196,7 @@ export function AppSettings({
           </span>
           <button
             className="button small"
+            ref={shortcutsButton}
             onClick={() => setShowShortcuts(true)}
           >
             <Keyboard size={16} />
@@ -195,30 +262,6 @@ export function AppSettings({
         </label>
         <label className="setting-row">
           <span>
-            <strong>{t("软件主题")}</strong>
-            <small>
-              {t("应用于窗口、侧栏和编辑器。工程可单独设置文稿配色。")}
-            </small>
-          </span>
-          <Select
-            aria-label={t("软件主题")}
-            className="short-input"
-            value={draft.appTheme ?? "light"}
-            onValueChange={(value) =>
-              setDraft({
-                ...draft,
-                appTheme: value as Preferences["appTheme"],
-              })
-            }
-          >
-            <option value="light">{t("浅色")}</option>
-            <option value="dark">{t("深色")}</option>
-            <option value="warm">{t("护眼")}</option>
-            <option value="system">{t("跟随系统")}</option>
-          </Select>
-        </label>
-        <label className="setting-row">
-          <span>
             <strong>{t("标题大纲跟随窗格")}</strong>
             <small>{t("按当前编辑光标或预览位置高亮标题并滚动大纲。")}</small>
           </span>
@@ -231,31 +274,6 @@ export function AppSettings({
               setDraft({ ...draft, followOutline: event.target.checked })
             }
           />
-        </label>
-        <label className="setting-row">
-          <span>
-            <strong>{t("双击文件时打开的视图")}</strong>
-            <small>
-              {t(
-                "从文件管理器打开 .md/.mdk 或启动时直接打开文件时使用，不影响新建工程。可视化不支持的内容将以源码打开。",
-              )}
-            </small>
-          </span>
-          <Select
-            aria-label={t("双击文件时打开的视图")}
-            className="short-input"
-            value={draft.externalOpenView ?? "preview"}
-            onValueChange={(value) =>
-              setDraft({
-                ...draft,
-                externalOpenView: value as Preferences["externalOpenView"],
-              })
-            }
-          >
-            <option value="preview">{t("预览")}</option>
-            <option value="source">{t("源码")}</option>
-            <option value="write">{t("可视化")}</option>
-          </Select>
         </label>
         <label className="setting-row">
           <span>
@@ -291,7 +309,7 @@ export function AppSettings({
         <label className="setting-row">
           <span>
             <strong>{t("目录实时同步阈值")}</strong>
-            <small>{t("目录项超过此数量时，调整顺序后手动更新目录。")}</small>
+            <small>{t("按 markdown/ 下的 .md 文件数计算。未超过阈值时，调整后在后台同步。超过阈值时，由手动更新目录或自动保存写入。")}</small>
           </span>
           <input
             aria-label={t("目录实时同步阈值")}
@@ -304,7 +322,7 @@ export function AppSettings({
             }
           />
         </label>
-      </div>
+      </section>
       <div className="settings-card update-settings">
         <div className="settings-card-heading">
           <h2>{t("应用更新")}</h2>

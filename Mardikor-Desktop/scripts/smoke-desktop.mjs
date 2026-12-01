@@ -214,7 +214,7 @@ try {
     /^data:image\/png/,
   );
   await capture("04-preview.png");
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await expect(editor.locator("aside.mdk-note")).toContainText("扩展语法应原样保留");
   await expect(editor).toHaveAttribute("contenteditable", "true");
   await page.getByRole("tab", { name: "工程设置", exact: true }).click();

@@ -74,6 +74,7 @@ try {
     inserted.content + "\n\nSaved outside old limits.",
   );
   const project = mdk.openMdkProject(file);
+  assert.equal(project.revision, sha(file));
   assert.equal(
     project.files.find((entry) => entry.path === internal)?.bytes,
     900 * mib,

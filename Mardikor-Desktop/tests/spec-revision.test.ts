@@ -39,6 +39,42 @@ function fixture(
 const controls =
   '[[documents]]\nid="body"\npath="markdown/a.md"\n[[nodes]]\nid="group"\nkind="group"\ntitle="Group"\norder=2\n[[nodes]]\nid="a"\nkind="document"\ndocument="body"\nparent="group"\norder=1\n[[nodes]]\nid="b"\nkind="document"\ndocument="body"\norder=3\n';
 
+test("sparse outline snapshots preserve untouched control fields and validate revision and cycles atomically", () => {
+  const source = controls.replace('order=1\n', 'order=1\nextension=9223372036854775807\n');
+  const file = fixture("outline-snapshot.mdk", {
+    "contents.toml": source,
+    "markdown/a.md": "shared body",
+  });
+  const { settings } = mdk.openMdkProject(file);
+  settings.export.mdk.generate_contents_markdown = true;
+  const revision = mdk.updateMdkSettings(file, settings).revision;
+  assert.match(mdk.readMdkTextFile(file, "contents.md").content, /\[1\.1 a\]/);
+  const update = { id: "a", parent: null, order: 1024 };
+  assert.throws(() => mdk.saveMdkSnapshot(file, { revision, outline: [update, update] }));
+  assert.throws(() => mdk.saveMdkSnapshot(file, {
+    revision,
+    outline: [{ id: "group", parent: "a", order: 1 }],
+  }));
+  assert.throws(() => mdk.saveMdkSnapshot(file, {
+    revision, outline: [update], texts: [{ path: "contents.toml", content: source }],
+  }));
+  assert.equal(mdk.openMdkProject(file).revision, revision);
+  const now = mdk.saveMdkSnapshot(file, { revision, outline: [update] });
+  assert.deepEqual(now.contents.entries.map(({ id, position }) => [id, position]), [
+    ["group", "1"], ["b", "2"], ["a", "3"],
+  ]);
+  const original = parse(source, { integersAsBigInt: true });
+  const expected = (original.nodes as Record<string, unknown>[])[1];
+  delete expected.parent;
+  expected.order = 1024n;
+  const actual = parse(mdk.readMdkTextFile(file, "contents.toml").content, { integersAsBigInt: true });
+  assert.deepEqual(actual, original);
+  assert.match(mdk.readMdkTextFile(file, "contents.md").content, /\[3 a\]/);
+  assert.equal(mdk.readMdkTextFile(file, "markdown/a.md").content, "shared body");
+  assert.throws(() => mdk.saveMdkSnapshot(file, { revision, outline: [update] }));
+  assert.equal(mdk.openMdkProject(file).revision, now.revision);
+});
+
 test("revised defaults are exact and legal numbers outside UI suggestions remain legal", () => {
   const file = fixture("defaults.mdk", {
     "settings.toml":

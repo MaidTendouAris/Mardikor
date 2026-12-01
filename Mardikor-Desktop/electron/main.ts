@@ -17,7 +17,7 @@ import { Worker } from "node:worker_threads";
 import * as mdk from "./mdk";
 import { initEnvelopeCrypto, passwordBytes, probeEnvelope, readBoundedFile } from "./envelope";
 import { withAccess, type AccessSession } from "./access-session";
-import { mediaScheme, openMediaWindow, serveMedia } from "./media-window";
+import { handleVideoFrame, mediaScheme, openMediaWindow, serveMedia } from "./media-window";
 import { addedFile, BUFFERED_ENTRY_LIMIT, FileSnapshot, type StoreEntry } from "./archive-io";
 import { mediaContainerType } from "./media";
 import { previewMediaKind, previewMediaMime, type PlaybackKind } from "../shared/media-viewer";
@@ -36,16 +36,13 @@ import { AppState } from "./state";
 import { t, appLocale, resolveAppLocale, setAppLocale } from "../shared/i18n";
 import { containsControl, validatePath } from "../shared/schema";
 import { isDocumentPosition, type DocumentPosition } from "../shared/document-position";
-import { insertionFormats } from "../shared/resources";
-import { isMarkdownFile, isSupportedDocument } from "../shared/workspace";
+import { insertionFormats, isPackagedResourceDrag } from "../shared/resources";
+import { isMarkdownFile, isSupportedDocument, numberedManuscriptName } from "../shared/workspace";
 import * as markdownFile from "./markdown-file";
 import { watchProjectFile } from "./project-watch";
-import * as publication from "./publication";
-import { publicationRuntime } from "./publication-runtime";
 import { openPdfPreviewWindow, pdfPreviewScheme } from "./pdf-preview-window";
 import { fallbackFontFile, fallbackFontUrl, systemFontName } from "../shared/fonts";
 import { listSystemFonts, readSystemFont } from "./system-fonts";
-import { fontMediaType, parsedFont } from "./document-font";
 import { resourceName } from "./resource-files";
 import { autoUpdater } from "electron-updater";
 import { UpdateService } from "./update-service";
@@ -74,6 +71,7 @@ interface DocumentWindow {
   playback: Map<string, { resource: string; kind: PlaybackKind; abort: AbortController }>;
   bufferedPlayback?: { url: string; revision: string; entry: StoreEntry };
   archiveJob?: Int32Array;
+  archiveBackgroundSave?: boolean;
   closeAfterArchive?: boolean;
 }
 const windows = new Map<number, DocumentWindow>();
@@ -206,17 +204,19 @@ function largeArchive(file: string) {
 }
 const archiveTasks = new Set<string>(["open", "validate", "saveSnapshot", "copyDraft", "importResource", "export", "exportPlan", "pack", "unpack", "saveMdkPublication"] satisfies ArchiveTask[]);
 
-async function runArchiveTask<T>(context: DocumentWindow, task: ArchiveTask, args: unknown[], expected?: string): Promise<T> {
+async function runArchiveTask<T>(context: DocumentWindow, task: ArchiveTask, args: unknown[], expected?: string,
+  backgroundSave?: { access?: AccessSession }): Promise<T> {
   if (context.archiveJob) throw new Error(t("此窗口已有 MDK 文件操作正在运行。"));
   const progress = new SharedArrayBuffer(4);
   const state = new Int32Array(progress);
   const worker = new Worker(path.join(__dirname, "archive-worker.cjs"), {
-    workerData: { task, args, progress, locale: appLocale(), expected },
+    workerData: { task, args, progress, locale: appLocale(), expected, access: backgroundSave?.access },
   });
   context.archiveJob = state;
+  context.archiveBackgroundSave = !!backgroundSave;
   const started = Date.now();
   const notify = (value: ArchiveProgress | null) => {
-    if (!context.window.isDestroyed()) context.window.webContents.send("app:archive-progress", value);
+    if (!backgroundSave && !context.window.isDestroyed()) context.window.webContents.send("app:archive-progress", value);
   };
   try {
     return await new Promise<T>((resolve, reject) => {
@@ -237,6 +237,7 @@ async function runArchiveTask<T>(context: DocumentWindow, task: ArchiveTask, arg
     });
   } finally {
     context.archiveJob = undefined;
+    context.archiveBackgroundSave = undefined;
     notify(null);
     if (context.closeAfterArchive && !context.window.isDestroyed()) {
       context.closeAfterArchive = undefined;
@@ -279,8 +280,12 @@ function createHandlers(context: DocumentWindow): MdkCommands {
       ? null
       : extract(result.filePaths[0]);
   }
-  const exportRuntime = (source?: string) =>
-    publicationRuntime(
+  async function exportServices(source?: string) {
+    const [publication, { publicationRuntime }] = await Promise.all([
+      import("./publication"),
+      import("./publication-runtime"),
+    ]);
+    const runtime = publicationRuntime(
       state,
       (file) => {
         const key = path.resolve(file),
@@ -302,6 +307,8 @@ function createHandlers(context: DocumentWindow): MdkCommands {
         : undefined,
       (name) => readSystemFont(context.window.webContents, name),
     );
+    return { publication, runtime };
+  }
   const handlers: MdkCommands = {
     packFont: async (file, revision) => {
       const source = path.resolve(file);
@@ -318,49 +325,57 @@ function createHandlers(context: DocumentWindow): MdkCommands {
       });
       const filename = selected.filePaths[0];
       if (selected.canceled || !filename || context.window.isDestroyed()) return null;
+      const standalone = isMarkdownFile(file);
+      const [{ fontMediaType, parsedFont }, publication] = await Promise.all([
+        import("./document-font"),
+        standalone ? undefined : import("./publication"),
+      ]);
+      if (context.window.isDestroyed()) return null;
       if (context.activeProject !== source) throw new mdk.MdkRevisionError();
       const name = path.basename(filename).normalize("NFC");
       resourceName(name);
       const bytes = readBoundedFile(filename, BUFFERED_ENTRY_LIMIT);
       fontMediaType(name, bytes);
       parsedFont(bytes);
-      if (isMarkdownFile(file))
+      if (standalone)
         return markdownFile.packMarkdownFont(file, name, bytes, revision);
-      const license = publication.knownNotoLicense(bytes, path.join(app.getAppPath(), "assets/export"));
+      const license = publication?.knownNotoLicense(bytes, path.join(app.getAppPath(), "assets/export"));
       return windowAccess(context, file)
         ? mdk.packMdkFont(file, name, bytes, revision, license)
         : runArchiveTask<ReturnType<typeof mdk.packMdkFont>>(
           context, "packFont", [file, name, bytes, revision, license]);
     },
     readFont: mdk.readMdkFont,
-    publicationInfo: (file) =>
-      publication.publicationInfo(file, exportRuntime()),
+    publicationInfo: async (file) => {
+      const { publication, runtime } = await exportServices();
+      return publication.publicationInfo(file, runtime);
+    },
     configurePublication: async (file, configuration, revision, format) => {
       const name = systemFontName(configuration?.appearance?.font_family);
       const font = name ? { name, bytes: await readSystemFont(context.window.webContents, name) } : undefined;
+      const { publication, runtime } = await exportServices();
       return publication.configurePublication(
         file,
         configuration,
         revision,
-        exportRuntime(),
+        runtime,
         format,
         font,
       );
     },
-    planPublication: (file, format, presetId) =>
-      publication.planPublication(file, format, exportRuntime(file), presetId),
+    planPublication: async (file, format, presetId) => {
+      const { publication, runtime } = await exportServices(file);
+      return publication.planPublication(file, format, runtime, presetId);
+    },
     previewPdf: async (file, fingerprint, presetId) => {
       if (context.activeProject !== path.resolve(file) || context.pdfPreviewJob)
         throw new Error(t("当前无法打开 PDF 导出预览。"));
       const job = Symbol();
       context.pdfPreviewJob = job;
       try {
-        const bytes = await publication.previewPdf(
-          file,
-          fingerprint,
-          exportRuntime(file),
-          presetId,
-        );
+        const { publication, runtime } = await exportServices(file);
+        if (context.pdfPreviewJob !== job || context.window.isDestroyed()) return;
+        const bytes = await publication.previewPdf(file, fingerprint, runtime, presetId);
         if (context.pdfPreviewJob !== job || context.window.isDestroyed()) {
           bytes.fill(0);
           return;
@@ -376,21 +391,17 @@ function createHandlers(context: DocumentWindow): MdkCommands {
         if (context.pdfPreviewJob === job) context.pdfPreviewJob = undefined;
       }
     },
-    exportPublication: (file, output, format, fingerprint, presetId) =>
-      publication.exportPublication(
-        file,
-        output,
-        format,
-        fingerprint,
-        exportRuntime(file),
-        presetId,
-      ),
+    exportPublication: async (file, output, format, fingerprint, presetId) => {
+      const { publication, runtime } = await exportServices(file);
+      return publication.exportPublication(file, output, format, fingerprint, runtime, presetId);
+    },
     create: mdk.createMdkProject,
     saveMdkPublication: mdk.saveMdkPublication,
     open: mdk.openMdkProject,
     readEntry: mdk.readMdkEntry,
     saveEntry: mdk.saveMdkEntry,
-    addEntry: mdk.addMdkEntry,
+    addEntry: (file, filename, afterId) =>
+      mdk.addMdkEntry(file, filename, afterId, undefined, undefined, numberedManuscriptName),
     addGroup: mdk.addMdkGroup,
     indexFile: mdk.addMdkReference,
     deleteEntry: mdk.deleteMdkEntry,
@@ -425,9 +436,18 @@ function createHandlers(context: DocumentWindow): MdkCommands {
       extractFiles(file, paths, revision, true),
     extractProjectFiles: (file, paths, revision) =>
       extractFiles(file, paths, revision, false),
-    insertResources: (file, token, insertion) => {
-      const files = droppedFiles.get(token);
-      droppedFiles.delete(token);
+    insertResources: (file, source, insertion) => {
+      if (typeof source !== "string") {
+        const project = path.resolve(file);
+        if (isMarkdownFile(project) || context.activeProject !== project || path.resolve(source.project) !== project)
+          throw new Error(t("只能引用当前工程中的资源文件。"));
+        const reference = { archivePath: source.path };
+        if (!windowAccess(context, project) && largeArchive(project))
+          return runArchiveTask<ReturnType<typeof mdk.insertMdkResources>>(context, "insertResources", [file, reference, insertion]);
+        return mdk.insertMdkResources(file, reference, insertion);
+      }
+      const files = droppedFiles.get(source);
+      droppedFiles.delete(source);
       if (!files || files.expires < Date.now())
         throw new Error(t("拖入文件授权已失效，请重新拖入。"));
       if (isMarkdownFile(file)) return markdownFile.insertMarkdownResources(file, files.sources, insertion);
@@ -655,8 +675,9 @@ function registerInsertionSources(
 }
 function registerIpc() {
   ipcMain.handle("app:cancel-archive", (event) => {
-    const state = verifySender(event).archiveJob;
-    if (state) Atomics.compareExchange(state, 0, 0, 1);
+    const context = verifySender(event);
+    if (context.archiveJob && !context.archiveBackgroundSave)
+      Atomics.compareExchange(context.archiveJob, 0, 0, 1);
   });
   ipcMain.handle("app:update", async (event, action: UpdateAction) => {
     verifySender(event);
@@ -910,6 +931,23 @@ function registerIpc() {
     if (context.bufferedPlayback?.url === url)
       context.bufferedPlayback = undefined;
   });
+  ipcMain.handle("app:video-frame", (event, url: unknown, action: unknown, frame: unknown) => {
+    const context = verifySender(event);
+    const grant = typeof url === "string" ? context.playback.get(url) : undefined;
+    if (grant?.kind !== "video" || !context.activeProject)
+      throw new Error(t("无法读取当前视频帧。"));
+    const result = handleVideoFrame({
+      owner: context.window,
+      project: context.activeProject,
+      resource: grant.resource,
+      theme: state.preferences().appTheme ?? "light",
+      devUrl,
+    }, action, frame);
+    if (!(result instanceof BrowserWindow)) return result;
+    const key = `frame:${result.id}`;
+    context.mediaWindows.set(key, result);
+    result.once("closed", () => context.mediaWindows.delete(key));
+  });
   ipcMain.handle("app:open-media", (event, project, resource, kind) => {
     const context = verifySender(event);
     assertApproved(context, project);
@@ -1069,7 +1107,8 @@ function registerIpc() {
           arg === undefined
         )
           return;
-        if (index === 2 && command === "insertResources") return;
+        if (command === "insertResources" &&
+            (index === 2 || (index === 1 && isPackagedResourceDrag(arg)))) return;
         if (
           (index === 1 && command === "exportPlan") ||
           (index === 3 && command === "export")
@@ -1133,10 +1172,13 @@ function registerIpc() {
         "importResourcesTo",
         "saveSnapshot",
       ].includes(command);
-      const threaded = archiveTasks.has(command) && !isMarkdownFile(source) &&
-        !windowAccess(context, source) && context.pendingAccess?.file !== source &&
-        (command === "pack" || command === "saveMdkPublication" || largeArchive(source) ||
-          (command === "importResource" && largeArchive(args[1] as string)));
+      const backgroundSave = command === "saveSnapshot";
+      const threaded =
+        context.pendingAccess?.file !== source &&
+        (backgroundSave || (archiveTasks.has(command) && !isMarkdownFile(source) &&
+          !windowAccess(context, source) &&
+          (command === "pack" || command === "saveMdkPublication" || largeArchive(source) ||
+            (command === "importResource" && largeArchive(args[1] as string)))));
       if (
         mutating && !threaded && command !== "insertResources" && command !== "importResourcesTo" &&
         revisions.has(source) &&
@@ -1176,7 +1218,8 @@ function registerIpc() {
       let result: unknown;
       try {
         result = threaded
-          ? await runArchiveTask(context, command as ArchiveTask, args, mutating ? revisions.get(source) : undefined)
+          ? await runArchiveTask(context, command as ArchiveTask, args,
+              mutating ? revisions.get(source) : undefined, backgroundSave ? { access } : undefined)
           : await withAccess(access, () =>
           (handler as (...values: unknown[]) => unknown)(...args),
         );
@@ -1319,9 +1362,9 @@ function registerIpc() {
     }
   });
   ipcMain.handle("app:system-fonts", (event) => listSystemFonts(verifySender(event).window.webContents));
-  ipcMain.handle("app:locale", (event) => {
-    verifySender(event);
-    return appLocale();
+  ipcMain.handle("app:startup", (event) => {
+    const context = verifySender(event);
+    return { locale: appLocale(), hasDocument: !!context.queuedFile };
   });
   ipcMain.handle("app:preferences", (event, value?: Preferences) => {
     verifySender(event);
@@ -1496,7 +1539,7 @@ function createWindow(file?: string, fragment?: string) {
     if (context.archiveJob) {
       event.preventDefault();
       context.closeAfterArchive = true;
-      Atomics.compareExchange(context.archiveJob, 0, 0, 1);
+      if (!context.archiveBackgroundSave) Atomics.compareExchange(context.archiveJob, 0, 0, 1);
       return;
     }
     if (context.dirty) {

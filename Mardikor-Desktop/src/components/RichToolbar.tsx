@@ -1,3 +1,4 @@
+import { CurrentMessage } from "./MessageCenter";
 import { t, translations } from "../../shared/i18n";
 import {
   useCallback,
@@ -86,6 +87,7 @@ type EditOrigin = {
   marks: readonly Mark[] | null;
 };
 interface ToolForm {
+  invalid?: { field: string; message: string; attempt: number };
   kind: DialogKind;
   origin: EditOrigin;
   values: Record<string, string>;
@@ -228,9 +230,14 @@ export function RichToolbar({
     keyboard?: boolean;
   } | null>(null);
   const [form, setForm] = useState<ToolForm | null>(null);
+  const formElement = useRef<HTMLFormElement>(null);
+  const focusInvalid = useCallback(() => {
+    const field = formElement.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+    field?.focus();
+    if (field instanceof HTMLInputElement) field.select();
+  }, []);
   const [palette, setPalette] = useState<EditOrigin>();
   const composingForm = useRef(false);
-  const [error, setError] = useState("");
   const resources = useMemo(
     () =>
       packaged
@@ -250,7 +257,6 @@ export function RichToolbar({
   const dismiss = () => {
     setPalette(undefined);
     setForm(null);
-    setError("");
     composingForm.current = false;
   };
   function capture(): EditOrigin | undefined {
@@ -375,7 +381,6 @@ export function RichToolbar({
   function open(kind: DialogKind, origin = capture(), syntax?: string) {
     if (!editor || !origin || !restore(origin)) return;
     setPalette(undefined);
-    setError("");
     if (kind === "link") {
       const range = activeLink(editor);
       const attrs = range
@@ -517,7 +522,8 @@ export function RichToolbar({
   function values(name: string, value: string) {
     setForm((current) =>
       current
-        ? { ...current, values: { ...current.values, [name]: value } }
+        ? { ...current, invalid: current.invalid?.field === name ? undefined : current.invalid,
+          values: { ...current.values, [name]: value } }
         : null,
     );
   }
@@ -528,6 +534,9 @@ export function RichToolbar({
       dismiss();
       return;
     }
+    const invalid = (field: string, message: string) => setForm({
+      ...form, invalid: { field, message, attempt: (form.invalid?.attempt ?? 0) + 1 },
+    });
     try {
       const v = form.values;
       const inTable = editor.isActive("table");
@@ -554,7 +563,7 @@ export function RichToolbar({
       let run: () => boolean;
       if (form.kind === "resource") {
         if (!resources.includes(v.path))
-          throw new Error(t("请选择包内资源文件。"));
+          return invalid("path", t("请选择包内资源文件。"));
         const link = {
           type: "text",
           text: v.label.trim() || v.path.split("/").at(-1)!,
@@ -576,9 +585,7 @@ export function RichToolbar({
           resolveReference(sourcePath, url, form.kind === "image").kind ===
             "unsafe"
         )
-          throw new Error(
-            t("请输入有效的 HTTP(S)、mailto、片段或工程内相对地址。"),
-          );
+          return invalid("url", t("请输入有效的 HTTP(S)、mailto、片段或工程内相对地址。"));
         if (form.kind === "link") {
           const attrs = { href: url, title: v.title || null };
           const { from, to } = form.range ?? form.origin.selection;
@@ -619,20 +626,15 @@ export function RichToolbar({
       } else if (form.kind === "table") {
         const rows = Number(v.rows),
           cols = Number(v.cols);
-        if (
-          !Number.isInteger(rows) ||
-          !Number.isInteger(cols) ||
-          rows < 1 ||
-          rows > 100 ||
-          cols < 1 ||
-          cols > 20
-        )
-          throw new Error(t("表格行数须为 1–100，列数须为 1–20。"));
+        if (!Number.isInteger(rows) || rows < 1 || rows > 100)
+          return invalid("rows", t("表格行数须为 1–100，列数须为 1–20。"));
+        if (!Number.isInteger(cols) || cols < 1 || cols > 20)
+          return invalid("cols", t("表格行数须为 1–100，列数须为 1–20。"));
         run = () =>
           editor.commands.insertTable({ rows, cols, withHeaderRow: true });
       } else {
         if (/[\r\n`]/.test(v.language))
-          throw new Error(t("代码语言不能包含换行或反引号。"));
+          return invalid("language", t("代码语言不能包含换行或反引号。"));
         if (form.kind === "language") {
           const position = form.range!.from;
           run = () =>
@@ -660,7 +662,7 @@ export function RichToolbar({
       dismiss();
       focusEditor(form.origin);
     } catch (e) {
-      setError(String(e).replace(/^Error:\s*/, ""));
+      notify(String(e), "error", sourcePath);
     }
   }
   function hasLink() {
@@ -1432,7 +1434,7 @@ export function RichToolbar({
             form.kind === "syntax" ? 'button[type="submit"]' : "form input"
           }
         >
-          <form
+          <form ref={formElement} noValidate
             onSubmit={(event) => void submit(event)}
             onKeyDown={(event) => {
               if (event.key === "Escape" && !composingForm.current &&
@@ -1449,6 +1451,8 @@ export function RichToolbar({
               composingForm.current = false;
             }}
           >
+            {form.invalid && <CurrentMessage key={form.invalid.attempt} level="error" source={sourcePath} text={form.invalid.message}
+              actionLabel={t("定位输入项")} onAction={focusInvalid} />}
             {form.kind === "syntax" ? (
               <>
                 <p>{selectedSyntax?.label}</p>
@@ -1473,6 +1477,7 @@ export function RichToolbar({
                   {t("包内资源")}
                   <Select
                     aria-label={t("包内资源")}
+                    aria-invalid={form.invalid?.field === "path"}
                     value={chosenResource}
                     onValueChange={(value) => values("path", value)}
                   >
@@ -1519,6 +1524,7 @@ export function RichToolbar({
                       type="number"
                       min={1}
                       max={key === "rows" ? 100 : 20}
+                      aria-invalid={form.invalid?.field === key}
                       value={form.values[key]}
                       onChange={(e) => values(key, e.target.value)}
                     />
@@ -1532,6 +1538,7 @@ export function RichToolbar({
                   <input
                     autoFocus
                     aria-label={t("代码语言")}
+                    aria-invalid={form.invalid?.field === "language"}
                     value={form.values.language}
                     placeholder="text、javascript、python…"
                     onChange={(e) => values("language", e.target.value)}
@@ -1558,6 +1565,7 @@ export function RichToolbar({
                     aria-label={
                       form.kind === "image" ? t("图片地址") : t("链接地址")
                     }
+                    aria-invalid={form.invalid?.field === "url"}
                     value={form.values.url}
                     onChange={(e) => values("url", e.target.value)}
                     placeholder={t("https://… 或工程内相对路径")}
@@ -1620,17 +1628,12 @@ export function RichToolbar({
                 )}
               </>
             )}
-            {error && (
-              <p className="form-error" role="alert">
-                {error}
-              </p>
-            )}
             <div className="modal-actions">
               {form.kind === "image" && (
                 <button
                   type="button"
                   className="button"
-                  disabled={!sourceEditable}
+                  disabled={disabled}
                   onClick={() => {
                     if (!restore(form.origin)) return;
                     dismiss();

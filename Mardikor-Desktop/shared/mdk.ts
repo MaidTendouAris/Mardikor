@@ -144,7 +144,14 @@ export interface SaveSnapshot {
   text?: { path: string; content: string };
   texts?: { path: string; content: string }[];
   positions?: EntryPositionUpdate[];
+  outline?: OutlineNodeUpdate[];
   settings?: MdkSettings;
+}
+
+export interface OutlineNodeUpdate {
+  id: string;
+  parent: string | null;
+  order: number;
 }
 export interface ResourceInsertion extends SaveSnapshot {
   text: { path: string; content: string };
@@ -202,7 +209,16 @@ export interface MdkSummary {
   resources: number;
 }
 
+export interface SourceLocation {
+  path: string;
+  line: number;
+  column: number;
+  endColumn: number;
+  lineHash: number;
+}
+
 export interface ValidationIssue {
+  location?: SourceLocation;
   severity: Severity;
   code: string;
   message: string;

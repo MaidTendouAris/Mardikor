@@ -71,6 +71,7 @@ export function Select({
   className?: string;
   title?: string;
   "aria-label": string;
+  "aria-invalid"?: boolean;
   onCloseFocus?: () => void;
   popupClassName?: string;
   popupContainer?: Element;

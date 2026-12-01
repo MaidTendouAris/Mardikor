@@ -140,7 +140,7 @@ try {
     "0.1.1",
   );
   await expect(
-    second.getByLabel("发现应用更新", { exact: true }),
+    second.getByRole("button", { name: "查看更新", exact: true }),
   ).toBeVisible();
   expect((await counts()).downloads).toBe(0);
   expect((await counts()).installs).toBe(0);

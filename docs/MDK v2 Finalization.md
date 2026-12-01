@@ -100,7 +100,7 @@ R8 按工程元数据的核心字段处理，而非延迟到不同出版器自�
 
 [主规范](<MDK Format Specification v2.md>) §3.5 将容量分为单项数据、快照数据总量、含 ZIP 开销的容器长度，以及操作期间各卷需要的空间。普通 MDK 沿用全 STORE 和单卷 ZIP64，`format_version = 2`。视频可直接使用 §9.5 的普通链接；保存、提取及交付保留其完整原始字节。播放、正文编辑、出版、加密和分发按各自的资源预算判断。
 
-修订前的桌面端和 CLI 构建使用 64 MiB／256 MiB 固定容量。0.3.4 的适配构建贯通文件选择、拖入、CLI 导入、容器读写、修订摘要、资源提取和交付。大条目保留为验证后的磁盘区间，普通 MDK 的原子写出按目标空间和写入配额检查。MDKP／MDKE、文本命令和出版资源仍使用各自的操作预算。实现入口见[归档校验](../electron/archive.ts)、[工程读写](../electron/mdk.ts)、[拖入资源](../electron/insertion-assets.ts)和[封装处理](../electron/envelope.ts)。
+修订前的桌面端和 CLI 构建使用 64 MiB／256 MiB 固定容量。0.3.4 的适配构建贯通文件选择、拖入、CLI 导入、容器读写、修订摘要、资源提取和交付。大条目保留为验证后的磁盘区间，普通 MDK 的原子写出按目标空间和写入配额检查。MDKP／MDKE、文本命令和出版资源仍使用各自的操作预算。实现入口见[归档校验](../Mardikor-Desktop/electron/archive.ts)、[工程读写](../Mardikor-Desktop/electron/mdk.ts)、[拖入资源](../Mardikor-Desktop/electron/insertion-assets.ts)和[封装处理](../Mardikor-Desktop/electron/envelope.ts)。
 
 §17 新增七组容量用例。桌面及 CLI 验收须用真实流式输入覆盖旧上限、900 MiB 视频和跨 4 GiB 的长度／偏移，记录源文件与提取文件的摘要、峰值内存、所需临时空间和取消后的磁盘状态。受保护工程及 MDKE 须分别验证封装和还原流程。本文只记录格式修订及后续实现的验收条件。
 

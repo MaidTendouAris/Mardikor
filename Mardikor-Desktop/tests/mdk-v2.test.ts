@@ -11,9 +11,11 @@ import { preparePublication } from "../electron/publication";
 import { buildEpub } from "../electron/epub";
 import { publicationHtml } from "../electron/publication-render";
 import { markdownHeadings } from "../shared/markdown";
+import { createMdkMarkdownParser } from "../shared/markdown-parser";
 import { inspectV2Settings } from "../shared/settings-v2";
 import { parseToml } from "../shared/schema";
 import { settingsFields } from "../shared/settings-v2-fields";
+import { applyV2Typography } from "../shared/v2-typography";
 import { renderPreview } from "../src/services/preview";
 
 fs.mkdirSync(".test-artifacts", { recursive: true });
@@ -75,7 +77,7 @@ test("v2 writer, reader and independent ZIP parser agree about file offsets, con
 
 test("pack, save and delivery keep directories, encoded media and unknown entries in STORE", () => {
   const file = at("stored-book.mdk");
-  mdk.packMdk("docs/examples/v2/book", file);
+  mdk.packMdk("../docs/examples/v2/book", file);
   const png = fs.readFileSync("assets/icon.png");
   const image = mdk.importMdkResource(file, path.resolve("assets/icon.png"), "image");
   mdk.createTextFile(file, "meta/notes.txt", "Keep these original bytes.\n");
@@ -201,7 +203,7 @@ test("unrecognized bytes, invalid recognized ZIP and invalid core fields have di
 
 test("the finalized book example opens with groups, repeat occurrences and distinct identities", () => {
   const file = at("book.mdk");
-  mdk.packMdk("docs/examples/v2/book", file);
+  mdk.packMdk("../docs/examples/v2/book", file);
   const project = mdk.openMdkProject(file);
   assert.equal(project.contents.documents?.length, 3);
   assert.equal(
@@ -372,7 +374,7 @@ test("settings validate their field catalogue, report coupled errors and preserv
   assert.equal(Object.keys(settingsFields).length, 179);
   assert.equal(
     inspectV2Settings(
-      parseToml(fs.readFileSync("docs/examples/v2/settings.full.toml", "utf8")),
+      parseToml(fs.readFileSync("../docs/examples/v2/settings.full.toml", "utf8")),
       "01",
     ).problems.length,
     0,
@@ -394,13 +396,37 @@ test("v2 headings and rendered Markdown use a consistent literal HTML and anchor
   assert.match(html, /data-fragment="h-章-one-2-2"/);
   assert.match(html, /&lt;div&gt;/);
   assert.match(html, /\$no_math\$/);
-  assert.match(html, /font-size:50px/);
+  assert.match(html, /font-size:calc\(var\(--markdown-body-size\) \* 2\.5\)/);
   assert.equal(markdownHeadings("\uFEFF# First", true)[0]?.anchor, "h-first");
   assert.deepEqual(markdownHeadings("\uFEFF\uFEFF# Still a paragraph", true), []);
   assert.deepEqual(
     markdownHeadings("# E\u0301 \u{1c89} 㐀", true).map(({ anchor }) => anchor),
     ["h-É-㐀"],
   );
+});
+
+test("desktop Markdown headings share a display scale while publishing resolves format defaults", () => {
+  const settings = inspectV2Settings(parseToml(`
+[body]
+font_size = 20
+[headings]
+font_weight = 600
+[headings.h2]
+font_weight = 800
+size_scale = 1.5
+`), "00").settings;
+  const source = "# Title\n\n## Section";
+  const html = renderPreview(source, settings);
+  assert.match(html, /<h1[^>]*style="font-weight:600"/);
+  assert.match(html, /<h2[^>]*style="font-weight:800;font-size:calc\(var\(--markdown-body-size\) \* 1\.5\)"/);
+
+  const tokens = createMdkMarkdownParser().parse(source, {});
+  applyV2Typography(tokens, settings, true);
+  const styles = tokens
+    .filter(({ type }) => type === "heading_open")
+    .map((token) => token.attrGet("style") ?? "");
+  assert.match(styles[0], /font-size:40px/);
+  assert.match(styles[1], /font-size:30px/);
 });
 
 test("a bad sibling preset and required extension do not stop a valid target", () => {
@@ -506,7 +532,7 @@ test("empty content, unknown outline fields, depth limits and portability remain
 
 test("PDF cover and contents are independent of mode and use only the selected preset", () => {
   const file = at("pdf-cover.mdk");
-  mdk.packMdk("docs/examples/v2/book", file);
+  mdk.packMdk("../docs/examples/v2/book", file);
   const runtime = {
     engine: "test",
     assetDirectory: path.resolve("assets/export"),
@@ -543,7 +569,7 @@ test("PDF cover and contents are independent of mode and use only the selected p
 
 test("complete delivery checks draft links but a selected EPUB preset is independent", async () => {
   const file = at("publish.mdk");
-  mdk.packMdk("docs/examples/v2/book", file);
+  mdk.packMdk("../docs/examples/v2/book", file);
   mdk.createTextFile(file, "markdown/draft.md", "[Missing](absent.md)");
   assert.equal(mdk.validateMdk(file).valid, false);
   const result = preparePublication(file, "epub", {

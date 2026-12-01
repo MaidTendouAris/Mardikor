@@ -43,6 +43,7 @@ import {
 } from "./PagedPreview";
 import { PageNavigation } from "./PageNavigation";
 import { DocumentFindBar } from "./DocumentFindBar";
+import { CurrentMessage } from "./MessageCenter";
 import { MediaPreview } from "./MediaPreview";
 import { EditorMenu, type EditorMenuItem } from "./EditorMenu";
 import type { SourceEditorHandle, SourceModelPool } from "./SourceEditor";
@@ -173,8 +174,7 @@ interface Props {
   directoryDirty: boolean;
   notify: Notify;
   execute: (work: () => Promise<unknown>) => Promise<void>;
-  flush: () => Promise<boolean>;
-  saveDocument: () => Promise<void>;
+  saveDocument: () => void;
   openFile: (path: string, fragment?: string) => Promise<void>;
   revealSearch: (hit: SearchHit, view: EditorTab) => boolean;
   onFindState: (results?: SearchResults, hit?: SearchHit) => void;
@@ -227,7 +227,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       directoryDirty,
       notify,
       execute,
-      flush,
       saveDocument,
       openFile,
       revealSearch,
@@ -1303,7 +1302,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       <div
         className={paginated ? "paged-editor-slice" : "document-paper"}
         style={paginated ? undefined : style}
-        data-document-drop-zone="write"
+        data-document-drop-zone={editingBlocked || readOnly ? undefined : "write"}
         data-document-path={activePath}
         onClick={(event) => {
           if (event.ctrlKey || event.metaKey)
@@ -1319,6 +1318,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         <RichEditor
           key={activePath + (paginated ? ":paged" : "")}
           content={text}
+          settings={settings}
           chapterPosition={
             project?.mode === "01" && settings.mode.book.chapter_numbering
               ? activeEntry?.position
@@ -1485,7 +1485,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           >
             {[
               { id: "source", name: t("源码"), icon: Braces },
-              { id: "write", name: t("可视化"), icon: Pencil },
+              { id: "write", name: t("编辑"), icon: Pencil },
               { id: "preview", name: t("预览"), icon: Eye },
               ...(readingAvailable
                 ? [{ id: "reader", name: t("阅读"), icon: BookOpen }]
@@ -1520,7 +1520,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                 onClick={(event) => {
                   const trigger = event.currentTarget;
                   const keyboard = event.detail === 0;
-                  void execute(() => changeTab(item.id as EditorTab)).then(() => {
+                  void changeTab(item.id as EditorTab).then(() => {
                     if (keyboard && document.activeElement === document.body) trigger.focus();
                   });
                 }}
@@ -1559,7 +1559,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             {contentDirty && (
               <button
                 className="text-button"
-                onClick={() => void execute(revert)}
+                onClick={() => void revert()}
               >
                 {t("撤销文件更改")}
               </button>
@@ -1567,7 +1567,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             {tab === "write" && unsupported && (
               <button
                 className="text-button"
-                onClick={() => void execute(() => changeTab("source"))}
+                onClick={() => void changeTab("source")}
               >
                 {t("切换到源码")}
               </button>
@@ -1600,34 +1600,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             <DocumentFindBar find={find} focus={findFocus} close={closeFind} />
           </div>
         )}
-        {tab !== "reader" &&
-          project &&
-          project.issues.filter((issue) => issue.severity === "error").length >
-            0 && (
-            <details className="project-diagnostics">
-              <summary>
-                {t("工程有")}{" "}
-                {
-                  project.issues.filter((issue) => issue.severity === "error")
-                    .length
-                }{" "}
-                {t(
-                  project.readonly
-                    ? "项阻止编辑的问题。工程为只读，修复核心错误或使用支持所需能力的版本后才能保存和交付。"
-                    : "项待处理问题；允许保存，交付前须修复",
-                )}
-              </summary>
-              {project.issues
-                .filter((issue) => issue.severity === "error")
-                .map((issue, index) => (
-                  <p key={index}>
-                    {issue.path}
-                    {t("：")}
-                    {issue.message}
-                  </p>
-                ))}
-            </details>
-          )}
         {tab === "write" && richEditor && !unsupported && (
           <RichToolbar
             key={activePath}
@@ -1637,7 +1609,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             tableToolsHost={host.current}
             packaged={!standalone}
             shortcutOverrides={shortcutOverrides}
-            disabled={busy || readOnly}
+            disabled={editingBlocked || readOnly}
             sourceEditable={!busy && !readOnly}
             sourceText={paged ? windowText : markdown}
             notify={notify}
@@ -1656,12 +1628,10 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                       editWindow.last,
                     ).content
                   : text;
-              await execute(async () => {
-                if (!(await changeTab("source"))) return;
-                if (sourceEditor.current)
-                  sourceEditor.current.applyValue(content);
-                else updateContent(content);
-              });
+              if (!(await changeTab("source"))) return;
+              if (sourceEditor.current)
+                sourceEditor.current.applyValue(content);
+              else updateContent(content);
               requestAnimationFrame(() => sourceEditor.current?.focus());
             }}
           />
@@ -1723,19 +1693,14 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                       {t("保存源码")}
                     </button>
                   </div>
-                  {project?.encoding === "GB18030" && (
-                    <p className="source-warning">
-                      {t("修改后保存时将转为 UTF-8。")}
-                    </p>
+                  {tab === "source" && active && project?.encoding === "GB18030" && (
+                    <CurrentMessage level="warning" source={codeBuffer.path} text={t("修改后保存时将转为 UTF-8。")} />
                   )}
-                  {["contents.toml", "mimetype"].includes(codeBuffer.path) && (
-                    <p className="source-warning">
-                      {directoryDirty && codeBuffer.path === "contents.toml"
-                        ? t(
-                            "目录有待同步变更，源码显示上次保存的版本。请先点击“更新目录”。",
-                          )
-                        : t("关键工程文件，保存前执行格式校验。")}
-                    </p>
+                  {tab === "source" && active && ["contents.toml", "mimetype"].includes(codeBuffer.path) && (
+                    <CurrentMessage level={directoryDirty && codeBuffer.path === "contents.toml" ? "warning" : "info"}
+                      source={codeBuffer.path} text={directoryDirty && codeBuffer.path === "contents.toml"
+                        ? t("目录有待同步变更，源码显示上次保存的版本。请先点击“更新目录”。")
+                        : t("关键工程文件，保存前执行格式校验。")} />
                   )}
                   <Suspense
                     fallback={
@@ -1772,6 +1737,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                             }
                           : undefined
                       }
+                      diagnostic={group.diagnostic}
                       reveal={headingReveal}
                       findReveal={searchReveal.current}
                       findMatches={
@@ -1848,11 +1814,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                 setSettings(value);
                 setSettingsDirty(true);
               }}
-              onSave={() =>
-                void execute(async () => {
-                  if (await flush()) notify(t("工程设置已保存。"));
-                })
-              }
+              onSave={saveDocument}
               onSource={(path) => void openFile(path)}
             />
           ) : paged ? (

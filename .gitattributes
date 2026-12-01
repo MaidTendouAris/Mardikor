@@ -4,7 +4,7 @@
 *.icns binary
 *.otf binary
 *.mdk binary
-"Mardikor-Desktop/docs/MDK Format Specification v1.md" -text
+"docs/MDK Format Specification v1.md" -text
 # Retain upstream license formatting verbatim.
-Mardikor-Desktop/docs/licenses/** -whitespace
-Mardikor-Desktop/docs/THIRD_PARTY_NOTICES.txt -whitespace
+docs/licenses/** -whitespace
+docs/THIRD_PARTY_NOTICES.txt -whitespace

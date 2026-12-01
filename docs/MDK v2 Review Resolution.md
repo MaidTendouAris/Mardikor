@@ -70,7 +70,7 @@
 
 ## 4. 验证结果与边界
 
-已运行 [示例检查脚本](../scripts/check-v2-examples.mjs)：
+已运行 [示例检查脚本](../Mardikor-Desktop/scripts/check-v2-examples.mjs)：
 
 - 16 个规范文件片段与对应示例一致，其中 10 个 TOML 片段解析通过。
 - 设置目录的 179 个字段均由模板覆盖：174 个活动字段和 5 个注释字体集字段。

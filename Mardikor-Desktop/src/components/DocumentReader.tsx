@@ -30,6 +30,7 @@ import { PageNavigation } from "./PageNavigation";
 import { ReaderSettings, type ReaderSettingsProps } from "./ReaderSettings";
 import { Select } from "./Select";
 import type { PreviewArgs } from "../services/preview-page";
+import { CurrentMessage } from "./MessageCenter";
 import { usePreviewPlayback } from "./usePreviewPlayback";
 import "../styles/reader.css";
 
@@ -182,12 +183,10 @@ function ReaderManuscript({
         </header>
       )}
       {unit.markdown === null ? (
-        <p role="alert">
-          {t("文稿缺失或无法按 UTF-8 读取：")}
-          {unit.path}
-        </p>
+        <CurrentMessage level="error" link={t("查看错误详情")} source={unit.path}
+          text={t("文稿缺失或无法按 UTF-8 读取：") + unit.path} />
       ) : output?.error ? (
-        <p role="alert">{output.error}</p>
+        <CurrentMessage level="error" link={t("查看错误详情")} source={unit.path} text={output.error} />
       ) : output?.html !== undefined ? (
         <div className="reader-markdown" dangerouslySetInnerHTML={markup} />
       ) : (
@@ -626,7 +625,7 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
           {!loaded ? (
             <p role="status">{t("正在加载阅读目录…")}</p>
           ) : loaded.error ? (
-            <p role="alert">{loaded.error}</p>
+            <CurrentMessage level="error" link={t("查看错误详情")} source={t("阅读模式")} text={loaded.error} />
           ) : !total ? (
             <p>{t("工程没有可阅读的文稿。")}</p>
           ) : (

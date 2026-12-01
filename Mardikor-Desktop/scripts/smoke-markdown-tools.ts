@@ -96,7 +96,7 @@ try {
   await expect(page.locator(".document-title")).toContainText(
     "markdown/001.md",
   );
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   const ribbon = page.getByRole("toolbar", { name: "正文格式", exact: true });
   const palette = page.getByRole("dialog", {
     name: "Markdown 操作",
@@ -155,6 +155,10 @@ try {
     .fill("javascript:alert(1)");
   await link.getByRole("button", { name: "确定", exact: true }).click();
   await expect(link.getByRole("alert")).toContainText("有效");
+  await link.getByRole("button", { name: "定位输入项", exact: true }).click();
+  const invalidUrl = link.getByLabel("链接地址", { exact: true });
+  await expect(invalidUrl).toBeFocused();
+  await expect(invalidUrl).toHaveAttribute("aria-invalid", "true");
   await link
     .getByLabel("链接地址", { exact: true })
     .fill("https://example.com/a(1)");
@@ -408,7 +412,7 @@ try {
     "rule",
   );
   await syntax.getByRole("button", { name: "插入", exact: true }).click();
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await expect(page.locator(".document-body")).toHaveAttribute(
     "aria-readonly",
     "false",
@@ -469,7 +473,7 @@ try {
   expect(content).toContain("| ");
   expect(mdk.validateMdk(file).valid).toBe(true);
   await page.locator('.project-tree-row[data-path="markdown/wide.md"]').click();
-  await page.getByRole("tab", { name: "可视化", exact: true }).click();
+  await page.getByRole("tab", { name: "编辑", exact: true }).click();
   const editableTable = page
     .locator(".document-body .mdk-table-container")
     .first();
@@ -532,7 +536,7 @@ try {
   await page.getByRole("button", { name: "编辑器", exact: true }).click();
   for (const [name, wrapper] of [
     ["预览", previewTable],
-    ["可视化", editableTable],
+    ["编辑", editableTable],
   ] as const) {
     await page.getByRole("tab", { name, exact: true }).click();
     const fitted = await measureTable(wrapper);
@@ -552,7 +556,7 @@ try {
     page.getByLabel("右栏文件", { exact: true }),
     "markdown/keyboard.md",
   );
-  await right.getByRole("tab", { name: "可视化", exact: true }).click();
+  await right.getByRole("tab", { name: "编辑", exact: true }).click();
   const rightBody = right.locator(".document-body");
   const rightTasks = rightBody.locator("li[data-checked]");
   const checked = () =>

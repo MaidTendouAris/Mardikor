@@ -8,7 +8,7 @@ const sections = [
 ];
 const seen = new Set();
 const archived = JSON.parse(
-  fs.readFileSync("docs/licenses/sources.json", "utf8"),
+  fs.readFileSync("../docs/licenses/sources.json", "utf8"),
 );
 for (const [directory, entry] of Object.entries(lock.packages)) {
   if (
@@ -46,12 +46,12 @@ for (const [directory, entry] of Object.entries(lock.packages)) {
     );
     if (!source) throw new Error(`Missing production license text: ${key}`);
     sections.push(
-      `Archived upstream notice: ${source.url}\n\n${fs.readFileSync(path.join("docs/licenses", source.file), "utf8").trim()}`,
+      `Archived upstream notice: ${source.url}\n\n${fs.readFileSync(path.join("../docs/licenses", source.file), "utf8").trim()}`,
     );
   }
 }
-fs.mkdirSync("docs", { recursive: true });
-fs.writeFileSync("docs/THIRD_PARTY_NOTICES.txt", sections.join("\n\n") + "\n");
+
+fs.writeFileSync("../docs/THIRD_PARTY_NOTICES.txt", sections.join("\n\n") + "\n");
 console.log(
   `Preserved license notices for ${seen.size} production dependencies.`,
 );

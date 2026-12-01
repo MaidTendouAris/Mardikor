@@ -8,9 +8,14 @@ exports.default = async (context) => {
   const root = context.packager.projectDir;
   const resources = context.packager.getResourcesDir(context.appOutDir);
   const archive = path.join(resources, "app.asar");
+  const notices = "docs/THIRD_PARTY_NOTICES.txt";
+  assert.deepEqual(
+    extractFile(archive, path.normalize(notices)),
+    fs.readFileSync(path.resolve(root, "..", notices)),
+    `打包内容不一致：${notices}`,
+  );
   const bundled = [
     "LICENSE",
-    "docs/THIRD_PARTY_NOTICES.txt",
     "assets/icon.png",
     "dist-electron/main.cjs",
     "dist-electron/preload.cjs",

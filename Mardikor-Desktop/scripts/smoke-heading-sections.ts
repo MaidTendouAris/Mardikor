@@ -217,7 +217,7 @@ await useDocument(standalone, async (page) => {
     "# 这是代码中的标题",
   );
   await expect(page.locator(".reading-preview h1")).toHaveText("使用手册");
-  await tab(page, "可视化").click();
+  await tab(page, "编辑").click();
   await expect(richBody(page).locator("h1")).toHaveText("使用手册");
 });
 console.log(
@@ -254,7 +254,7 @@ mdk.saveMdkTextFile(archive, "contents.toml", directory);
 const order = mdk.openMdkProject(archive).contents.entries;
 expect(order.filter(({ path }) => path === "markdown/001.md")).toHaveLength(2);
 await useDocument(archive, async (page) => {
-  await tab(page, "可视化").click();
+  await tab(page, "编辑").click();
   await expect(richBody(page)).toContainText("问题正文。");
   await page
     .getByRole("button", { name: "向右拆分编辑器", exact: true })
@@ -303,12 +303,12 @@ await useDocument(archive, async (page) => {
   await expectOrder(page, movedOrder);
   await save(page);
   await expect
-    .poll(() => mdk.readMdkTextFile(archive, "markdown/001.md").content)
-    .toContain("## 准备工作");
+    .poll(() => markdownHeadings(
+      mdk.readMdkTextFile(archive, "markdown/001.md").content,
+      true,
+    ).map((heading) => `H${heading.level} ${heading.title}`))
+    .toEqual(movedOrder);
   const stored = mdk.readMdkTextFile(archive, "markdown/001.md").content;
-  expect(
-    markdownHeadings(stored, true).map((h) => `H${h.level} ${h.title}`),
-  ).toEqual(movedOrder);
   expect(stored).toContain(typed.trim());
   expect(mdk.readMdkTextFile(archive, "markdown/other.md").content).toBe(other);
   expect(mdk.openMdkProject(archive).contents.entries).toEqual(order);
@@ -349,7 +349,7 @@ const chapterPage = (source: string) =>
 expect(chapterPage(pagedSource)).toBeGreaterThan(chapterPage(pagedMoved) + 1);
 await fs.writeFile(paged, pagedSource);
 await useDocument(paged, async (page) => {
-  await tab(page, "可视化").click();
+  await tab(page, "编辑").click();
   await expectOrder(page, originalOrder);
   const title = heading(page, "H2 准备工作");
   await title.click();
