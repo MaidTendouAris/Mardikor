@@ -1,31 +1,21 @@
-!include "nsDialogs.nsh"
 !include "${PROJECT_DIR}\build-scripts\shellnew.nsh"
+
+; Keep native dialogs crisp at the current monitor's DPI.
+ManifestDPIAware true
+ManifestDPIAwareness PerMonitorV2,system
 
 LangString NewMarkdownDocument 1033 "Markdown Document"
 LangString NewMarkdownDocument 2052 "Markdown 文档"
 LangString NewMdkProject 1033 "MDK Project"
 LangString NewMdkProject 2052 "MDK 工程"
+LangString SetupPathWarning 1033 "Could not add mardikor to PATH. You can run mardikor.exe from the bin folder in the install directory."
+LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目录的 bin 文件夹直接运行 mardikor.exe。"
 
 !define MD_ASSOC_KEY "Software\Mardikor\FileAssociations"
 !define MD_PROGID "Mardikor.Markdown"
 !ifndef BUILD_UNINSTALLER
   Var MarkdownAssociation
-  Var MarkdownCheckbox
-  Var MarkdownAssociationScope
 !endif
-
-!macro ReadMarkdownAssociation
-  ClearErrors
-  ReadRegDWORD $MarkdownAssociation SHELL_CONTEXT "${MD_ASSOC_KEY}" "Markdown"
-  ${If} ${Errors}
-    ${If} ${isUpdated}
-      StrCpy $MarkdownAssociation 0
-    ${Else}
-      StrCpy $MarkdownAssociation 1
-    ${EndIf}
-  ${EndIf}
-  StrCpy $MarkdownAssociationScope $installMode
-!macroend
 
 !macro customInit
   ${If} ${isUpdated}
@@ -48,10 +38,7 @@ LangString NewMdkProject 2052 "MDK 工程"
       !endif
     !endif
   ${EndIf}
-  !insertmacro ReadMarkdownAssociation
 !macroend
-
-!include "${PROJECT_DIR}\build-scripts\installer-ui.nsh"
 
 !macro RemoveMarkdownAssociation
   ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.md" ""
@@ -82,6 +69,12 @@ LangString NewMdkProject 2052 "MDK 工程"
   ${If} $0 != "0"
     DetailPrint "CLI PATH registration failed: $1"
     MessageBox MB_OK|MB_ICONEXCLAMATION "$(SetupPathWarning)$\r$\n$1" /SD IDOK
+  ${EndIf}
+  ; Use the saved choice for the selected install scope.
+  ClearErrors
+  ReadRegDWORD $MarkdownAssociation SHELL_CONTEXT "${MD_ASSOC_KEY}" "Markdown"
+  ${If} ${Errors}
+    StrCpy $MarkdownAssociation 0
   ${EndIf}
   ${If} $MarkdownAssociation == 1
     ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.md" ""
