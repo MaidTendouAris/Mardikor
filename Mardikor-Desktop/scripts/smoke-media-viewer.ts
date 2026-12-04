@@ -432,6 +432,45 @@ try {
   await audioScene.locator(".media-player-surface").click({ button: "right" });
   await audioViewer.getByRole("menuitem", { name: "音频统计信息", exact: true }).click();
   await expect(audioViewer.getByRole("dialog", { name: "音频统计信息", exact: true })).toContainText("31%");
+  await audioViewer.getByRole("button", { name: "关闭对话框", exact: true }).click();
+  await expect(audioScene.locator(".media-player-surface")).toHaveCSS("cursor", "default");
+  await expect(audioScene.locator(".media-music-cover .media-record")).toBeVisible();
+  await audioScene.locator(".media-player-surface").click({ button: "right" });
+  await audioViewer.getByRole("menuitem", { name: "歌词", exact: true }).click();
+  const lyricsPanel = audioViewer.getByRole("dialog", { name: "歌词" });
+  await lyricsPanel.locator("input[type=file]").setInputFiles({
+    name: "sound.lrc", mimeType: "text/plain",
+    buffer: Buffer.from(Array.from({ length: 12 }, (_, index) =>
+      `[00:${String(index).padStart(2, "0")}.00]第 ${index} 行歌词`).join("\n")),
+  });
+  const lyricSize = lyricsPanel.getByRole("combobox", { name: "歌词字号" });
+  const lyrics = audioViewer.getByRole("region", { name: "歌词" });
+  await expect(lyricSize).toHaveValue("");
+  await lyricSize.selectOption({ label: "12 px" });
+  await expect(lyrics).toHaveCSS("--lyrics-size", "12px");
+  await lyricSize.selectOption({ label: "64 px" });
+  await expect(lyrics).toHaveCSS("--lyrics-size", "64px");
+  await lyricSize.selectOption({ label: "适应窗口" });
+  await expect(lyrics).toHaveCSS("--lyrics-size", "");
+  await lyricSize.selectOption({ label: "24 px" });
+  await lyricsPanel.getByRole("button", { name: "关闭对话框" }).click();
+  await expect(lyrics.locator(".media-lyric-line")).toHaveCount(12);
+  await expect(lyrics.locator(".media-lyrics-scroll")).toHaveCSS("mask-image", /^linear-gradient/);
+  await player.evaluate((el: HTMLAudioElement) => { el.currentTime = 7; });
+  const activeLyric = lyrics.locator("[aria-current=true]");
+  await expect(activeLyric).toHaveText(/第 7 行歌词/);
+  await expect(activeLyric).toHaveCSS("font-size", "24px");
+  await expect.poll(() => activeLyric.evaluate((row) => {
+    const item = row.getBoundingClientRect();
+    const view = row.parentElement!.getBoundingClientRect();
+    return Math.abs(item.top + item.height / 2 - view.top - view.height / 2);
+  })).toBeLessThan(2);
+  const adjacentLyric = lyrics.locator(".media-lyric-line").nth(8);
+  await adjacentLyric.hover();
+  const seekLyric = adjacentLyric.getByRole("button", { name: "跳转至 0:08" });
+  await expect(seekLyric).toHaveCSS("opacity", "1");
+  await seekLyric.click();
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBe(8);
 
   const videoViewer = await openViewer(
     editor.locator(".document-body a").filter({ hasText: "视频样本" }),
@@ -449,6 +488,25 @@ try {
   );
   assert.equal(await videoPlayer.evaluate((el: HTMLVideoElement) => el.volume), 0.3);
   await expect(videoPlayer).not.toHaveAttribute("controls", "");
+  await videoPlayer.evaluate((el: HTMLVideoElement) => {
+    const track = el.addTextTrack("subtitles", "测试字幕");
+    track.addCue(new VTTCue(0, 2, "Caption"));
+  });
+  await expect.poll(() => videoPlayer.evaluate((el: HTMLVideoElement) => el.textTracks[0].mode)).toBe("showing");
+  await videoPlayer.click({ button: "right" });
+  await videoViewer.getByRole("menuitem", { name: "字幕与音轨", exact: true }).click();
+  const trackPanel = videoViewer.getByRole("dialog", { name: "字幕与音轨" });
+  const subtitleSize = trackPanel.getByRole("combobox", { name: "字幕字号" });
+  await expect(subtitleSize).toHaveValue("");
+  await subtitleSize.selectOption({ label: "12 px" });
+  await expect(videoPlayer).toHaveCSS("--media-subtitle-size", "12px");
+  await subtitleSize.selectOption({ label: "64 px" });
+  await expect(videoPlayer).toHaveCSS("--media-subtitle-size", "64px");
+  await subtitleSize.selectOption({ label: "适应窗口" });
+  await expect(videoPlayer).toHaveCSS("--media-subtitle-size", "");
+  await trackPanel.getByRole("combobox", { name: "字幕", exact: true }).selectOption("");
+  await expect.poll(() => videoPlayer.evaluate((el: HTMLVideoElement) => el.textTracks[0].mode)).toBe("disabled");
+  await trackPanel.getByRole("button", { name: "关闭对话框" }).click();
   const videoBar = videoViewer.getByRole("group", { name: "媒体播放控件" });
   const videoScene = videoViewer.locator(".media-player");
   const videoVolume = videoBar.getByRole("slider", { name: "音量" });

@@ -1,3 +1,4 @@
+import { detectMarkdownFeatures } from "../../shared/markdown-review";
 import { markdownHeadings } from "../../shared/markdown";
 import { renderPreview } from "./preview";
 import { paginateMarkdown } from "./document-pages";
@@ -10,10 +11,11 @@ self.onmessage = ({
   setAppLocale(data.locale);
   try {
     const result =
+      data.kind === "extensions" ? detectMarkdownFeatures(data.text) :
       data.kind === "headings"
-        ? markdownHeadings(data.text, data.v2)
+        ? markdownHeadings(data.text, data.v2, data.features, data.standalone)
         : data.kind === "pages"
-          ? paginateMarkdown(data.text, data.length, data.v2)
+          ? paginateMarkdown(data.text, data.length, data.v2, data.features, data.standalone)
           : renderPreview(...data.args);
     self.postMessage({ result });
   } catch (error) {

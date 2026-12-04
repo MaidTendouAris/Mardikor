@@ -1,8 +1,20 @@
 import path from "node:path";
 import type MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
+import { inspectMarkdownExtensions } from "../shared/markdown-review";
+import type { MarkdownExtensionEnv } from "../shared/markdown-extensions";
 import { t } from "../shared/i18n";
 import { resolveReference } from "../shared/references";
+
+export function* markdownLinkTokens(tokens: Token[]): Generator<{ token: Token; url: string; media: boolean }> {
+  for (const token of tokens) {
+    const media = token.type === "image";
+    const url = media ? token.attrGet("src") : token.type === "link_open" ? token.attrGet("href") : null;
+    if (url !== null) yield { token, url, media };
+    if (token.meta?.oldTokens) yield* markdownLinkTokens(token.meta.oldTokens);
+    if (token.children) yield* markdownLinkTokens(token.children);
+  }
+}
 
 type References = Record<string, { href: string; title: string }>;
 
@@ -12,10 +24,20 @@ export function rewriteResourceLinks(
   source: string,
   rename: (path: string) => string | undefined,
   outputFile = file,
+  markdownFeatures?: readonly string[],
+  replaceFragment?: (path: string, fragment: string) => string | undefined,
 ) {
   const rewritten = (url: string) => {
     const target = resolveReference(file, url);
     if (target.kind !== "local") return url;
+    if (replaceFragment && target.suffix.startsWith("#")) {
+      try {
+        const fragment = replaceFragment(target.path, decodeURIComponent(target.suffix.slice(1)));
+        if (fragment) return url.slice(0, url.lastIndexOf("#") + 1) + encodeURIComponent(fragment);
+      } catch {
+        // An invalid original URL remains available for the validator.
+      }
+    }
     const next = rename(target.path);
     if (!next && path.posix.dirname(outputFile) === path.posix.dirname(file)) return url;
     return (
@@ -34,16 +56,16 @@ export function rewriteResourceLinks(
   // MarkdownIt resolves inline and reference-style destinations, but doesn't
   // expose source offsets. Verify every candidate against its parsed tokens.
   function parsed(markdown: string, remap = false) {
-    const env: { references?: References } = {};
+    const env: MarkdownExtensionEnv & { references?: References } = { markdownFeatures, allReviewBranches: true };
     const simplify = (token: Token): unknown => [
       token.type,
       token.tag,
       token.markup,
       token.nesting,
       token.hidden,
-      token.type === "inline" ? "" : token.content,
+      ["inline", "mdk_review", "mdk_mark"].includes(token.type) && token.children ? "" : token.content,
       token.info,
-      token.meta,
+      token.type === "mdk_review" ? [token.meta.kind, token.meta.oldTokens?.map(simplify)] : token.type === "math_inline" ? undefined : token.meta,
       token.attrs?.map(([key, value]) => {
         if (
           !remap ||
@@ -78,9 +100,10 @@ export function rewriteResourceLinks(
         return [label, href, ref.title];
       },
     );
-    return JSON.stringify([tokens, references]);
+    return JSON.stringify([tokens, references, env.unrenderedNotes?.map(simplify)]);
   }
   const expected = parsed(source, true);
+  if (markdownFeatures?.length) for (const { start, end } of inspectMarkdownExtensions(source, markdownFeatures).protectedSpans) ignored.push([start, end]);
   if (!needsChange) return source;
   let next = source;
   const edits: { start: number; end: number; text: string }[] = [];

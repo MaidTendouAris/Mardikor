@@ -19,6 +19,7 @@ import {
   Braces,
   Eye,
   Pencil,
+  Puzzle,
   Search,
   Settings2,
   Columns2,
@@ -99,6 +100,12 @@ import {
   type RichPageChange,
 } from "../services/rich-pages";
 import { richDropTransaction, richFileDropPosition } from "../services/rich-markdown";
+import { markdownSourceBlocks, richSourceSelection } from "../services/rich-extension-source";
+import { ExtensionToolbar, type ExtensionToolbarHandle } from "./ExtensionToolbar";
+import { parse } from "smol-toml";
+import { inspectManifest } from "../../shared/mdk-v2";
+import { allMarkdownFeatures, markdownFeatures, supportsMarkdownFeature } from "../../shared/markdown-features";
+import { enhanceDiagrams } from "../services/preview-diagrams";
 import { usePreviewPlayback } from "./usePreviewPlayback";
 import { markdownTask } from "../services/markdown-tasks";
 import { reservedSectionNumbers } from "../../shared/heading-numbering";
@@ -123,7 +130,7 @@ import type { Ask, Notify } from "../App";
 import type { ReadingChange, ReadingPreferences } from "../../shared/reading";
 import type { ResolvedAppTheme } from "../../shared/desktop";
 import {
-  browserFormatKeys, shortcutFromEvent, shortcutKey, visualShortcuts,
+  browserFormatKeys, extensionShortcuts, shortcutFromEvent, shortcutKey, visualShortcuts, type ExtensionShortcutId,
   type ShortcutOverrides,
 } from "../../shared/shortcuts";
 import type { RichToolbarHandle } from "./RichToolbar";
@@ -135,7 +142,10 @@ const SourceEditor = lazy(async () => {
   const module = await import("./SourceEditor");
   return { default: module.SourceEditor };
 });
+const noMarkdownFeatures: readonly string[] = [];
+
 export interface EditorGroupHandle {
+  extensionShortcut: (id: ExtensionShortcutId, repeat: boolean) => boolean;
   find: (target?: Element | null) => boolean;
   scrollTo: (ratio: number) => void;
   jumpHeading: (heading: MarkdownHeading) => void;
@@ -180,12 +190,12 @@ interface Props {
   onFindState: (results?: SearchResults, hit?: SearchHit) => void;
   changeTab: (tab: EditorTab) => Promise<boolean>;
   updateContent: (content: string) => void;
+  setExtension: (feature: string | readonly string[], group: "required" | "optional" | "off", edit?: () => void) => Promise<void>;
   setPagination: (content: string, layout: DocumentPages) => void;
   updatePages: (changes: RichPageChange[]) => ReturnType<typeof replacePages> | undefined;
   updateSectionContent: (content: string, pagination?: DocumentPages) => void;
   importResources: () => Promise<void>;
   pasteImage: (image: File) => Promise<void>;
-  revert: () => Promise<void>;
   splitEntry: () => Promise<void>;
   setSettings: (settings: MdkSettings) => void;
   setSettingsDirty: (dirty: boolean) => void;
@@ -233,12 +243,12 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       onFindState,
       changeTab,
       updateContent,
+      setExtension,
       setPagination,
       updatePages,
       updateSectionContent,
       importResources,
       pasteImage,
-      revert,
       splitEntry,
       setSettings,
       setSettingsDirty,
@@ -261,8 +271,26 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     const fileKind = editorFileKind(project, activePath);
     const readOnly = !!project?.readonly || !!project?.files.find((item) => item.path === activePath)?.readonly;
     const markdown = isMarkdown ? buffer.content : "";
+    const latestMarkdown = useRef(markdown);
+    latestMarkdown.current = markdown;
     const visualAvailable = isMarkdown && canEditVisually(markdown);
     const standalone = project?.format === "markdown";
+    const interpretedFeatures = settings.markdownFeatures ?? (standalone ? allMarkdownFeatures : noMarkdownFeatures);
+    const [detected, setDetected] = useState<{ source: string; features: string[] }>();
+    const [noteTarget, setNoteTarget] = useState<{ path: string; label: string }>();
+    useEffect(() => {
+      if (!project?.projectId || !markdown || !visualAvailable ||
+          allMarkdownFeatures.every((feature) => interpretedFeatures.includes(feature))) return;
+      let stop: (() => void) | undefined;
+      const timer = setTimeout(() => {
+        stop = markdownTask<string[]>({ kind: "extensions", text: markdown },
+          (features) => setDetected({ source: markdown, features }));
+      }, 250);
+      return () => { clearTimeout(timer); stop?.(); };
+    }, [project?.projectId, markdown, interpretedFeatures, visualAvailable]);
+    const suggested = project?.projectId && detected?.source === markdown
+      ? detected.features.filter((feature) => !interpretedFeatures.includes(feature))
+      : [];
     const readingAvailable = supportsReadingMode(project);
     const tab = editorView(
       fileKind,
@@ -307,6 +335,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     );
     const sourceEditor = useRef<SourceEditorHandle>(null);
     const richToolbar = useRef<RichToolbarHandle>(null);
+    const extensionToolbar = useRef<ExtensionToolbarHandle>(null);
     const richSection = useRef<RichSectionHandle>(null);
     const sourceHeadings = useMemo(
       () => headings?.slice().sort((a, b) => a.line - b.line),
@@ -532,6 +561,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     }
     function openPreviewTarget(target: string, fragment?: string) {
       if (standalone || target === CONTENTS_MARKDOWN_PATH ||
+        (isManuscript(project, target) && project?.files.some(({ path }) => path === target)) ||
         project?.contents.documents?.some(({ path }) => path === target) ||
         project?.contents.entries.some(({ path }) => path === target)) {
         void openFile(target, fragment);
@@ -698,13 +728,14 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         (!visualAvailable ||
           (paged
             ? !!currentPage?.readOnly
-            : requiresSourceMode(buffer?.saved ?? ""))),
-      [tab, visualAvailable, paged, currentPage?.readOnly, buffer?.saved],
+            : requiresSourceMode(buffer?.saved ?? "", interpretedFeatures, standalone))),
+      [tab, visualAvailable, paged, currentPage?.readOnly, buffer?.saved, interpretedFeatures, standalone],
     );
     const layoutReady = useRef(setPagination);
     layoutReady.current = setPagination;
     useEffect(() => {
       setCancelled(false);
+      setNoteTarget(undefined);
       setPageIndex(0);
       setEditingPage(0);
       setWindowSelection(undefined);
@@ -727,6 +758,8 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
               text: layoutText,
               length: pageLength,
               v2: !!project?.projectId,
+              features: interpretedFeatures,
+              standalone,
             },
             (result) => {
               if (layoutText === markdown)
@@ -760,7 +793,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       !paged &&
         ((tab === "source" && splitPreview) ||
           (tab === "write" && unsupported)) &&
-        mayContainMath(previewMarkdown),
+        (!settings.v2 || interpretedFeatures.includes(markdownFeatures.math)) && mayContainMath(previewMarkdown),
     );
     const previewSettings = useMemo(
       () => ({
@@ -922,6 +955,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       () => ({ __html: previewHtml }),
       [previewHtml],
     );
+    useEffect(() => previewRef.current ? enhanceDiagrams(previewRef.current) : undefined, [previewHtml, tab, splitPreview, unsupported]);
     const inlinePlayback = usePreviewPlayback(
       previewRef,
       (tab === "source" && splitPreview) || (tab === "write" && unsupported) ? file : undefined,
@@ -1099,6 +1133,28 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       )
         setWindowSelection(editWindowAt(layout, index));
     }
+    function openFootnote(label: string) {
+      if (!layout) return;
+      const definition = markdownSourceBlocks(markdown, interpretedFeatures).find(({ type, text }) =>
+        type === "mdk_note_definition" &&
+        /^ {0,3}\[\^([^\]]+)\]:/.exec(text)?.[1].normalize("NFC") === label);
+      if (!definition) return;
+      const index = layout.pages.findLastIndex(({ start }) => start <= definition.from);
+      if (index < 0) return;
+      if (!layout.pages[index].readOnly) {
+        setNoteTarget({ path: activePath, label });
+        selectEditingPage(index);
+      }
+      pagedPreview.current?.showPage(index);
+    }
+    useEffect(() => {
+      if (noteTarget?.path !== activePath || !richEditor || richEditor.isDestroyed) return;
+      const note = richEditor.view.dom.querySelector<HTMLElement>(`[data-rich-note="${CSS.escape(noteTarget.label)}"]`);
+      if (!note) return;
+      note.focus({ preventScroll: true });
+      note.scrollIntoView({ block: "center" });
+      setNoteTarget(undefined);
+    }, [noteTarget, activePath, richEditor, editWindow?.first, editWindow?.last]);
     function activatePage(index: number, point?: PagePoint) {
       queuedRichPoint.current = point ?? null;
       selectEditingPage(index);
@@ -1177,6 +1233,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
+        extensionShortcut: (id, repeat) => tab === "source" && (extensionToolbar.current?.run(id, repeat) ?? false),
         find: openFind,
         scrollTo,
         jumpHeading(heading) {
@@ -1241,7 +1298,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             return sourceEditor.current?.moveSection(before, content) ?? false;
           if (tab !== "write" || !richSection.current) return false;
           if (!paged) return richSection.current.move(before, { content });
-          const pagination = paginateMarkdown(content, pageLength, !!project?.projectId);
+          const pagination = paginateMarkdown(content, pageLength, !!project?.projectId, interpretedFeatures, standalone);
           const target = pageAtLine(pagination.pages, heading.line);
           const page = pagination.pages[target].readOnly
             ? pagination.pages.findIndex((part) => !part.readOnly)
@@ -1298,14 +1355,75 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         "settings.toml",
       ]),
     ].filter(Boolean);
+    const manifestDraft = buffers["mdk.toml"];
+    const declarations = useMemo(() => {
+      if (manifestDraft && manifestDraft.content !== manifestDraft.saved) {
+        try { return inspectManifest(parse(manifestDraft.content, { integersAsBigInt: true })); }
+        catch { /* An invalid draft is reported by the source editor. */ }
+      }
+      return project?.features;
+    }, [manifestDraft, project?.features]);
+    function applyExtensionSource(expected: string, next: string, feature?: string) {
+      if (expected !== latestMarkdown.current || readOnly || editingBlocked) throw new Error("正文或编辑状态已改变。");
+      if (expected === next) return;
+      if (tab === "source" && sourceEditor.current?.moveSection(expected, next)) return;
+      if (tab === "write" && richSection.current) {
+        const features = feature ? [...interpretedFeatures, feature] : interpretedFeatures;
+        const pagination = paged ? paginateMarkdown(next, pageLength, !!project?.projectId, features, standalone) : undefined;
+        const index = pagination ? Math.min(editingPage, pagination.pages.length - 1) : undefined;
+        const window = pagination && index !== undefined
+          ? (editWindow && editWindow.last < pagination.pages.length &&
+            !pagination.pages.slice(editWindow.first, editWindow.last + 1).some(({ readOnly }) => readOnly)
+              ? editWindow : editWindowAt(pagination, index))
+          : undefined;
+        if (richSection.current.move(expected, { content: next, pagination, page: index, window })) return;
+      }
+      updateContent(next);
+    }
+    function extensionSelection(origin?: { from: number; to: number }) {
+      if (tab === "source") return sourceEditor.current?.selectionOffsets();
+      if (!richEditor || richEditor.isDestroyed || unsupported) return;
+      let { from, to } = origin ?? richEditor.state.selection;
+      const view = richEditor.view;
+      const native = view.dom.ownerDocument.getSelection();
+      if (!origin && native?.anchorNode && native.focusNode &&
+        view.dom.contains(native.anchorNode) && view.dom.contains(native.focusNode)) {
+        const anchor = view.posAtDOM(native.anchorNode, native.anchorOffset);
+        const head = view.posAtDOM(native.focusNode, native.focusOffset);
+        from = Math.min(anchor, head);
+        to = Math.max(anchor, head);
+      }
+      if (!paged) return richSourceSelection(richEditor, markdown, interpretedFeatures, from, to);
+      const part = richPageParts(richEditor.state).find(({ pos, end }) => from >= pos && from < end);
+      const start = part && layout?.pages[part.index]?.start;
+      if (start === undefined || !part || to > part.end) return;
+      const selection = richSourceSelection(richEditor,
+        markdown.slice(start, layout?.pages[part.index + 1]?.start),
+        interpretedFeatures, from, to, part);
+      if (selection) return { start: start + selection.start, end: start + selection.end };
+    }
+    const extensionTools = isMarkdown && (tab === "source" || tab === "write") && <ExtensionToolbar
+      key={activePath} ref={extensionToolbar} shortcutOverrides={shortcutOverrides} source={markdown} file={file} path={activePath} enabled={interpretedFeatures} required={declarations?.required ?? []}
+      manuscripts={project?.files.filter(({ path, kind }) => kind !== "directory" && path.startsWith("markdown/") && path.endsWith(".md")).map(({ path }) => path) ?? []}
+      unknown={[...(declarations?.required ?? []), ...(declarations?.optional ?? [])].filter((token) => !supportsMarkdownFeature(token) && token !== "mdk.settings-full@1")}
+      standalone={standalone} readOnly={readOnly || editingBlocked}
+      variant={tab === "source" ? "source" : unsupported ? "fallback" : "ribbon"}
+      ask={ask} notify={notify}
+      selection={extensionSelection}
+      apply={async (expected, next, feature) => {
+        if (feature && !interpretedFeatures.includes(feature))
+          await setExtension(feature, "optional", () => applyExtensionSource(expected, next, feature));
+        else applyExtensionSource(expected, next);
+      }} declare={setExtension} />;
     const renderRich = (text: string, paginated: boolean) => (
       <div
         className={paginated ? "paged-editor-slice" : "document-paper"}
         style={paginated ? undefined : style}
         data-document-drop-zone={editingBlocked || readOnly ? undefined : "write"}
         data-document-path={activePath}
-        onClick={(event) => {
-          if (event.ctrlKey || event.metaKey)
+        onClickCapture={(event) => {
+          if ((event.ctrlKey || event.metaKey) && (event.target as Element).closest("a")) {
+            event.stopPropagation();
             followPreviewLink(
               event,
               activePath,
@@ -1313,12 +1431,20 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
               openPreviewTarget,
               (error) => notify(error, true),
             );
+          }
         }}
       >
         <RichEditor
           key={activePath + (paginated ? ":paged" : "")}
           content={text}
           settings={settings}
+          standalone={standalone}
+          editExtension={(source) => void (async () => {
+            const start = markdown.indexOf(source);
+            if (start < 0 || markdown.indexOf(source, start + 1) >= 0) throw new Error("该片段有多个相同位置，请在源码编辑器中编辑。");
+            const next = await ask({ title: "编辑扩展原文", initial: source, input: true, multiline: true });
+            if (next !== null) applyExtensionSource(markdown, markdown.slice(0, start) + next.replace(/\r\n?|\n/g, source.match(/\r\n|\r|\n/)?.[0] ?? "\n") + markdown.slice(start + source.length));
+          })().catch((error) => notify(String(error), true))}
           chapterPosition={
             project?.mode === "01" && settings.mode.book.chapter_numbering
               ? activeEntry?.position
@@ -1327,6 +1453,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           priorHeadingLevels={paginated ? priorHeadingLevels : undefined}
           reservedSections={reserved.get(activeEntry?.position ?? "")}
           revision={revision}
+          openFootnote={openFootnote}
           editable={!editingBlocked && !readOnly}
           onChange={updateContent}
           sectionRef={richSection}
@@ -1343,6 +1470,8 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           onShortcut={(event) => {
             const key = shortcutFromEvent(event);
             if (!key) return false;
+            const extension = shortcutsEnabled && extensionShortcuts.find((item) => shortcutKey(item, shortcutOverrides) === key);
+            if (extension) return extensionToolbar.current?.run(extension.id, event.repeat) ?? false;
             const action = shortcutsEnabled && visualShortcuts.find((item) => shortcutKey(item, shortcutOverrides) === key);
             if (!action) return browserFormatKeys.has(key);
             if (!event.repeat) richToolbar.current?.shortcut(action);
@@ -1556,14 +1685,28 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                 <Columns2 size={16} />
               </button>
             )}
-            {contentDirty && (
-              <button
-                className="text-button"
-                onClick={() => void revert()}
-              >
-                {t("撤销文件更改")}
-              </button>
+            {suggested.length > 0 && (tab === "preview" || tab === "write" || tab === "source") && (
+              <div className="markdown-extension-hint" role="status">
+                {readOnly ? <span>{t("{0} 项扩展未启用", suggested.length)}</span> : (
+                  <button type="button" className="text-button" disabled={busy}
+                    aria-label={t("启用扩展")}
+                    title={t("当前文稿使用了 {0} 项未启用的 Markdown 扩展。", suggested.length)}
+                    onClick={() => void (async () => {
+                      const confirmed = await ask({
+                        title: t("启用检测到的 Markdown 扩展？"),
+                        description: t("下列扩展将作为可选能力应用到整个工程，保存时写入声明。") +
+                          "\n\n" + suggested.join("\n"),
+                        confirm: t("启用扩展"),
+                      });
+                      if (confirmed) await setExtension(suggested, "optional");
+                    })().catch((error) => notify(String(error), true))}>
+                    <Puzzle size={14} aria-hidden="true" />
+                    <span>{t("{0} 项扩展未启用", suggested.length)}</span>
+                  </button>
+                )}
+              </div>
             )}
+            {tab === "write" && unsupported && extensionTools}
             {tab === "write" && unsupported && (
               <button
                 className="text-button"
@@ -1607,6 +1750,8 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             editor={richEditor}
             active={active}
             tableToolsHost={host.current}
+            extensionTools={extensionTools}
+            onReviewComment={(selection) => extensionToolbar.current?.commentAt(extensionSelection(selection))}
             packaged={!standalone}
             shortcutOverrides={shortcutOverrides}
             disabled={editingBlocked || readOnly}
@@ -1692,6 +1837,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                     >
                       {t("保存源码")}
                     </button>
+                    {tab === "source" && extensionTools}
                   </div>
                   {tab === "source" && active && project?.encoding === "GB18030" && (
                     <CurrentMessage level="warning" source={codeBuffer.path} text={t("修改后保存时将转为 UTF-8。")} />
@@ -1710,6 +1856,9 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                     }
                   >
                     <SourceEditor
+                      onReviewComment={tab === "source" && isMarkdown
+                        ? () => extensionToolbar.current?.run("extension-comment", false)
+                        : undefined}
                       theme={theme}
                       ref={sourceEditor}
                       modelPool={modelPool}

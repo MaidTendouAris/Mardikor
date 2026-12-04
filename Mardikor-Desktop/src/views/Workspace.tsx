@@ -30,8 +30,11 @@ import {
   LockKeyhole,
   ArrowLeft,
   Files,
+  X,
 } from "lucide-react";
-import { stringify } from "smol-toml";
+import { inspectManifest } from "../../shared/mdk-v2";
+import { allMarkdownFeatures, supportsMarkdownFeature } from "../../shared/markdown-features";
+import { parse, stringify } from "smol-toml";
 import { HeadingOutline } from "../components/HeadingOutline";
 import {
   findHeadings,
@@ -96,6 +99,7 @@ import {
 } from "../../shared/mdk";
 import {
   defaultPageLength,
+  defaultResumePromptSeconds,
   type Preferences,
   type ResolvedAppTheme,
 } from "../../shared/desktop";
@@ -112,6 +116,7 @@ import {
   shortcutKey,
   shortcutFromEvent,
   isVisualShortcut,
+  isExtensionShortcut,
   shortcutLabel,
 } from "../../shared/shortcuts";
 
@@ -287,11 +292,18 @@ export const Workspace = forwardRef<
   const [resumePosition, setResumePosition] = useState<DocumentPosition>();
   useEffect(() => {
     let live = true;
+    setResumePosition(undefined);
     if (file) void desktop().documentPosition(file).then((position) => {
       if (live) setResumePosition(position);
     }).catch(() => {});
     return () => { live = false; };
   }, [file]);
+  const resumeSeconds = preferences.resumePromptSeconds ?? defaultResumePromptSeconds;
+  useEffect(() => {
+    if (!resumePosition || !resumeSeconds) return;
+    const timer = setTimeout(() => setResumePosition(undefined), resumeSeconds * 1000);
+    return () => clearTimeout(timer);
+  }, [resumePosition, resumeSeconds]);
   function trackPosition() {
     const loaded = projectRef.current;
     if (!file || !loaded) return;
@@ -352,21 +364,17 @@ export const Workspace = forwardRef<
     buffersRef.current = { ...buffersRef.current, [next.path]: next };
     setBuffers(buffersRef.current);
   }
-  const setBuffer = putBuffer;
   const setActivePath = (path: string) => patchGroup(activeId, { path });
   const setTab = (tab: Tab) => patchGroup(activeId, { tab });
-  const setRevision = (update: (n: number) => number) =>
-    patchGroup(activeId, (g) => ({ revision: update(g.revision) }));
   const setActiveHeading = (activeHeading: number) =>
     patchGroup(activeId, { activeHeading });
   const setZoom = (zoom: number) => patchGroup(activeId, { zoom });
   const locked = useRef(false);
   const navigating = useRef(false);
   const queuedNavigation = useRef(
-    new Map<string, { path: string; entryId?: string; fragment?: string }>(),
+    new Map<string, { path: string; entryId?: string; fragment?: string; fromDirectory?: boolean }>(),
   );
   const pendingSave = useRef<Promise<boolean> | null>(null);
-  const contentDirty = !!buffer && buffer.content !== buffer.saved;
   const dirtyBuffers = Object.values(buffers).filter(
     (b) => b.content !== b.saved,
   );
@@ -425,7 +433,7 @@ export const Workspace = forwardRef<
       : (outlineBuffer?.content ??
         (outlineText?.path === outlinePath ? outlineText.text : ""));
   const v2 = !!project?.projectId;
-  const { headings, fresh: freshOutline } = useMarkdownHeadings(outlinePath, outlineSource, v2);
+  const { headings, fresh: freshOutline } = useMarkdownHeadings(outlinePath, outlineSource, v2, settings.markdownFeatures, standalone);
   const [sectionReveal, setSectionReveal] = useState<{
     group: string;
     path: string;
@@ -450,12 +458,12 @@ export const Workspace = forwardRef<
         current.content !== outlineSource || contentVersions.current.get(activePath) !== contentVersion ||
         group?.path !== activePath || group.tab !== tab
       ) return false;
-      const next = moveMarkdownSection(current.content, headings, from, to, side, v2);
+      const next = moveMarkdownSection(current.content, headings, from, to, side, v2, settings.markdownFeatures, standalone);
       if (!next || !groupEditors.current[activeId]?.moveSection(current.content, next.content, next.heading)) return false;
       setSectionReveal({ group: activeId, path: activePath, tab, content: next.content, heading: next.heading });
       return true;
     };
-  }, [canMoveSection, file, activeId, activePath, tab, outlineSource, contentVersion, headings, v2]);
+  }, [canMoveSection, file, activeId, activePath, tab, outlineSource, contentVersion, headings, v2, settings.markdownFeatures, standalone]);
   currentSectionMove.current = moveSection;
   useEffect(() => {
     if (!sectionReveal) return;
@@ -806,8 +814,8 @@ export const Workspace = forwardRef<
       }
       const target = markdownHeadings(
         settings.preview.live_preview ? current.content : current.saved,
-        true,
-      ).find(({ anchor: value }) => value === anchor);
+        true, loaded.settings.markdownFeatures,
+      ).find(({ anchor: value, authorId }) => value === anchor || authorId === anchor);
       if (target) heading = { path, index: target.index, key: Date.now() };
     }
     if (resume) {
@@ -822,7 +830,7 @@ export const Workspace = forwardRef<
         tab === "write" &&
         current &&
         current.content.length <= pageLength &&
-        sourceOnly(current.content)
+        sourceOnly(current.content, loaded.format === "markdown" ? allMarkdownFeatures : loaded.settings.markdownFeatures, loaded.format === "markdown")
           ? "source"
           : tab,
       activeHeading: -1,
@@ -1172,18 +1180,20 @@ export const Workspace = forwardRef<
     // The commit only changed these control buffers. Do not reload or bump the
     // revisions of manuscripts, even if they are open in both editor groups.
     for (const control of [
+      ...(loaded.synchronizedHeadingLinks ?? []),
       ...(submittedDirectory ? ["contents.toml"] : []),
       ...(snapshot.settings ? ["settings.toml"] : []),
       ...(loaded.files.some((item) => item.path === CONTENTS_MARKDOWN_PATH && item.readonly)
         ? [CONTENTS_MARKDOWN_PATH] : []),
     ]) {
       const current = buffersRef.current[control];
-      if (!current || current.content !== current.saved) continue;
+      const synchronized = loaded.synchronizedHeadingLinks?.includes(control);
+      if (!current || (!synchronized && current.content !== current.saved)) continue;
       try {
         const { content } = await desktop().invoke("readText", file, control);
         const latest = buffersRef.current[control];
         if (latest && content !== latest.saved)
-          putBuffer(latest === current
+          putBuffer(latest === current && latest.content === latest.saved
             ? { path: control, content, saved: content }
             : { ...latest, saved: content });
       } catch (error) {
@@ -1362,7 +1372,7 @@ export const Workspace = forwardRef<
     let timer = setTimeout(attempt, 60);
     return () => clearTimeout(timer);
   }, [draftReady, directoryDraft, liveDirectorySync, operation, publicationBusy, diskChange, project?.revision]);
-  async function openFile(path: string, groupId = activeId, entryId?: string, fragment?: string) {
+  async function openFile(path: string, groupId: string, entryId?: string, fragment?: string, fromDirectory?: boolean) {
     if (!project) return;
     const group = groupsRef.current.find(({ id }) => id === groupId);
     if (group?.path === path && group.tab !== "settings") {
@@ -1372,20 +1382,6 @@ export const Workspace = forwardRef<
         patchGroup(groupId, {
           heading: { path, index: -1, key: Date.now() },
         });
-      return;
-    }
-    if (group?.tab === "reader") {
-      const view =
-        editorFileKind(project, path) === "markdown" ? "reader" : "preview";
-      await loadFile(
-        path,
-        projectRef.current ?? project,
-        view,
-        groupId,
-        entryId,
-        true,
-        fragment,
-      );
       return;
     }
     if (path === "contents.toml" && directoryRef.current) {
@@ -1403,7 +1399,11 @@ export const Workspace = forwardRef<
       if (!(await flush())) return;
     }
     const loaded = projectRef.current ?? project;
-    await loadFile(path, loaded, "preview", groupId, entryId, true, fragment);
+    const previous = group?.tab;
+    const view = previous && previous !== "settings" && (fromDirectory || previous === "reader")
+      ? previous
+      : "preview";
+    await loadFile(path, loaded, view, groupId, entryId, true, fragment);
   }
   const navigateIssue = useRef<(issue: ValidationIssue) => Promise<void>>(async () => {});
   navigateIssue.current = async issue => {
@@ -1439,17 +1439,18 @@ export const Workspace = forwardRef<
     groupId = activeId,
     entryId?: string,
     fragment?: string,
+    fromDirectory?: boolean,
   ) {
     if (publicationBusy || (locked.current && !pendingSave.current)) return;
     setDeliveryOpen(false);
-    queuedNavigation.current.set(groupId, { path, entryId, fragment });
+    queuedNavigation.current.set(groupId, { path, entryId, fragment, fromDirectory });
     if (navigating.current) return;
     navigating.current = true;
     try {
       for (const [id, target] of queuedNavigation.current) {
         queuedNavigation.current.delete(id);
         if (!groupsRef.current.some((group) => group.id === id)) continue;
-        await openFile(target.path, id, target.entryId, target.fragment);
+        await openFile(target.path, id, target.entryId, target.fragment, target.fromDirectory);
       }
     } catch (error) {
       queuedNavigation.current.clear();
@@ -1498,27 +1499,41 @@ export const Workspace = forwardRef<
     );
     setResumePosition(undefined);
   }
+  async function setExtension(feature: string | readonly string[], group: "required" | "optional" | "off", edit?: () => void) {
+    const tokens = typeof feature === "string" ? [feature] : feature;
+    while (pendingSave.current) await pendingSave.current;
+    if (!tokens.every(supportsMarkdownFeature) || projectRef.current?.readonly || locked.current)
+      throw new Error("当前工程无法修改扩展声明。");
+    if (standalone) {
+      const previous = settingsRef.current.value;
+      const enabled = (previous.markdownFeatures ?? allMarkdownFeatures).filter((value) => !tokens.includes(value));
+      edit?.();
+      setSettings({ ...previous, markdownFeatures: group === "off" ? enabled : [...enabled, ...tokens] });
+      return;
+    }
+    const name = "mdk.toml";
+    const activeProject = projectRef.current;
+    const saved = buffersRef.current[name] ?? await desktop().invoke("readText", file, name).then(({ content }) => ({ path: name, content, saved: content }));
+    if (activeProject !== projectRef.current || locked.current) throw new Error("工程状态已改变，请重试。");
+    const current = buffersRef.current[name] ?? saved;
+    const raw = parse(current.content, { integersAsBigInt: true });
+    const parsed = inspectManifest(raw);
+    const required = parsed.required.filter((value) => !tokens.includes(value));
+    const optional = parsed.optional.filter((value) => !tokens.includes(value));
+    if (group === "required") required.push(...tokens);
+    if (group === "optional") optional.push(...tokens);
+    raw.features = { ...raw.features as object, required, optional };
+    const content = stringify(raw);
+    edit?.();
+    putBuffer({ ...current, content });
+    const value = { ...settingsRef.current.value, markdownFeatures: [...required, ...optional].filter(supportsMarkdownFeature) };
+    settingsRef.current = { ...settingsRef.current, value };
+    setSettings(value);
+  }
   function updateContent(path: string, content: string, pagination?: DocumentPages) {
     const current = buffersRef.current[path];
     if (current && current.content !== content)
       putBuffer({ ...current, content, pagination });
-  }
-  async function revert() {
-    if (
-      !buffer ||
-      !contentDirty ||
-      !(await ask({
-        title: t("放弃当前文件的更改？"),
-        description: buffer.path,
-        confirm: t("放弃更改"),
-        danger: true,
-      }))
-    )
-      return;
-    const current = buffersRef.current[buffer.path];
-    if (!current) return;
-    setBuffer({ ...current, content: current.saved, pagination: undefined });
-    setRevision((value) => value + 1);
   }
   function applyOutline(move: (entries: MdkEntry[]) => MdkEntry[]) {
     const project = projectRef.current;
@@ -1859,6 +1874,15 @@ export const Workspace = forwardRef<
       // The editor handles visual actions after ProseMirror has read the
       // latest native selection. Workspace actions remain in capture phase.
       if (!action || isVisualShortcut(action)) return;
+      if (isExtensionShortcut(action)) {
+        // ProseMirror reads the current DOM selection before invoking its keymap.
+        const source = target?.closest(".monaco-source");
+        const groupId = source?.closest<HTMLElement>("[data-editor-group]")?.dataset.editorGroup;
+        if (!groupId || !groupEditors.current[groupId]?.extensionShortcut(action.id, event.repeat)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       const state = shortcutActions.current;
       if (!event.repeat) {
         if (action.id === "save") void state.saveDocument();
@@ -1903,7 +1927,7 @@ export const Workspace = forwardRef<
   const currentTreeHandlers: ProjectTreeHandlers = {
     onExtractSelection: (paths) =>
       void execute(() => extractResources(paths, true)),
-    onOpen: (path, entryId) => void selectFile(path, activeId, entryId),
+    onOpen: (path, entryId) => void selectFile(path, activeId, entryId, undefined, true),
     onMove: (id, parent, before) =>
       applyOutline((entries) => moveOutlineNode(entries, id, parent, before)),
     onAction: (action, path, entry) => {
@@ -2207,10 +2231,17 @@ export const Workspace = forwardRef<
           <div className="button-row document-topbar-actions">
             {!deliveryOpen && resumePosition && project && isManuscript(project, resumePosition.path) &&
               project.files.some(({ path, is_text }) => path === resumePosition.path && is_text) && (
-              <button type="button" className="button small" disabled={busy}
-                title={resumePosition.path} onClick={() => void resumeDocument().catch((error) => notify(String(error), true))}>
-                {t("从上次关闭的位置开始")}
-              </button>
+              <div className="button-row resume-position-prompt">
+                <button type="button" className="button small" disabled={busy}
+                  title={resumePosition.path} onClick={() => void resumeDocument().catch((error) => notify(String(error), true))}>
+                  {t("从上次关闭的位置开始")}
+                </button>
+                <button type="button" className="icon-button"
+                  aria-label={t("关闭恢复位置提示")} title={t("关闭恢复位置提示")}
+                  onClick={() => setResumePosition(undefined)}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
             )}
             <button
               className="icon-button"
@@ -2446,6 +2477,7 @@ export const Workspace = forwardRef<
                 }}
                 changeTab={(tab) => changeTab(tab, group.id)}
                 updateContent={(content) => updateContent(group.path, content)}
+                setExtension={setExtension}
                 updateSectionContent={(content, pagination) => updateContent(group.path, content, pagination)}
                 setPagination={(content, pagination) => {
                   const current = buffersRef.current[group.path];
@@ -2481,7 +2513,6 @@ export const Workspace = forwardRef<
                 }}
                 importResources={() => insertFromPicker(group.id)}
                 pasteImage={(image) => pasteImage(group.id, image)}
-                revert={revert}
                 splitEntry={splitEntry}
                 setSettings={setSettings}
                 setSettingsDirty={setSettingsDirty}

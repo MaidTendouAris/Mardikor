@@ -645,7 +645,13 @@ function MediaViewer({
           />
         ) : (
           <MediaPlayback kind={isVideo ? "video" : "audio"} label={info.name} src={info.src!}
+            artwork={info.artwork}
             onMetadata={metadata} onFailure={() => setFailed(true)}
+            trackTools={{
+              tracks: () => api.tracks(),
+              subtitle: (_source, index) => api.subtitle(index),
+              audioTrack: (_source, index, current) => api.audioTrack(index, current),
+            }}
             onVideoFrame={(action, frame) => api.videoFrame(action, frame)}>
             {fileTools}
           </MediaPlayback>

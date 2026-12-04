@@ -10,6 +10,7 @@ export interface ModalRequest {
   confirm?: string;
   danger?: boolean;
   input?: boolean;
+  multiline?: boolean;
   password?: "new" | "existing";
   choices?: { value: string; label: string }[];
   select?: {
@@ -84,7 +85,8 @@ export function Modal({
         )}
         {(request.input || request.password) && (
           <>
-            <input
+            {request.multiline ? <textarea aria-label={request.title} autoFocus rows={9} value={value}
+              onChange={(event) => setValue(event.target.value)} /> : <input
               aria-label={request.title}
               autoFocus
               type={request.password && !visible ? "password" : "text"}
@@ -92,7 +94,7 @@ export function Modal({
               maxLength={request.password ? 4096 : undefined}
               value={value}
               onChange={(event) => setValue(event.target.value)}
-            />
+            />}
             {request.password && (
               <div className="button-row">
                 <button type="button" className="text-button" onClick={() => setVisible(!visible)}>

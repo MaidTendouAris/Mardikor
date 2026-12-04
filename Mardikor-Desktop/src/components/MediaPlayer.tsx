@@ -3,6 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
@@ -20,6 +21,8 @@ import { notify } from "../services/messages";
 import { CurrentMessage } from "./MessageCenter";
 import { EditorMenu } from "./EditorMenu";
 import { MediaPlaybackBar } from "./MediaPlaybackBar";
+import { MediaLyrics } from "./MediaLyrics";
+import { MediaTrackPanel, useMediaTracks, type MediaTrackTools } from "./MediaTracks";
 import {
   createAudioGraph,
   defaultColors,
@@ -64,6 +67,11 @@ export function MediaPlayer({
       release={(url) => desktop().releasePlayback(url)}
       openWindow={() => desktop().openMedia(file, path, kind)}
       onVideoFrame={(action, frame, source) => desktop().videoFrame(source, action, frame)}
+      trackTools={kind === "video" ? {
+        tracks: (source) => desktop().playbackTracks(source),
+        subtitle: (source, index) => desktop().playbackSubtitle(source, index),
+        audioTrack: (source, index, current) => desktop().playbackAudioTrack(source, index, current),
+      } : undefined}
     />
   );
 }
@@ -80,6 +88,8 @@ export function MediaPlayback({
   onVideoFrame,
   onMetadata,
   onFailure,
+  trackTools,
+  artwork,
   children,
 }: {
   kind: PlaybackKind;
@@ -93,11 +103,14 @@ export function MediaPlayback({
   onVideoFrame?: (action: VideoFrameAction, frame: VideoFrame, source: string) => Promise<void>;
   onMetadata?: (element: HTMLMediaElement) => void;
   onFailure?: () => void;
+  trackTools?: MediaTrackTools;
+  artwork?: string;
   children?: ReactNode;
 }) {
   const surface = useRef<HTMLSpanElement>(null);
   const player = useRef<HTMLMediaElement | null>(null);
   const [element, setElement] = useState<HTMLMediaElement | null>(null);
+  const [coverReady, setCoverReady] = useState(false);
   const attach = useCallback((media: HTMLMediaElement | null) => {
     if (media) media.volume = defaultMediaVolume;
     player.current = media;
@@ -120,11 +133,12 @@ export function MediaPlayback({
     y: number;
     keyboard: boolean;
   }>();
-  const [panel, setPanel] = useState<MediaPanel>();
+  const [panel, setPanel] = useState<MediaPanel | "tracks" | "lyrics">();
   const [colors, setColors] = useState(defaultColors);
   const [effects, setEffects] = useState(defaultEffects);
   const busy = useRef(false);
   const [loading, setLoading] = useState(false);
+  const swapLifetime = useRef<AbortController | undefined>(undefined);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
@@ -159,6 +173,69 @@ export function MediaPlayback({
     }).finally(() => { pendingLease.current = undefined; });
     return pendingLease.current;
   }, []);
+
+  async function swapSource(media: HTMLMediaElement, url: string) {
+    if (media.currentSrc === url) return;
+    stopHold(false);
+    const previous = media.currentSrc;
+    const time = media.currentTime;
+    const rate = media.playbackRate;
+    const paused = media.paused;
+    const lifetime = new AbortController();
+    swapLifetime.current = lifetime;
+    setFrameReady(false);
+    setReady(false);
+    async function apply(source: string) {
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]);
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          media.removeEventListener("loadedmetadata", loaded);
+          media.removeEventListener("error", failed);
+          signal.removeEventListener("abort", failed);
+        };
+        const loaded = () => { cleanup(); resolve(); };
+        const failed = () => { cleanup(); reject(new Error(t("无法切换到该音轨。"))); };
+        media.addEventListener("loadedmetadata", loaded, { once: true });
+        media.addEventListener("error", failed, { once: true });
+        signal.addEventListener("abort", failed, { once: true });
+        media.src = source;
+      });
+      lifetime.signal.throwIfAborted();
+      media.currentTime = Number.isFinite(media.duration) ? Math.min(time, media.duration) : time;
+      media.playbackRate = rate;
+      if (!paused) void media.play().catch(() => {});
+    }
+    try {
+      await apply(url);
+    } catch (error) {
+      const fallbacks = new Set([previous, lease.current ?? src]);
+      let restored = false;
+      for (const source of fallbacks) {
+        if (!source || source === url || lifetime.signal.aborted) continue;
+        try {
+          await apply(source);
+          restored = true;
+          break;
+        } catch { /* Try the original stream next. */ }
+      }
+      if (!restored && !lifetime.signal.aborted) fail();
+      throw error;
+    } finally {
+      swapLifetime.current = undefined;
+    }
+  }
+
+  const lyricsEnabled = !video && !inline;
+  const tracks = useMediaTracks({
+    player: element, label, tools: trackTools, prepare: prepareSource,
+    original: () => lease.current ?? src, swap: swapSource, lyricsEnabled,
+    videoEnabled: video, inspectVideo: video && ready,
+  });
+
+  function openTrackPanel(next: "tracks" | "lyrics") {
+    setPanel(next);
+    void tracks.load();
+  }
 
   useEffect(() => {
     const root = surface.current;
@@ -219,6 +296,7 @@ export function MediaPlayback({
       stopHold(false, false);
       clearTimeout(hideTimer.current);
       clearTimeout(clickTimer.current);
+      swapLifetime.current?.abort();
       media?.pause();
       if (graph.current) void graph.current.context.close().catch(() => {});
       graph.current = undefined;
@@ -252,7 +330,7 @@ export function MediaPlayback({
   }
   async function toggle() {
     const media = player.current;
-    if (!media || busy.current || failed) return;
+    if (!media || busy.current || swapLifetime.current || failed) return;
     if (!media.paused) {
       media.pause();
       return;
@@ -298,7 +376,7 @@ export function MediaPlayback({
       event.preventDefault();
       event.stopPropagation();
       if (panel) closePanel();
-      if (fullscreen && document.fullscreenElement)
+      else if (fullscreen && document.fullscreenElement)
         void document.exitFullscreen().catch(() => {});
       return;
     }
@@ -382,13 +460,22 @@ export function MediaPlayback({
       context.drawImage(media, 0, 0);
       const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
       if (!png || png.size > 64 * 1024 * 1024) throw new Error(message);
-      await onVideoFrame(action, { png: new Uint8Array(await png.arrayBuffer()), seconds: currentTime }, currentSrc);
+      await onVideoFrame(action, { png: new Uint8Array(await png.arrayBuffer()), seconds: currentTime }, lease.current ?? src ?? currentSrc);
       if (action === "copy") notify(t("视频帧已复制。"), "success", label);
     } catch (error) {
       notify(desktopErrorMessage(error), "error", label);
     }
   }
   const items = [
+    ...(video ? [{
+      id: "tracks",
+      label: t("字幕与音轨"),
+      run: () => openTrackPanel("tracks"),
+    }] : lyricsEnabled ? [{
+      id: "lyrics",
+      label: t("歌词"),
+      run: () => openTrackPanel("lyrics"),
+    }] : []),
     ...(video
       ? [
           {
@@ -449,7 +536,7 @@ export function MediaPlayback({
       setReady(true);
       onMetadata?.(media);
     },
-    onError: fail,
+    onError: () => { if (!swapLifetime.current) fail(); },
   };
   return (
     <span
@@ -494,7 +581,8 @@ export function MediaPlayback({
       <span
         className="media-player-surface"
         onPointerDown={(event) => {
-          if (event.button === 0) surface.current?.focus({ preventScroll: true });
+          if (event.button === 0 && !(event.target as Element).closest(".media-lyrics"))
+            surface.current?.focus({ preventScroll: true });
         }}
         onClick={(event) => {
           clearTimeout(clickTimer.current);
@@ -512,7 +600,10 @@ export function MediaPlayback({
             <video
               {...mediaProps}
               playsInline
-              style={{ filter }}
+              style={{
+                filter,
+                "--media-subtitle-size": tracks.subtitleSize ? tracks.subtitleSize + "px" : undefined,
+              } as CSSProperties}
               onLoadedData={(event) => {
                 event.currentTarget.preload = "metadata";
                 setFrameReady(true);
@@ -526,10 +617,25 @@ export function MediaPlayback({
         ) : (
           <>
             <audio {...mediaProps} hidden />
-            <span className="media-audio-art" aria-hidden="true">
+            {lyricsEnabled
+              ? <span className="media-music">
+                <span className="media-music-album">
+                  <span className="media-music-cover">
+                    <span aria-hidden="true" className="media-record" />
+                    {artwork && <img src={artwork} alt={t("音频封面")} hidden={!coverReady}
+                      draggable={false} onLoad={() => setCoverReady(true)} onError={() => setCoverReady(false)} />}
+                  </span>
+                  {trackInfo}
+                </span>
+                {tracks.lyricsVisible && (tracks.lyrics.length
+                  ? <MediaLyrics lines={tracks.lyrics} player={element} size={tracks.lyricsSize} />
+                  : <span className="media-lyrics-empty">{tracks.loading
+                    ? t("正在读取媒体轨道…") : t("没有可显示的歌词。")}</span>)}
+              </span>
+              : <span className="media-audio-art" aria-hidden="true">
               <span className="media-record" />
               {trackInfo}
-            </span>
+            </span>}
           </>
         )}
       </span>
@@ -570,7 +676,10 @@ export function MediaPlayback({
       )}
       {failed && !onFailure && <CurrentMessage level="error" link={t("无法播放")} source={label}
         text={t("无法播放：资源可能缺失、损坏，或使用了不支持的格式或编解码器。")} />}
-      {panel && (
+      {(panel === "tracks" || panel === "lyrics") && (
+        <MediaTrackPanel tracks={tracks} lyrics={panel === "lyrics"} onClose={closePanel} />
+      )}
+      {panel && panel !== "tracks" && panel !== "lyrics" && (
         <MediaPlayerSettings
           panel={panel}
           player={element}

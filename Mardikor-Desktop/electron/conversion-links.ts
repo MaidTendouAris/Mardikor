@@ -18,9 +18,9 @@ type Definition = { label?: string; destination?: Destination };
 type Edit = Span & { text: string };
 type ReferenceDecision = { href: string } | { skip: true } | undefined;
 
-function parseLinks(source: string) {
+function parseLinks(source: string, masked = source) {
   const bom = source.startsWith("\uFEFF") ? 1 : 0;
-  const chunks = preprocess()(source.slice(bom), undefined, true);
+  const chunks = preprocess()(masked.slice(bom), undefined, true);
   const events = postprocess(
     parse({ extensions: [gfmTable()] })
       .document()
@@ -119,12 +119,16 @@ export function markdownDestinations(source: string) {
 export function rewriteConversionLinks(
   source: string,
   resolve: (url: string, media: boolean) => ReferenceDecision,
+  protectedSpans: { start: number; end: number }[] = [],
 ) {
   if (!source.includes("[") && !source.includes("<")) return source;
   const edits = new Map<number, Edit>();
-  for (const { link, destination } of parseLinks(source)) {
+  let masked = source;
+  for (const { start, end } of protectedSpans)
+    masked = masked.slice(0, start) + masked.slice(start, end).replace(/[^\r\n]/g, "x") + masked.slice(end);
+  for (const { link, destination } of parseLinks(source, masked)) {
     const result = resolve(destination.url, link.media);
-    if (!result) continue;
+    if (!result || "href" in result && result.href === destination.url) continue;
     if ("skip" in result) {
       // Keep the label and any nested image while removing the broken target.
       if (link.label) {

@@ -1,3 +1,4 @@
+import type { ReviewChoice } from "../../shared/markdown-features";
 import { t } from "../../shared/i18n";
 import {
   useEffect,
@@ -76,6 +77,7 @@ function LocalPublicationExport({
   onDirty,
   onBusy, issueFiles, onOpenIssue,
 }: PublicationExportProps) {
+  const [reviewChoice, setReviewChoice] = useState<ReviewChoice>();
   const [info, setInfo] = useState<PublicationInfo | null>(null),
     [draft, setDraft] = useState<PublicationConfiguration | null>(null),
     [changed, setChanged] = useState(false),
@@ -227,12 +229,12 @@ function LocalPublicationExport({
       const result = await desktop().invoke(
         "planPublication",
         file,
-        targetFormat,
+        targetFormat, undefined, reviewChoice,
       );
       setPlan(result);
       if (!result.report.valid || action === "preflight") return;
       if (action === "preview") {
-        await desktop().invoke("previewPdf", file, result.fingerprint);
+        await desktop().invoke("previewPdf", file, result.fingerprint, undefined, reviewChoice);
         return;
       }
       const name =
@@ -250,7 +252,7 @@ function LocalPublicationExport({
         file,
         output,
         targetFormat,
-        result.fingerprint,
+        result.fingerprint, undefined, reviewChoice,
       );
       notify(
         t(
@@ -465,6 +467,15 @@ function LocalPublicationExport({
             </p>
           )}
           <fieldset disabled={busy}>
+            <label>{t("修订分支")}
+              <Select aria-label={t("修订分支")} value={reviewChoice ?? "pending"} onValueChange={(value) => {
+                setReviewChoice(value === "pending" ? undefined : value as ReviewChoice); setPlan(null);
+              }}>
+                <option value="pending">{t("未决定")}</option>
+                <option value="suggested">{t("采用建议稿")}</option>
+                <option value="original">{t("保留原稿")}</option>
+              </Select>
+            </label>
             <details open>
               <summary>{t("作品信息与封面")}</summary>
               <div className="publication-fields">

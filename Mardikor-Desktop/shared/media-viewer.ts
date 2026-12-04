@@ -1,6 +1,6 @@
 import type { AppTheme } from "./desktop";
 import type { AppLocale } from "./i18n";
-import { insertionFormat } from "./resources";
+import { insertionFormat, insertionFormats } from "./resources";
 
 export type PreviewMediaKind = "image" | "video" | "audio";
 export type PlaybackKind = Exclude<PreviewMediaKind, "image">;
@@ -11,6 +11,23 @@ export type VideoFrameAction = "copy" | "view";
 export interface VideoFrame {
   png: Uint8Array;
   seconds: number;
+}
+
+export interface MediaTrack {
+  index: number;
+  codec: string;
+  language?: string;
+  title?: string;
+  default: boolean;
+  text?: boolean;
+}
+
+export interface MediaTrackList {
+  audio: MediaTrack[];
+  subtitles: MediaTrack[];
+  tools: "available" | "missing" | "unsupported";
+  canSwitchAudio: boolean;
+  lyrics?: string;
 }
 
 export function formatPlaybackTime(seconds: number) {
@@ -60,6 +77,16 @@ export function previewMediaMime(path: string) {
   );
 }
 
+export function standaloneMediaKind(file: string) {
+  const kind = previewMediaKind(previewMediaMime(file));
+  return kind === "image" || kind === "video" ? kind : undefined;
+}
+
+export const standaloneMediaExtensions = [
+  ...Object.keys(insertionFormats),
+  ...Object.keys(additionalFormats),
+].filter((extension) => standaloneMediaKind("." + extension));
+
 export interface MediaViewerInfo {
   kind: AttachmentViewerKind;
   name: string;
@@ -67,6 +94,7 @@ export interface MediaViewerInfo {
   bytes: number;
   mime: string;
   src: string | null;
+  artwork?: string;
   text?: string;
   truncated?: boolean;
   locale: AppLocale;
@@ -80,6 +108,9 @@ export interface MediaViewerApi {
   save(): Promise<boolean>;
   copyImage(png: Uint8Array): Promise<void>;
   videoFrame(action: VideoFrameAction, frame: VideoFrame): Promise<void>;
+  tracks(): Promise<MediaTrackList>;
+  subtitle(index: number): Promise<string>;
+  audioTrack(index: number, current: string): Promise<string>;
 }
 
 declare global {

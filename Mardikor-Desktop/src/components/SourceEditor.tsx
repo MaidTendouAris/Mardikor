@@ -161,6 +161,7 @@ export interface SourceEditorHandle {
   scrollTo: (ratio: number) => void;
   dropDraft: (x: number, y: number, marker: string) => InsertionDraft;
   applyValue: (content: string) => void;
+  selectionOffsets: () => { start: number; end: number } | undefined;
   moveSection: (before: string, content: string) => boolean;
   firstVisibleLine: () => number;
 }
@@ -243,6 +244,7 @@ export const SourceEditor = forwardRef<
     mdkV2Mode?: string;
     resumeCursor?: { line: number; column: number };
     onChange: (value: string) => void;
+    onReviewComment?: () => void;
     onPosition: (line: number, column: number) => void;
     onScroll?: (ratio: number, firstLine: number) => void;
     onViewportReady?: () => void;
@@ -264,6 +266,7 @@ export const SourceEditor = forwardRef<
     mdkV2Mode,
     resumeCursor,
     onChange,
+    onReviewComment,
     onPosition,
     onScroll,
     onViewportReady,
@@ -295,6 +298,8 @@ export const SourceEditor = forwardRef<
   const changingModel = useRef(false);
   const session = useRef(modelPool?.id ?? crypto.randomUUID());
   const markdownKey = useRef<monaco.editor.IContextKey<boolean>>(null);
+  const reviewKey = useRef<monaco.editor.IContextKey<boolean>>(null);
+  const reviewEnabled = !!onReviewComment;
   const [palette, setPalette] = useState(false);
   const [syntaxId, setSyntaxId] = useState("heading1");
   function insertMarkdown(
@@ -372,6 +377,7 @@ export const SourceEditor = forwardRef<
   }
   const callbacks = useRef({
     onChange,
+    onReviewComment,
     onPosition,
     onScroll,
     onViewportReady,
@@ -384,13 +390,26 @@ export const SourceEditor = forwardRef<
     model: monaco.editor.ITextModel,
     content: string,
   ) {
+    const eol = model.getEOL();
+    const before = model.getValue();
+    const text = content.startsWith("\ufeff") && readModel(model).startsWith("\ufeff")
+      ? content.slice(1)
+      : content;
+    const next = text.replace(/\r\n|\r|\n/g, eol);
+    if (before === next) return;
+    let start = 0, tail = 0;
+    while (start < Math.min(before.length, next.length) && before[start] === next[start]) start++;
+    while (tail < Math.min(before.length, next.length) - start &&
+      before[before.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+    // A Monaco position cannot sit between CR and LF.
+    if (before[start - 1] === "\r") start--;
+    if (before[before.length - tail] === "\n" && eol === "\r\n") tail--;
     model.pushStackElement();
     model.pushEditOperations(
       editor.getSelections(),
       [{
-        range: model.getFullModelRange(),
-        text: content.startsWith("\ufeff") && readModel(model).startsWith("\ufeff")
-          ? content.slice(1) : content,
+        range: monaco.Range.fromPositions(model.getPositionAt(start), model.getPositionAt(before.length - tail)),
+        text: next.slice(start, next.length - tail),
       }],
       () => null,
     );
@@ -440,6 +459,17 @@ export const SourceEditor = forwardRef<
           marker,
         };
       },
+      selectionOffsets() {
+        const editor = instance.current, model = editor?.getModel(), selection = editor?.getSelection();
+        if (!model || !selection) return;
+        const source = readModel(model);
+        const starts = lineStarts(source);
+        const bom = source.startsWith("\ufeff") && selection.startLineNumber === 1 ? 1 : 0;
+        return {
+          start: starts[selection.startLineNumber - 1] + selection.startColumn - 1 + bom,
+          end: starts[selection.endLineNumber - 1] + selection.endColumn - 1 + (selection.endLineNumber === 1 ? bom : 0),
+        };
+      },
       applyValue(content) {
         const editor = instance.current,
           model = editor?.getModel();
@@ -484,6 +514,7 @@ export const SourceEditor = forwardRef<
   );
   callbacks.current = {
     onChange,
+    onReviewComment,
     onPosition,
     onScroll,
     onViewportReady,
@@ -518,7 +549,16 @@ export const SourceEditor = forwardRef<
     });
     instance.current = editor;
     markdownKey.current = editor.createContextKey("mdkMarkdown", false);
+    reviewKey.current = editor.createContextKey("mdkReviewComment", !!callbacks.current.onReviewComment);
     const actions = [
+      editor.addAction({
+        id: "mdk.markdown.review-comment",
+        label: t("审阅批注"),
+        precondition: "mdkReviewComment && !editorReadonly",
+        contextMenuGroupId: "9_markdown",
+        contextMenuOrder: 0,
+        run: () => callbacks.current.onReviewComment?.(),
+      }),
       editor.addAction({
         id: "mdk.markdown.syntax",
         label: t("插入 Markdown 语法…"),
@@ -581,6 +621,9 @@ export const SourceEditor = forwardRef<
       }
     };
   }, []);
+  useEffect(() => {
+    reviewKey.current?.set(reviewEnabled);
+  }, [reviewEnabled]);
   useEffect(() => {
     monaco.editor.setTheme(`mdk-${theme}`);
   }, [theme]);

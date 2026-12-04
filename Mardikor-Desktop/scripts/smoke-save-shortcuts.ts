@@ -205,6 +205,7 @@ try {
   const editSettings = page.getByRole("region", { name: "编辑与保存" });
   await expect(editSettings.locator(".setting-row strong")).toHaveText([
     "双击文件时打开的视图",
+    "恢复位置提示时长",
     "键盘快捷键",
     "每页目标字符数",
     "显示分页标记",
@@ -221,7 +222,7 @@ try {
   ).toBeVisible();
   const shortcutPage = page.locator(".app-settings-page");
   await expect(shortcutPage.getByRole("heading", { level: 2 })).toHaveText([
-    "保存与窗格", "文本与标题", "段落与列表", "插入与链接", "表格操作",
+    "保存与窗格", "文本与标题", "段落与列表", "插入与链接", "表格操作", "Markdown 扩展",
   ]);
   const heading2 = shortcutPage.getByRole("region", { name: "文本与标题" })
     .getByRole("button", { name: "录制设为标题 2快捷键" });

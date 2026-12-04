@@ -3,7 +3,7 @@ import {
   createMarkdownParser,
   createMdkMarkdownParser,
 } from "../../shared/markdown-parser";
-import { legacyHeadingAnchor, v2HeadingAnchors } from "../../shared/mdk-anchors";
+import { explicitHeadingId, headingText, legacyHeadingAnchor, v2HeadingAnchors } from "../../shared/mdk-anchors";
 import {
   applyV2Typography,
   bodyTypography,
@@ -15,6 +15,7 @@ import { chapterHeadingNumberer } from "../../shared/heading-numbering";
 
 import type { MdkSettings } from "./mdk";
 import Token from "markdown-it/lib/token.mjs";
+import type katex from "katex";
 import type mathPlugin from "@vscode/markdown-it-katex";
 import type { DocumentPages } from "./document-pages";
 
@@ -25,7 +26,7 @@ function createPreviewParser(
 ) {
   const parser = v2
     ? createMdkMarkdownParser()
-    : createMarkdownParser(containers);
+    : createMarkdownParser(containers, true, standalone);
   if (v2) parser.normalizeLink = (url) => url;
   parser.renderer.rules.mdk_heading_prefix = (tokens, index) =>
     "<span data-find-generated>" +
@@ -80,6 +81,19 @@ function createPreviewParser(
     '<div class="mdk-table-container">' + renderer.renderToken(tokens, index, options);
   parser.renderer.rules.table_close = (tokens, index, options, _env, renderer) =>
     renderer.renderToken(tokens, index, options) + "</div>\n";
+  for (const rule of ["fence", "code_block"] as const) {
+    const render = parser.renderer.rules[rule]!;
+    parser.renderer.rules[rule] = (...args) => {
+      const escape = parser.utils.escapeHtml;
+      const copy = escape(t("复制"));
+      const wrap = escape(t("自动换行"));
+      return '<div class="preview-code-block" data-wrap="false">' +
+        '<div class="preview-code-tools" data-find-generated>' +
+        '<button type="button" data-code-action="wrap" aria-pressed="false" title="' + wrap + '" aria-label="' + wrap + '"></button>' +
+        '<button type="button" data-code-action="copy" title="' + copy + '" aria-label="' + copy + '"></button>' +
+        "</div>" + render(...args) + "</div>\n";
+    };
+  }
   return parser;
 }
 const md = createPreviewParser(true),
@@ -95,6 +109,7 @@ export function mayContainMath(markdown: string) {
 let mathEnabled = false;
 export function enablePreviewMath(
   module: typeof mathPlugin | { default: typeof mathPlugin },
+  renderer?: typeof katex,
 ) {
   if (mathEnabled) return;
   const plugin = typeof module === "function" ? module : module.default;
@@ -119,6 +134,19 @@ export function enablePreviewMath(
       };
     }
   }
+  if (renderer) for (const kind of ["math_inline", "math_block"]) {
+    mdkV2.renderer.rules[kind] = (tokens, index, _opts, env) => {
+      const token = tokens[index];
+      try {
+        env.mathCount = (env.mathCount ?? 0) + 1;
+        if (env.mathCount > 500 || token.content.length > 4000) throw new Error("公式超过显示限额");
+        const html = renderer.renderToString(token.content, { ...options, throwOnError: true, displayMode: kind === "math_block" });
+        return kind === "math_block" ? `<p class="katex-block">${html}</p>` : html;
+      } catch (error) {
+        return `<code class="mdk-math-source" title="${mdkV2.utils.escapeHtml(String(error))}">${mdkV2.utils.escapeHtml(token.content)}</code>`;
+      }
+    };
+  }
   mathEnabled = true;
 }
 
@@ -130,6 +158,8 @@ export type PreviewContext = {
   pageNumber?: number;
   references?: DocumentPages["references"];
   notes?: string;
+  footnoteNumbers?: Record<string, number>;
+  visualFootnotes?: Record<string, number>;
   literal?: boolean;
 };
 
@@ -165,6 +195,7 @@ export function renderPreview(
       "</pre>"
     );
   const env = {
+    markdownFeatures: isV2 || standalone ? settings?.markdownFeatures : undefined,
     footnoteLabel: t("返回脚注引用"),
     sourcePath,
     docId:
@@ -172,6 +203,9 @@ export function renderPreview(
       (page?.pageNumber === undefined ? "" : "page-" + page.pageNumber),
     references: page?.references && { ...page.references },
     continuedPage: page?.continuedPage,
+    footnoteNumbers: page?.footnoteNumbers,
+    visualFootnotes: page?.visualFootnotes,
+    preserveNoteDefinitions: !!page?.visualFootnotes,
   };
   const tokens = parser.parse(
       markdown +
@@ -179,7 +213,7 @@ export function renderPreview(
       env,
     ),
     headings: { level: number; title: string; id: string }[] = [];
-  const anchors = isV2 ? v2HeadingAnchors(tokens) : undefined;
+  const anchors = isV2 || standalone ? v2HeadingAnchors(tokens) : undefined;
   if (isV2 && settings) applyV2Typography(tokens, settings);
   const numberHeading = chapterHeadingNumberer(position, reservedSections);
   for (const level of page?.priorHeadingLevels ?? []) numberHeading(level);
@@ -198,6 +232,9 @@ export function renderPreview(
       inline = tokens[index + 1],
       id = `${prefix}mdk-heading-${++headingNumber}`;
     token.attrSet("id", id);
+    const authorId = explicitHeadingId(token);
+    if (authorId) token.attrSet("data-author-fragment", authorId);
+    if (standalone && headingFragments) token.attrSet("data-legacy-fragment", legacyAnchor(headingText(inline.children ?? [])));
     if (anchors)
       token.attrSet(
         "data-fragment",
@@ -223,11 +260,7 @@ export function renderPreview(
       numberHeading(level);
       continue;
     }
-    let title = parser.renderer.renderInlineAsText(
-      inline.children ?? [],
-      parser.options,
-      env,
-    );
+    let title = headingText(inline.children ?? []);
     if (!isV2 && settings?.mode.book.chapter_numbering && mode === "01") {
       const prefix = numberHeading(level);
       const text = new Token(

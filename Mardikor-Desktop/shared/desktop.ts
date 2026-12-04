@@ -1,3 +1,4 @@
+import type { ReviewChoice } from "./markdown-features";
 import type {
   EntryContent,
   EntryPositionUpdate,
@@ -41,18 +42,21 @@ export interface MdkCommands {
     ids: (string | undefined)[];
     revision: string;
   };
+  saveMarkdownCopy: (source: string, output: string, content: string, cleanManuscript?: string) => Promise<void>;
   planPublication: (
     path: string,
     format: PublicationFormat,
     presetId?: string,
+    reviewChoice?: ReviewChoice,
   ) => Promise<PublicationPlan>;
-  previewPdf: (path: string, fingerprint: string, presetId?: string) => Promise<void>;
+  previewPdf: (path: string, fingerprint: string, presetId?: string, reviewChoice?: ReviewChoice) => Promise<void>;
   exportPublication: (
     path: string,
     output: string,
     format: PublicationFormat,
     fingerprint: string,
     presetId?: string,
+    reviewChoice?: ReviewChoice,
   ) => Promise<PublicationResult>;
   create: (path: string, mode: string) => MdkProject;
   addPublicationPreset: (
@@ -153,6 +157,7 @@ export interface Preferences {
   autosave: boolean;
   autosaveInterval: number;
   directorySyncThreshold: number;
+  resumePromptSeconds?: number;
   externalOpenView?: "preview" | "source" | "write";
   autoCheckUpdates?: boolean;
   followOutline?: boolean;
@@ -163,10 +168,14 @@ export interface Preferences {
   shortcuts?: import("./shortcuts").ShortcutOverrides;
   language?: import("./i18n").LanguagePreference;
 }
+export const defaultResumePromptSeconds = 60;
+export const maxResumePromptSeconds = 86400;
+
 export const defaultPageLength = 8000;
 export const minPageLength = 2000;
 export const maxPageLength = 24000;
 export type DialogKind =
+  | "open-file"
   | "open-project"
   | "save-project"
   | "save-markdown"
@@ -236,9 +245,14 @@ export interface DesktopApi {
   onSaveBeforeClose(callback: () => Promise<boolean>): () => void;
   openExternal(url: string): Promise<void>;
   openMarkdownLink(href: string): Promise<void>;
+  chooseMarkdownReference(): Promise<{ href: string; name: string } | null>;
+  openLocalMedia(file: string): Promise<void>;
   openMedia(project: string, path: string, kind: import("./media-viewer").AttachmentViewerKind): Promise<void>;
   preparePlayback(project: string, path: string, kind: import("./media-viewer").PlaybackKind): Promise<string>;
   releasePlayback(url: string): Promise<void>;
+  playbackTracks(url: string): Promise<import("./media-viewer").MediaTrackList>;
+  playbackSubtitle(url: string, index: number): Promise<string>;
+  playbackAudioTrack(url: string, index: number, current: string): Promise<string>;
   videoFrame(url: string, action: import("./media-viewer").VideoFrameAction, frame: import("./media-viewer").VideoFrame): Promise<void>;
   revealFile(path: string): Promise<void>;
   renameArchive(name: string, revision: string, mode: string): Promise<string>;

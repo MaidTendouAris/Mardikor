@@ -8,6 +8,7 @@ import {
   shortcutKey,
   shortcutLabel,
   shortcutPlatform,
+  isExtensionShortcut,
   isVisualShortcut,
   keyboardComposing,
   shortcuts,
@@ -22,6 +23,7 @@ const categories = [
   "段落与列表",
   "插入与链接",
   "表格操作",
+  "Markdown 扩展",
 ] as const;
 const tableActions = new Set<ShortcutId>([
   "table",
@@ -31,6 +33,7 @@ const tableActions = new Set<ShortcutId>([
 function shortcutCategory(
   action: (typeof shortcuts)[number],
 ): (typeof categories)[number] {
+  if (isExtensionShortcut(action)) return "Markdown 扩展";
   if (!isVisualShortcut(action)) return "保存与窗格";
   if (tableActions.has(action.id)) return "表格操作";
   if (

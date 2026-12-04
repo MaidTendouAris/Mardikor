@@ -1,3 +1,4 @@
+import type { ReviewChoice } from "../../shared/markdown-features";
 import {
   useEffect,
   useId,
@@ -103,6 +104,7 @@ export function MdkPublicationExport({
   progressLabels: Record<PublicationStage, string>;
 }) {
   const [info, setInfo] = useState<Info>();
+  const [reviewChoice, setReviewChoice] = useState<ReviewChoice>();
   const [format, setFormat] = useState<PublicationFormat>("pdf");
   const [selection, setSelection] = useState<
     Partial<Record<PublicationFormat, string>>
@@ -371,7 +373,7 @@ export function MdkPublicationExport({
         return true;
       }
       setProgress(progressLabels.prepare);
-      const presetArgs = id ? ([id] as const) : ([] as const);
+      const presetArgs = [id || undefined, reviewChoice] as const;
       const result = await desktop().invoke(
         "planPublication",
         file,
@@ -497,6 +499,16 @@ export function MdkPublicationExport({
           <RefreshCw size={14} /> {t("重新读取配置")}
         </button>
       </div>
+      <label className="publication-review-choice">
+        {t("修订分支")}
+        <Select aria-label={t("修订分支")} value={reviewChoice ?? "pending"} disabled={unavailable}
+          onValueChange={(next) => { setReviewChoice(next === "pending" ? undefined : next as ReviewChoice); setPlan(undefined); }}
+        >
+          <option value="pending">{t("未决定")}</option>
+          <option value="suggested">{t("采用建议稿")}</option>
+          <option value="original">{t("保留原稿")}</option>
+        </Select>
+      </label>
       {plan && <IssueMessage issueFiles={issueFiles} onOpen={onOpenIssue} issues={plan.report.issues} source={t("严格预检")} />}
       {progress && (
         <div className="publication-progress" role="status">

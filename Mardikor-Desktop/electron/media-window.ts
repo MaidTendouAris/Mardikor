@@ -25,6 +25,7 @@ import {
 } from "../shared/media-viewer";
 import { BUFFERED_ENTRY_LIMIT, StoreEntry } from "./archive-io";
 import { requireDiskSpace } from "./archive-write";
+import { MediaTrackSession } from "./media-tracks";
 import {
   assertPassiveSvg,
   detectMediaType,
@@ -34,9 +35,10 @@ import {
 
 export const mediaScheme = "mardikor-media";
 const src = `${mediaScheme}://viewer/resource`;
+const coverSrc = `${mediaScheme}://viewer/cover`;
 
 type MediaWindowSource = {
-  owner: BrowserWindow;
+  owner?: BrowserWindow;
   project: string;
   resource: string;
   theme: AppTheme;
@@ -148,9 +150,11 @@ export function openMediaWindow({
   entry,
   theme,
   devUrl,
+  restricted = false,
 }: MediaWindowSource & {
   kind: AttachmentViewerKind;
   entry: StoreEntry;
+  restricted?: boolean;
 }) {
   const extensionMime = previewMediaMime(resource);
   const sample = entry.prefix(128 * 1024);
@@ -198,6 +202,7 @@ export function openMediaWindow({
           ? "text/plain"
           : "application/octet-stream"),
     src: available ? src : null,
+    artwork: kind === "audio" && available ? coverSrc : undefined,
     text: previewText,
     truncated,
     locale: appLocale(),
@@ -211,9 +216,11 @@ export function openMediaWindow({
         : kind === "audio"
           ? t("音频播放器")
           : t("附件详情");
-  const { workArea } = screen.getDisplayMatching(owner.getBounds());
-  const width = Math.min(workArea.width, kind === "audio" ? 640 : 1040);
-  const height = Math.min(workArea.height, kind === "audio" ? 400 : 740);
+  const { workArea } = owner
+    ? screen.getDisplayMatching(owner.getBounds())
+    : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const width = Math.min(workArea.width, kind === "audio" ? 800 : 1040);
+  const height = Math.min(workArea.height, kind === "audio" ? 500 : 740);
   const window = new BrowserWindow({
     title: `${info.name} — ${title}`,
     icon: path.join(app.getAppPath(), "assets/icon.png"),
@@ -265,12 +272,22 @@ export function openMediaWindow({
       },
     });
   });
-  if (info.src)
-    session.protocol.handle(mediaScheme, (request) =>
-      request.url === src
-        ? serveMedia(request, entry, info.mime)
-        : new Response(null, { status: 404 }),
-    );
+  const lifetime = new AbortController();
+  const tracks = (kind === "video" || kind === "audio") && info.src
+    ? new MediaTrackSession(() => entry, src, kind, lifetime.signal, restricted)
+    : undefined;
+  if (info.src) session.protocol.handle(mediaScheme, async (request) => {
+    if (request.url === src) return serveMedia(request, entry, info.mime, lifetime.signal);
+    if (request.url === info.artwork) {
+      const cover = await tracks?.artwork();
+      return cover && !lifetime.signal.aborted
+        ? serveMedia(request, { header: { size: cover.bytes.length }, data: cover.bytes }, cover.mime, lifetime.signal)
+        : new Response(null, { status: 404 });
+    }
+    const variant = tracks?.variant(request.url);
+    return variant ? serveMedia(request, variant.entry, variant.mime, lifetime.signal)
+      : new Response(null, { status: 404 });
+  });
 
   function checkSender(event: Electron.IpcMainInvokeEvent) {
     if (
@@ -283,6 +300,14 @@ export function openMediaWindow({
     checkSender(event);
     return info;
   });
+  function playbackTracks(event: Electron.IpcMainInvokeEvent) {
+    checkSender(event);
+    if (!tracks) throw new Error(t("媒体预览参数无效。"));
+    return tracks;
+  }
+  contents.ipc.handle("media:tracks", (event) => playbackTracks(event).info());
+  contents.ipc.handle("media:subtitle", (event, index) => playbackTracks(event).subtitle(index));
+  contents.ipc.handle("media:audio-track", (event, index, current) => playbackTracks(event).switchAudio(index, current));
   contents.ipc.handle("media:window", (event, action: unknown) => {
     checkSender(event);
     if (action === "minimize") window.minimize();
@@ -356,6 +381,7 @@ export function openMediaWindow({
     result.once("closed", () => frameWindows.delete(result));
   });
   window.once("closed", () => {
+    lifetime.abort();
     for (const frame of frameWindows) frame.destroy();
     if (info.src) session.protocol.unhandle(mediaScheme);
     session.setPermissionRequestHandler(null);
@@ -369,7 +395,9 @@ export function openMediaWindow({
   void (devUrl ? window.loadURL(url) : window.loadFile(file)).catch((error) => {
     if (window.isDestroyed()) return;
     window.destroy();
-    if (!owner.isDestroyed())
+    if (!owner)
+      dialog.showErrorBox(t("无法打开媒体查看窗口。"), String(error));
+    else if (!owner.isDestroyed())
       void dialog.showMessageBox(owner, {
         type: "error",
         message: t("无法打开媒体查看窗口。"),

@@ -75,6 +75,16 @@ export function resolveMarkdownLink(file: string, href: string) {
     throw new Error(t("此链接的文件类型不支持直接打开。"));
   return { path: actual, fragment };
 }
+
+export function markdownFileReference(source: string, target: string) {
+  const relative = path.relative(path.dirname(source), target);
+  if (path.isAbsolute(relative))
+    throw new Error(t("无法为另一个磁盘上的文稿生成相对路径。"));
+  const href = relative.split(path.sep).map(encodeURIComponent).join("/");
+  if (!isMarkdownFile(target) || !isMarkdownFile(resolveMarkdownLink(source, href).path))
+    throw new Error(t("请选择 Markdown 文件。"));
+  return { href, name: path.parse(target).name };
+}
 export function decodeMarkdownSource(bytes: Buffer) {
   let content: string;
   let encoding: "UTF-8" | "GB18030" = "UTF-8";

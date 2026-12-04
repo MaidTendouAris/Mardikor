@@ -21,7 +21,7 @@ import {
 import { reservedSectionNumbers } from "../../shared/heading-numbering";
 import { resolveReference } from "../../shared/references";
 import { desktop } from "../services/desktop";
-import { findPreviewFragment } from "../services/document-links";
+import { findPreviewFragment, handlePreviewCodeClick } from "../services/document-links";
 import type { FindMatches, SearchHit } from "../services/document-find";
 import { findLocations, projectFindHit } from "../services/find-mapping";
 import { useMappedFind, useMappedMatches } from "../services/use-mapped-find";
@@ -31,6 +31,7 @@ import { ReaderSettings, type ReaderSettingsProps } from "./ReaderSettings";
 import { Select } from "./Select";
 import type { PreviewArgs } from "../services/preview-page";
 import { CurrentMessage } from "./MessageCenter";
+import { enhanceDiagrams } from "../services/preview-diagrams";
 import { usePreviewPlayback } from "./usePreviewPlayback";
 import "../styles/reader.css";
 
@@ -92,6 +93,7 @@ function ReaderManuscript({
 }) {
   const [output, setOutput] = useState<{ html?: string; error?: string }>();
   const article = useRef<HTMLElement>(null);
+  useEffect(() => article.current ? enhanceDiagrams(article.current) : undefined, [output]);
   const onReady = useRef(ready);
   onReady.current = ready;
   useEffect(() => {
@@ -531,6 +533,7 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
       }
     }
     function followLink(event: MouseEvent<HTMLDivElement>) {
+      if (handlePreviewCodeClick(event, (error) => notify(error, true))) return;
       const link = (event.target as Element).closest<HTMLAnchorElement>("a");
       const article = link?.closest<HTMLElement>("[data-source-path]");
       const source = article?.dataset.sourcePath;

@@ -48,9 +48,11 @@ import { isDeepStrictEqual } from "node:util";
 import AdmZip from "adm-zip";
 import { inspectMdkInsertionAssets, type InsertionSource } from "./insertion-assets";
 import { createMdkMarkdownParser } from "../shared/markdown-parser";
-import { v2HeadingAnchors } from "../shared/mdk-anchors";
+import { allMarkdownFeatures, markdownFeatures as syntaxFeatures, supportsMarkdownFeature } from "../shared/markdown-features";
+import type { MarkdownExtensionEnv } from "../shared/markdown-extensions";
+import { explicitHeadingId, v2HeadingAnchors } from "../shared/mdk-anchors";
 import { bundledFontPath, publicationMetadataFields, type PublicationPresetEdit } from "../shared/publication";
-import { tomlFieldLocations } from "../shared/diagnostic-location";
+import { sourceLocation, tomlFieldLocations } from "../shared/diagnostic-location";
 import { locateMarkdownIssues } from "./markdown-diagnostics";
 import type Token from "markdown-it/lib/token.mjs";
 import { comparePosition } from "../shared/outline";
@@ -73,7 +75,7 @@ import {
   writeExtractedEntry,
 } from "./resource-files";
 import { isFixedResourceFolder } from "../shared/resources";
-import { rewriteResourceLinks } from "./resource-references";
+import { markdownLinkTokens, rewriteResourceLinks } from "./resource-references";
 import { CONTENTS_MARKDOWN_PATH, entryDisplayName } from "../shared/mdk";
 import {
   applyOutline,
@@ -337,7 +339,7 @@ function load(file: string, expectedRevision?: string): Document {
   return doc;
 }
 function assertEditable(doc: Document) {
-  if (manifest(doc).required.length)
+  if (manifest(doc).required.some((feature) => !supportsMarkdownFeature(feature)))
     throw new Error(t("工程需要当前应用未支持的能力，内容只读。"));
 }
 
@@ -415,7 +417,8 @@ function settingsInfo(doc: Document) {
   }
 }
 function settings(doc: Document) {
-  return settingsInfo(doc).settings;
+  const { required, optional } = manifest(doc);
+  return { ...settingsInfo(doc).settings, markdownFeatures: [...required, ...optional].filter(supportsMarkdownFeature) };
 }
 function optionalTable(doc: Document, name: string) {
   return doc.zip.getEntry(name) ? parseCoreSource(readText(doc, name)) : {};
@@ -567,6 +570,7 @@ function project(doc: Document): MdkProject {
   } = info.metadata ?? {};
   return {
     projectId: info.projectId,
+    features: { required: info.required, optional: info.optional },
     protected: doc.access ? true : undefined,
     metadata: {
       title,
@@ -584,7 +588,7 @@ function project(doc: Document): MdkProject {
         documentCharacters[path] = countDocumentCharacters(source);
     }),
     settings_readonly: settingsInfo(doc).readonly,
-    readonly: info.required.length > 0,
+    readonly: info.required.some((feature) => !supportsMarkdownFeature(feature)),
     mode: doc.mode,
     contents: control,
     documentCharacters,
@@ -951,7 +955,9 @@ function uniqueName(
   return candidate;
 }
 
-function newMdk(mode: string): Document {
+function newMdk(mode: string, features?: readonly string[]): Document {
+  const name = modeName(mode);
+  const optional = features ?? (name === "default" ? allMarkdownFeatures : []);
   const doc = {
     mode: "00",
     zip: new StoreArchive(),
@@ -962,7 +968,8 @@ function newMdk(mode: string): Document {
     stringify({
       format_version: 2n,
       project_id: randomUUID(),
-      mode: modeName(mode),
+      mode: name,
+      ...(optional.length ? { features: { optional: [...optional] } } : {}),
     }),
   );
   return doc;
@@ -991,8 +998,9 @@ export function writeImportedMdk(
   file: string,
   documents: readonly { path: string; title?: string; content: string }[],
   resources: ReadonlyMap<string, Buffer>,
+  markdownFeatures: readonly string[] = [],
 ) {
-  const doc = newMdk("00");
+  const doc = newMdk("00", markdownFeatures);
   for (const item of documents) put(doc, item.path, item.content);
   for (const [name, bytes] of resources) put(doc, name, bytes);
   putContents(doc, {
@@ -1019,7 +1027,7 @@ export function openMdkProject(file: string): MdkProject {
       revision: doc.revision!,
       mode: doc.mode,
       contents: { schema_version: 2, entries: [], documents: [], nodes: [] },
-      settings: settings(doc),
+      settings: settingsInfo(doc).settings,
       files: projectFiles(doc),
       issues: [
         {
@@ -1418,7 +1426,7 @@ function rewriteMdkPaths(
   rename: (source: string) => string | undefined,
 ) {
   if (
-    manifest(doc).optional.some((feature) => feature !== "mdk.settings-full@1")
+    manifest(doc).optional.some((feature) => feature !== "mdk.settings-full@1" && !supportsMarkdownFeature(feature))
   )
     throw new Error(t("工程含未验证扩展，无法确认改名不会破坏关联。"));
   const members = doc.zip.getEntries();
@@ -1436,6 +1444,7 @@ function rewriteMdkPaths(
       source,
       rename,
       rename(entry.entryName),
+      settings(doc).markdownFeatures,
     );
     if (next !== source) put(doc, entry.entryName, next);
   }
@@ -1567,6 +1576,18 @@ export function readMdkTextFile(file: string, internalPath: string) {
     content: readText(doc, internalPath),
     revision: doc.revision!,
   };
+}
+export function readMdkMarkdownReferences(file: string, internalPath: string) {
+  const doc = load(file);
+  if (!internalPath.startsWith("markdown/") || !internalPath.endsWith(".md"))
+    throw new Error(t("工程中没有文件：{0}", internalPath));
+  if (manifest(doc).required.some((token) => !supportsMarkdownFeature(token)))
+    throw new Error("工程含未支持的必需能力，无法确认活动引用。");
+  const env: MarkdownExtensionEnv = { markdownFeatures: settings(doc).markdownFeatures, allReviewBranches: true };
+  const tokens = markdownParser.parse(readText(doc, internalPath), env);
+  return [...markdownLinkTokens(tokens), ...markdownLinkTokens(env.unrenderedNotes ?? [])].map(({ url, media }) => ({
+    url, media, target: resolveReference(internalPath, url, media),
+  }));
 }
 export function readMdkDocuments(file: string, paths: string[]) {
   const doc = load(file);
@@ -1860,7 +1881,18 @@ export function deleteProjectFile(file: string, internalPath: string) {
   return project(doc);
 }
 
-function referenceIssues(doc: Document, onText?: (path: string, source: string) => void): ValidationIssue[] {
+export function validateCleanMdkManuscript(file: string, path: string, content: string) {
+  const doc = load(file);
+  if (manifest(doc).required.some((token) => !supportsMarkdownFeature(token)))
+    throw new Error("工程含未支持的必需能力。");
+  if (!path.startsWith("markdown/") || !path.endsWith(".md") || !doc.zip.getEntry(path))
+    throw new Error("找不到指定的工程文稿。");
+  const problems = referenceIssues(doc, undefined, { path, content }).filter((issue) => issue.path === path && issue.severity === "error");
+  if (problems.length) throw new Error(problems.map(({ message }) => `${path} · ${message}`).join("\n"));
+}
+
+function referenceIssues(doc: Document, onText?: (path: string, source: string) => void, selected?: { path: string; content: string }): ValidationIssue[] {
+  const markdownFeatures = settings(doc).markdownFeatures;
   const issues: ValidationIssue[] = [],
     used = new Set<string>();
   const files = new Set(
@@ -1935,10 +1967,14 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
             let anchors = headings.get(target.path);
             if (!anchors) {
               const tokens = markdownParser.parse(
-                readText(doc, target.path),
-                {},
+                selected?.path === target.path ? selected.content : readText(doc, target.path),
+                { markdownFeatures },
               );
               anchors = new Set(v2HeadingAnchors(tokens).values());
+              for (const token of tokens) {
+                const id = explicitHeadingId(token);
+                if (id) anchors.add(id);
+              }
               headings.set(target.path, anchors);
             }
             found = anchors.has(anchor);
@@ -2052,11 +2088,11 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
   for (const entry of doc.zip
     .getEntries()
     .filter(
-      (e) => e.entryName.startsWith("markdown/") && e.entryName.endsWith(".md"),
+      (e) => e.entryName.startsWith("markdown/") && e.entryName.endsWith(".md") && (!selected || selected.path === e.entryName),
     )) {
     let source: string;
     try {
-      source = text(entry.getData());
+      source = selected?.content ?? text(entry.getData());
     } catch (error) {
       issues.push({
         severity: "error",
@@ -2070,24 +2106,23 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
     onText?.(entry.entryName, source);
     const problems = new Map<Token, ValidationIssue[]>();
     const walk = (tokens: Token[]) => {
-      for (const token of tokens) {
-        const url =
-          token.type === "image"
-            ? token.attrGet("src")
-            : token.type === "link_open"
-              ? token.attrGet("href")
-              : null;
-        if (url !== null) {
-          const before = issues.length;
-          check(entry.entryName, url, token.type === "image");
-          if (issues.length > before) problems.set(token, issues.slice(before));
-        }
-        if (token.children) walk(token.children);
+      for (const { token, url, media } of markdownLinkTokens(tokens)) {
+        const before = issues.length;
+        check(entry.entryName, url, media);
+        if (issues.length > before) problems.set(token, issues.slice(before));
       }
     };
-    if (source.includes("[") || source.includes("<")) {
-      const tokens = markdownParser.parse(source, {});
+    if (markdownFeatures.length || source.includes("[") || source.includes("<")) {
+      const env: MarkdownExtensionEnv = { markdownFeatures, allReviewBranches: !selected };
+      const tokens = markdownParser.parse(source, env);
+      const sourceLines = env.extensionIssues?.length ? source.split(/\r\n|\r|\n/) : [];
+      for (const diagnostic of env.extensionIssues ?? []) issues.push({
+        scope: "content", severity: diagnostic.warning ? "warning" : "error", code: diagnostic.code,
+        message: diagnostic.message, path: entry.entryName,
+        location: sourceLocation(entry.entryName, sourceLines[diagnostic.line - 1] ?? "", diagnostic.line),
+      });
       walk(tokens);
+      walk(env.unrenderedNotes ?? []);
       locateMarkdownIssues(entry.entryName, source, tokens, problems, markdownParser.normalizeLink);
     }
   }
@@ -2125,7 +2160,7 @@ function diagnostics(doc: Document, onText?: (path: string, source: string) => v
       message: t("目录指向的文稿缺失；允许保存未完成工程，交付前需恢复文件或删除条目。"),
     });
   }
-  for (const field of header.required)
+  for (const field of header.required.filter((feature) => !supportsMarkdownFeature(feature)))
     issues.push({
       scope: "core",
       status: "unverified",
@@ -2135,7 +2170,7 @@ function diagnostics(doc: Document, onText?: (path: string, source: string) => v
       field: "features.required",
       message: t("工程需要当前应用未支持的能力：{0}", field),
     });
-  for (const feature of header.optional)
+  for (const feature of header.optional.filter((feature) => !supportsMarkdownFeature(feature)))
     issues.push({
       scope: "presentation",
       status: "unverified",
@@ -2446,6 +2481,24 @@ export function exportMdk(
   });
   return summary(doc);
 }
+function headingIdRenames(before: string, after: string, features: readonly string[]) {
+  if (!before.includes("{#") || !after.includes("{#")) return;
+  const records = (source: string) => {
+    const tokens = markdownParser.parse(source, { markdownFeatures: features });
+    return [...v2HeadingAnchors(tokens)].map(([index, automatic]) => ({ automatic, id: explicitHeadingId(tokens[index]) }));
+  };
+  const previous = records(before), next = records(after);
+  if (previous.length !== next.length || previous.some(({ automatic }, index) => automatic !== next[index].automatic)) return;
+  const beforeIds = new Set(previous.map(({ id }) => id));
+  const afterIds = new Set(next.map(({ id }) => id));
+  const updates = new Map<string, string>();
+  for (const [index, item] of previous.entries()) {
+    const changed = next[index].id;
+    if (item.id && changed && !afterIds.has(item.id) && !beforeIds.has(changed)) updates.set(item.id, changed);
+  }
+  return updates.size ? updates : undefined;
+}
+
 function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
   if (!isTable(snapshot) || snapshot.revision !== doc.revision)
     throw new MdkRevisionError();
@@ -2456,6 +2509,11 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
   ];
   if (new Set(texts.map((text) => text.path)).size !== texts.length)
     throw new Error(t("同一文件不能在一次快照中重复提交。"));
+  const declarations = manifest(doc);
+  const markdownFeatures = [...declarations.required, ...declarations.optional];
+  const canRewriteAnchors = markdownFeatures.includes(syntaxFeatures.headings) &&
+    declarations.optional.every((token) => token === "mdk.settings-full@1" || supportsMarkdownFeature(token));
+  const aliasUpdates = new Map<string, Map<string, string>>();
   for (const { path: internalPath, content } of texts) {
     validatePath(internalPath);
     assertWritableText(doc, internalPath);
@@ -2466,9 +2524,29 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
     )
       throw new Error(t("只能写入有效的 UTF-8 文本：") + internalPath);
     validateMdkText(doc, internalPath, content);
-    if (doc.zip.getEntry(internalPath) && !controlFiles.includes(internalPath))
-      readText(doc, internalPath);
+    if (doc.zip.getEntry(internalPath) && !controlFiles.includes(internalPath)) {
+      const prior = readText(doc, internalPath);
+      if (canRewriteAnchors && internalPath.startsWith("markdown/") && internalPath.endsWith(".md")) {
+        const updates = headingIdRenames(prior, content, markdownFeatures);
+        if (updates) aliasUpdates.set(internalPath, updates);
+      }
+    }
     put(doc, internalPath, content);
+  }
+  const synchronizedHeadingLinks: string[] = [];
+  if (aliasUpdates.size && settings(doc).markdownFeatures.includes(syntaxFeatures.headings)) {
+    for (const entry of doc.zip.getEntries()) {
+      const name = entry.entryName;
+      if (entry.isDirectory || !name.startsWith("markdown/") || !name.endsWith(".md")) continue;
+      const original = readText(doc, name);
+      if (!original.includes("#")) continue;
+      const updated = rewriteResourceLinks(markdownParser, name, original, () => undefined, name,
+        markdownFeatures, (path, fragment) => aliasUpdates.get(path)?.get(fragment));
+      if (updated !== original) {
+        put(doc, name, updated);
+        synchronizedHeadingLinks.push(name);
+      }
+    }
   }
   if (snapshot.positions || snapshot.outline) {
     if (texts.some((text) => text.path === "contents.toml"))
@@ -2484,14 +2562,15 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
       throw new Error(t("设置源码与设置表单存在冲突。"));
     writeSettings(doc, snapshot.settings);
   }
+  return synchronizedHeadingLinks.length ? synchronizedHeadingLinks : undefined;
 }
 export function saveMdkSnapshot(
   file: string,
   snapshot: SaveSnapshot,
 ): MdkProject {
   const doc = load(file);
-  applySnapshot(doc, snapshot);
-  return commit(file, doc);
+  const synchronizedHeadingLinks = applySnapshot(doc, snapshot);
+  return { ...commit(file, doc), synchronizedHeadingLinks };
 }
 
 export function prepareMdkAccessSnapshot(

@@ -240,6 +240,11 @@ test("links, images and code fences preserve punctuation, titles and embedded ba
     '标题 "引号"',
   );
   assert.match(roundtrip(source), /%20/);
+  const illustrated = "开头段落\n\n" + source + "\n\n结尾段落";
+  const parsed = editor.schema.nodeFromJSON(editor.markdown!.parse(illustrated));
+  parsed.check();
+  assert.equal(parsed.child(1).firstChild?.type.name, "image");
+  assert.equal(roundtrip(illustrated), illustrated);
   assert.match(roundtrip("前文 " + source + " 后文"), /前文 !\[.* 后文/);
   roundtrip("| 图片 | 内容 |\n| --- | --- |\n| " + source + " | **说明** |");
   const code = "````\n```js\nconst x = 1\n```\n````";

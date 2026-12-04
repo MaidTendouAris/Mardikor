@@ -10,6 +10,7 @@ import type { AppState } from "./state";
 import { publicationFontFamily, publicationHtml } from "./publication-render";
 import {
   emojiFontFile,
+  escapeXml,
   PublicationLayoutError,
   type PreparedPublication,
   type PublicationRuntime,
@@ -55,6 +56,46 @@ function runWorker<T>(work: PublicationWork, readFont?: ReadFont): Promise<T> {
       reject(new Error(t("出版任务意外结束：") + code));
     });
   });
+}
+
+async function finishDiagrams(prepared: PreparedPublication) {
+  if (!prepared.diagrams.length || prepared.issues.some(({ severity }) => severity === "error")) return prepared;
+  const sandbox = session.fromPartition("diagrams-" + randomUUID());
+  sandbox.webRequest.onBeforeRequest((request, callback) => callback({ cancel: !request.url.startsWith("file:") }));
+  const window = new BrowserWindow({ show: false, webPreferences: { session: sandbox, sandbox: true, contextIsolation: true, nodeIntegration: false } });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", (event) => event.preventDefault());
+  const timeout = setTimeout(() => { if (!window.isDestroyed()) window.destroy(); }, 60000);
+  try {
+    await window.loadFile(path.join(app.getAppPath(), "dist", "mermaid.html"));
+    for (const [index, diagram] of prepared.diagrams.entries()) {
+      try {
+        const { svg, alt, width, height }: { svg: string; alt: string; width: number; height: number } = await window.webContents.executeJavaScript(
+          `window.renderMdkDiagram(${JSON.stringify(diagram.source)})`,
+        );
+        const { layout, publication: { pdf } } = prepared.configuration;
+        const scale = prepared.format === "pdf" ? pdf.scale : 1;
+        const availableWidth = (prepared.width - layout.margin_left - layout.margin_right) / scale;
+        const availableHeight = (prepared.height - layout.margin_top - layout.margin_bottom) / scale;
+        const ratio = Math.min(1, availableWidth / width, availableHeight * 0.65 / height);
+        if (ratio < 0.35) throw new Error("图表在所选版心中缩放过多，文字无法辨认。");
+        const printedWidth = Math.round(width * ratio), printedHeight = Math.round(height * ratio);
+        const chapter = prepared.chapters[diagram.chapter];
+        const asset = `assets/mermaid-${index + 1}.svg`;
+        prepared.assets.set(asset, { source: diagram.path, data: Buffer.from(svg), mediaType: "image/svg+xml" });
+        chapter.html = chapter.html.replace(diagram.marker, () =>
+          `<figure class="mdk-mermaid-figure"><img src="${asset}" width="${printedWidth}" height="${printedHeight}" alt="${escapeXml(alt)}" /></figure>`);
+      } catch (error) {
+        prepared.issues.push({ severity: "error", code: "E_MERMAID", path: diagram.path,
+          message: `${diagram.line}: Mermaid · ${String(error)}` });
+      }
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (!window.isDestroyed()) window.destroy();
+  }
+  if (!prepared.issues.some(({ severity }) => severity === "error")) prepared.renderedHtml = publicationHtml(prepared);
+  return prepared;
 }
 
 const scheme = "mardikor-export";
@@ -302,6 +343,11 @@ async function renderPdf(
         headings: prepared.chapters.flatMap((chapter) =>
           chapter.headings.map(({ title }) => title),
         ),
+        authorDestinations: prepared.chapters.flatMap((chapter, index) =>
+          chapter.headings.flatMap(({ id, authorId }) =>
+            authorId ? [{ name: authorId, target: `u${index}-${id}`, path: chapter.unit.path }] : [],
+          ),
+        ),
       },
     });
   });
@@ -323,17 +369,18 @@ export function publicationRuntime(
     outputRevision,
     engine,
     progress,
-    prepare: (file, format, presetId) =>
+    prepare: (file, format, presetId, reviewChoice) =>
       runWorker<PreparedPublication>({
         kind: "prepare",
         file,
         format,
         presetId,
+        reviewChoice,
         engine,
         assetDirectory: assets,
         configuration: state.publication(file),
         access: accessFor(file),
-      }, readFont),
+      }, readFont).then(finishDiagrams),
     assetDirectory: assets,
     localConfiguration: (file, value) => state.publication(file, value),
     verifyImages: (images) => {

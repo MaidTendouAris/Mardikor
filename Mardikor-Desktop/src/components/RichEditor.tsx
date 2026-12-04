@@ -1,9 +1,12 @@
+import { allMarkdownFeatures, markdownFeatures } from "../../shared/markdown-features";
+import { preserveRichSource, richExtensionSource, richFootnoteNumbers, richSourceBlock } from "../services/rich-extension-source";
 import { t } from "../../shared/i18n";
 import { keyboardComposing } from "../../shared/shortcuts";
 import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type Ref,
@@ -11,7 +14,7 @@ import {
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import type { EditorState } from "@tiptap/pm/state";
+import type { EditorState, SelectionBookmark } from "@tiptap/pm/state";
 import { isHistoryTransaction } from "@tiptap/pm/history";
 import { editorExtensions } from "../services/rich-markdown";
 import { chapterHeadingNumberer } from "../../shared/heading-numbering";
@@ -21,6 +24,7 @@ import type { DocumentPages, EditPageWindow } from "../services/document-pages";
 import { richSectionHistory } from "../services/rich-section-history";
 import {
   loadRichPages,
+  replaceRichBlocks,
   richPageChanges,
   richPageParts,
   RichPages,
@@ -60,6 +64,17 @@ export function richWindowPages({
     });
 }
 
+function syncRichDocument(editor: Editor, markdown: string, selection?: SelectionBookmark) {
+  const parsed = editor.schema.nodeFromJSON(editor.markdown!.parse(markdown));
+  const desired = editor.schema.topNodeType.createAndFill(null, parsed.content);
+  if (!desired) return;
+  const transaction = editor.state.tr;
+  replaceRichBlocks(transaction, 0, transaction.doc.content, desired.content);
+  if (selection) transaction.setSelection(selection.resolve(transaction.doc));
+  if (transaction.docChanged || transaction.selectionSet)
+    editor.view.dispatch(transaction.setMeta("preventUpdate", true).setMeta("addToHistory", false));
+}
+
 export function RichEditor({
   content,
   settings,
@@ -76,6 +91,9 @@ export function RichEditor({
   onSectionChange,
   onShortcut,
   sectionRef,
+  standalone,
+  editExtension,
+  openFootnote,
 }: {
   content: string;
   settings: MdkSettings;
@@ -91,6 +109,9 @@ export function RichEditor({
   onSectionChange: (view: RichSectionView) => void;
   onShortcut: (event: KeyboardEvent) => boolean;
   sectionRef: Ref<RichSectionHandle>;
+  standalone?: boolean;
+  editExtension: (source: string) => void;
+  openFootnote: (label: string) => void;
   pageWindow?: {
     pages: RichPage[];
     update: (changes: RichPageChange[]) =>
@@ -103,10 +124,23 @@ export function RichEditor({
     expand: (direction: -1 | 1) => void;
   };
 }) {
+  const features = settings.markdownFeatures ?? (standalone ? allMarkdownFeatures : undefined);
+  const footnotes = useMemo(
+    () => documentView.pagination
+      ? documentView.pagination.footnoteNumbers ?? {}
+      : richFootnoteNumbers(documentView.content, features),
+    [documentView.content, documentView.pagination, features],
+  );
+  const noteKey = JSON.stringify(footnotes);
+  const tools = useRef({ settings, features, editExtension, footnotes, openFootnote });
+  tools.current = { settings, features, editExtension, footnotes, openFootnote };
+  const parseContent = (source: string) => richExtensionSource(source, tools.current.features).replace(/^\ufeff/, "");
   const changeRef = useRef(onChange);
   const shortcut = useRef(onShortcut);
   shortcut.current = onShortcut;
   const editorText = useRef("");
+  const featureKey = [...new Set(features)].sort().join("\0");
+  const loadedFeatures = useRef(featureKey);
   const pagesRef = useRef(pageWindow);
   pagesRef.current = pageWindow;
   const loadedPages = useRef(new Map<number, string>());
@@ -136,7 +170,15 @@ export function RichEditor({
   const resolveRef = useRef(resolveResource);
   resolveRef.current = resolveResource;
   const [extensions] = useState(() => [
-    ...editorExtensions((src) => resolveRef.current(src), !!pageWindow, true),
+    ...editorExtensions((src) => resolveRef.current(src), !!pageWindow, true,
+      () => !!tools.current.features?.includes(markdownFeatures.headings)),
+    richSourceBlock(
+      () => tools.current.settings,
+      (source) => tools.current.editExtension(source),
+      (source) => resolveRef.current(source),
+      () => tools.current.footnotes,
+      (label) => tools.current.openFootnote(label),
+    ),
     sectionHistory.extension,
     ...(pageWindow ? [RichPages] : []),
   ]);
@@ -170,6 +212,7 @@ export function RichEditor({
           previousState.current,
           editor.state.doc,
           richPageParts(editor.state),
+          tools.current.features?.length ? loadedPages.current : undefined,
         );
         const next = changes.length
           ? pagesRef.current.update(changes)
@@ -187,7 +230,16 @@ export function RichEditor({
         return;
       }
       const bom = editorText.current.startsWith("\ufeff") ? "\ufeff" : "";
-      const markdown = bom + editor.getMarkdown();
+      let markdown = bom + editor.getMarkdown();
+      const before = previousState.current?.doc;
+      if (tools.current.features?.length && before) {
+        const patched = preserveRichSource(editor, editorText.current, before, editor.state.doc);
+        if (patched === undefined && /\ue000MDK-SOURCE:/.test(parseContent(editorText.current))) {
+          syncRichDocument(editor, parseContent(editorText.current), previousState.current?.selection.getBookmark());
+          return;
+        }
+        markdown = patched ?? markdown;
+      }
       editorText.current = changeRef.current(markdown) ?? markdown;
       accepted.current = editorText.current;
       currentView.current = { content: editorText.current };
@@ -207,19 +259,12 @@ export function RichEditor({
         if (!!pages !== !!pagesRef.current) return false;
         sectionHistory.record(editor);
         if (pages) {
-          loadRichPages(editor, pages, loadedPages.current);
+          loadRichPages(editor, pages, loadedPages.current, parseContent);
           loadedPages.current = new Map(
             pages.map(({ index, text }) => [index, text]),
           );
         } else {
-          editor
-            .chain()
-            .setMeta("addToHistory", false)
-            .setContent(next.content.replace(/^\ufeff/, ""), {
-              contentType: "markdown",
-              emitUpdate: false,
-            })
-            .run();
+          syncRichDocument(editor, parseContent(next.content));
         }
         accepted.current = editorText.current = next.content;
         currentView.current = next;
@@ -239,17 +284,18 @@ export function RichEditor({
   useLayoutEffect(() => {
     const pages = pagesRef.current?.pages;
     if (!editor || !pages?.length) return;
-    const loaded = loadedPages.current;
+    const loaded = loadedFeatures.current === featureKey ? loadedPages.current : new Map<number, string>();
+    loadedFeatures.current = featureKey;
     if (
       loaded.size === pages.length &&
       pages.every(({ index, text }) => loaded.get(index) === text)
     )
       return;
-    loadRichPages(editor, pages, loaded);
+    loadRichPages(editor, pages, loaded, parseContent);
     loadedPages.current = new Map(
       pages.map(({ index, text }) => [index, text]),
     );
-  }, [editor, revision, pageWindow?.pages]);
+  }, [editor, revision, pageWindow?.pages, featureKey]);
   useEffect(() => {
     if (!editor || !pagesRef.current) return;
     let frame = 0;
@@ -321,15 +367,18 @@ export function RichEditor({
     }
   }, [editor, editable]);
   useEffect(() => {
-    if (editor && !pagesRef.current && editorText.current !== content) {
-      editor.commands.setContent(content.replace(/^\ufeff/, ""), {
-        contentType: "markdown",
-        emitUpdate: false,
-      });
+    if (editor && !pagesRef.current && (editorText.current !== content || loadedFeatures.current !== featureKey)) {
+      loadedFeatures.current = featureKey;
+      syncRichDocument(editor, parseContent(content));
       editorText.current = content;
     }
     // Shared buffers update sibling groups; local typing preserves the selection.
-  }, [editor, revision, content]);
+  }, [editor, revision, content, featureKey]);
+  useLayoutEffect(() => {
+    editor?.view.dom.querySelectorAll(".rich-extension-block").forEach((node) =>
+      node.dispatchEvent(new Event("mdk-footnotes-change")),
+    );
+  }, [editor, noteKey]);
   useEffect(() => {
     onReady(editor);
     return () => onReady(null);

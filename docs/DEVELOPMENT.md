@@ -57,7 +57,7 @@ npm run test:mdk-v2
 
 应用与文件图标以 SVG 为源，运行 `npm run icons` 可重新生成 16–1024 像素 PNG、Windows ICO 和 macOS ICNS。设计预览、尺寸和文件关联接入说明见 [图标说明](ICONS.md)。
 
-`npm run dist` 在 Windows 同时生成 `Mardikor-Setup-<版本>-x64.exe` 安装包和 `Mardikor-Portable-<版本>-x64.exe` 便携版。欢迎页可展开阅读 MIT 许可证。选择安装范围和目录后，确认页会显示实际安装路径。`.mdk` 和 `.mdke` 自动注册关联，`.md` 首次安装默认勾选，升级沿用已有选择。取消关联或卸载时，仅清理本应用的 `.md` 注册；当前默认仍为本应用时恢复之前的注册值。Windows 已有的受保护默认应用选择由系统管理。
+`npm run dist` 在 Windows 同时生成 `Mardikor-Setup-<版本>-x64.exe` 安装包和 `Mardikor-Portable-<版本>-x64.exe` 便携版。向导展示 MIT 许可证。首次安装可选择范围和目录，检测到现有安装时在原目录升级，确认页会显示实际路径。`.mdk` 和 `.mdke` 自动注册关联，`.md` 首次安装默认勾选，升级预填已保存的偏好。取消关联或卸载时，仅清理本应用的 `.md` 注册，当前默认仍为本应用时恢复之前的注册值。Windows 已有的受保护默认应用选择由系统管理。
 
 文件关联在安装时写入；便携版只运行应用，不改动系统关联。安装脚本位于 `build-scripts/installer.nsh`。
 

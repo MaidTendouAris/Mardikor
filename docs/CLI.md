@@ -132,3 +132,13 @@ mardikor validate "小说.mdk" --json
 | `3`    | 修订冲突或工程正被写入 |
 
 桌面端和 CLI 共用写入锁。进程异常退出后可运行 `mardikor unlock "小说.mdk"`。该命令也识别旧版本只记录 PID 的文件锁。锁记录有效且本机 PID 已退出时才会删除。所有者无法确认时，请先核实所有写入均已结束，再手动清理工程旁的 `<文件名>.mardikor-lock`。
+
+## Markdown 扩展与审阅稿
+
+`mardikor list 工程.mdk --json` 返回 `features.required` 和 `features.optional`。`mardikor validate 工程.mdk` 根据这些声明校验具名脚注、标题 ID 和活动链接，普通工程交付检查修订两侧的引用。未知必需能力使工程只读，未知可选能力会在校验中提示并保留数据。
+
+`mardikor convert 新工程.mdk 源文稿.md` 使用同一套扩展解释并声明九项能力为可选。转换报告记录无法保留语义的本地链接和原有提示容器。`unpack` 与 `extract` 输出包内文件原始字节。
+
+`mardikor clean 工程.mdk markdown/文稿.md --review suggested` 向标准输出写干净稿，`--review original` 保留原稿分支。有未决增删改时必须选择分支。干净稿校验保留的引用。可使用 `extract` 原样取得含审阅标记的正文。
+
+`mardikor references 工程.mdk markdown/文稿.md --json` 列出解析到的活动引用，包括修订两侧及脚注中的资源。`mardikor rename-resource 工程.mdk resources/image/旧图.png 新图.png --if-revision 修订号` 在一次快照里改名并更新已知引用。

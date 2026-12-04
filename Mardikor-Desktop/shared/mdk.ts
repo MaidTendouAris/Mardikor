@@ -38,6 +38,7 @@ export interface MdkContents {
 }
 
 export interface MdkSettings {
+  markdownFeatures?: readonly string[];
   v2?: {
     previewLayout: "continuous" | "document";
     firstSingle: boolean;
@@ -128,10 +129,12 @@ export interface MdkProject {
   encoding?: "UTF-8" | "GB18030";
   revision: string;
   projectId?: string;
+  features?: { required: string[]; optional: string[] };
   metadata?: Record<string, unknown>;
   mode: MdkMode;
   contents: MdkContents;
   documentCharacters?: Record<string, number>;
+  synchronizedHeadingLinks?: string[];
   settings: MdkSettings;
   files: ProjectFile[];
   issues: ValidationIssue[];

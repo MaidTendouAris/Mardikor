@@ -1,3 +1,4 @@
+import type { ReviewChoice } from "../shared/markdown-features";
 import { parentPort, workerData } from "node:worker_threads";
 import { withAccess, type AccessSession } from "./access-session";
 import { initEnvelopeCrypto } from "./envelope";
@@ -32,13 +33,14 @@ import { systemFontName } from "../shared/fonts";
 type PdfDetails = Pick<
   PreparedPublication,
   "configuration" | "font" | "fontText" | "fingerprint"
-> & { headings: string[] };
+> & { headings: string[]; authorDestinations: { name: string; target: string; path: string }[] };
 export type PublicationWork =
   | {
       kind: "prepare";
       file: string;
       format: PublicationFormat;
       presetId?: string;
+      reviewChoice?: ReviewChoice;
       engine: string;
       assetDirectory: string;
       configuration: PublicationConfiguration | null;
@@ -76,9 +78,9 @@ async function run(work: PublicationWork) {
         })
       : undefined;
     const prepared = withAccess(work.access, () => preparePublication(
-      work.file, work.format, runtime, work.presetId, input, systemFont,
+      work.file, work.format, runtime, work.presetId, input, systemFont, work.reviewChoice,
     ));
-    if (!prepared.issues.some(({ severity }) => severity === "error"))
+    if (!prepared.diagrams.length && !prepared.issues.some(({ severity }) => severity === "error"))
       prepared.renderedHtml = publicationHtml(prepared);
     return prepared;
   }
@@ -109,6 +111,54 @@ async function run(work: PublicationWork) {
   }
   const { details } = work;
   const { metadata, pdf, v2 } = details.configuration.publication;
+  const dests = document.catalog.lookupMaybe(PDFName.of("Dests"), PDFDict);
+  const scoped = new Set(details.authorDestinations.map(({ target }) => encodeURI(target)));
+  if (dests) {
+    const targets = new Map<string, { target: string; path: string } | null>();
+    for (const { name, target, path } of details.authorDestinations) {
+      if (!targets.has(name)) targets.set(name, { target, path });
+      else if (targets.get(name)?.path !== path) targets.set(name, null);
+    }
+    const aliases = document.context.obj([]);
+    for (const name of [...targets.keys()].sort()) {
+      const entry = targets.get(name);
+      if (!entry) continue;
+      const destination = dests.get(PDFName.of(encodeURI(entry.target)));
+      if (!destination) continue;
+      // Chromium writes URI-encoded name objects. Also keep the original
+      // Unicode author ID as a text-string destination for PDF deep links.
+      const encoded = encodeURI(name);
+      const alias = PDFName.of(encoded);
+      if (!dests.has(alias)) dests.set(alias, destination);
+      if (encoded !== name) {
+        aliases.push(PDFHexString.fromText(name));
+        aliases.push(destination);
+      }
+    }
+    if (aliases.size()) {
+      const key = PDFName.of("Names");
+      const dictionary = document.catalog.lookupMaybe(key, PDFDict) ?? document.context.obj({});
+      const destKey = PDFName.of("Dests");
+      if (!dictionary.has(destKey))
+        dictionary.set(destKey, document.context.obj({ Names: aliases }));
+      document.catalog.set(key, dictionary);
+    }
+    // Chromium materializes named targets for links. Drop the one-pixel
+    // reference annotations used to retain otherwise unreferenced names.
+    for (const page of document.getPages()) {
+      const annotations = page.node.Annots();
+      if (!annotations) continue;
+      for (let index = annotations.size() - 1; index >= 0; index--) {
+        const link = annotations.lookupMaybe(index, PDFDict);
+        const target = document.context.lookup(link?.get(PDFName.of("Dest")));
+        const rect = link?.lookupMaybe(PDFName.of("Rect"), PDFArray);
+        if (!(target instanceof PDFName || target instanceof PDFString || target instanceof PDFHexString) ||
+            !rect || !scoped.has(target.decodeText())) continue;
+        const box = rect.asRectangle();
+        if (box.width <= 1 && box.height <= 1) annotations.remove(index);
+      }
+    }
+  }
   // Chromium can repeat the complete heading in a tagged PDF bookmark.
   const headings = new Set(details.headings);
   const repeated = new Map(

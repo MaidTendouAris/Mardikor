@@ -120,3 +120,13 @@ mardikor validate "novel.mdk" --json
 | `3`       | Revision conflict or project write lock |
 
 The CLI and desktop app share a write lock. Run `mardikor unlock "novel.mdk"` after an unexpected exit. The command also recognizes older PID-only locks. It removes a lock only when the record is valid and the local process has exited.
+
+## Markdown extensions and review copies
+
+`mardikor list project.mdk --json` reports the required and optional extension declarations. `mardikor validate project.mdk` checks named footnotes, heading IDs and active references according to those declarations. Project delivery checks resources in both branches of proposed revisions.
+
+`mardikor convert new.mdk source.md` uses the desktop Markdown conversion and declares the nine extensions as optional. `unpack` and `extract` preserve the bytes stored in the package.
+
+`mardikor clean project.mdk markdown/text.md --review suggested` writes clean Markdown to standard output after applying proposed changes. Use `--review original` to keep the original wording. A branch is required when changes are pending. Use `extract` to keep the original review markup.
+
+`mardikor references project.mdk markdown/text.md --json` lists active references in both review branches and footnotes. `mardikor rename-resource project.mdk resources/image/before.png after.png --if-revision REVISION` renames the resource and updates known references in one snapshot.

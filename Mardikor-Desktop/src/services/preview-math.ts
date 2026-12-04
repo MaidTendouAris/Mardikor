@@ -7,9 +7,9 @@ export function usePreviewMath(required: boolean) {
   useEffect(() => {
     if (!required) return;
     let live = true;
-    load ??= import("@vscode/markdown-it-katex")
-      .then((module) => {
-        enablePreviewMath(module.default);
+    load ??= Promise.all([import("@vscode/markdown-it-katex"), import("katex")])
+      .then(([module, katex]) => {
+        enablePreviewMath(module.default, katex.default);
         return true;
       })
       .catch(() => false);

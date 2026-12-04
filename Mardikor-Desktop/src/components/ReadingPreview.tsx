@@ -1,3 +1,5 @@
+import { enhanceDiagrams } from "../services/preview-diagrams";
+import { markdownFeatures } from "../../shared/markdown-features";
 import { useEffect, useId, useMemo, useRef, type CSSProperties } from "react";
 import { t } from "../../shared/i18n";
 import {
@@ -63,7 +65,7 @@ export function ReadingPreview({
   const v2 = settings.v2;
   const fluid = mode === "00" && !v2;
   const comic = mode === "02";
-  const math = usePreviewMath(!v2 && mayContainMath(markdown));
+  const math = usePreviewMath((!v2 || settings?.markdownFeatures?.includes(markdownFeatures.math) === true) && mayContainMath(markdown));
   const position = entry?.position;
   const html = useMemo(
     () =>
@@ -95,6 +97,7 @@ export function ReadingPreview({
     ],
   );
   const markup = useMemo(() => ({ __html: html }), [html]);
+  useEffect(() => content.current ? enhanceDiagrams(content.current) : undefined, [html]);
   const playback = usePreviewPlayback(content, file, path, html);
   const location = useMemo(
     () =>

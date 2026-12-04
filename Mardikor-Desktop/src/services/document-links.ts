@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { t } from "../../shared/i18n";
 import { resolveReference } from "../../shared/references";
 import { desktop } from "./desktop";
 
@@ -7,12 +8,14 @@ export function findPreviewFragment(root: ParentNode, fragment: string) {
   try {
     id = decodeURIComponent(fragment);
   } catch {
-    /* Keep literal fragments. */
+    return undefined;
   }
   return Array.from(root.querySelectorAll<HTMLElement>("[id]")).find(
     (node) =>
       node.id === id ||
       node.dataset.fragment === id ||
+      node.dataset.authorFragment === id ||
+      node.dataset.legacyFragment === id ||
       node.id.endsWith(`-${id}`),
   );
 }
@@ -23,6 +26,32 @@ export function scrollToFragment(root: ParentNode, fragment: string) {
   return !!target;
 }
 
+export function handlePreviewCodeClick(
+  event: MouseEvent<HTMLElement>,
+  onError: (error: string) => void,
+) {
+  const button = (event.target as Element).closest<HTMLButtonElement>("button[data-code-action]");
+  const block = button?.closest<HTMLElement>(".preview-code-block");
+  if (!button || !block) return false;
+  event.preventDefault();
+  if (button.dataset.codeAction === "wrap") {
+    const wrap = block.dataset.wrap !== "true";
+    block.dataset.wrap = String(wrap);
+    button.setAttribute("aria-pressed", String(wrap));
+  } else {
+    const code = block.querySelector("pre > code");
+    if (code) void desktop().edit("copy-text", code.textContent ?? "").then(() => {
+      button.dataset.copied = "true";
+      button.setAttribute("aria-label", t("已复制"));
+      setTimeout(() => {
+        delete button.dataset.copied;
+        button.setAttribute("aria-label", t("复制"));
+      }, 1500);
+    }, (error) => onError(String(error)));
+  }
+  return true;
+}
+
 export function followPreviewLink(
   event: MouseEvent<HTMLElement>,
   source: string,
@@ -30,6 +59,7 @@ export function followPreviewLink(
   openFile: (path: string, fragment?: string) => void,
   onError: (error: string) => void,
 ) {
+  if (handlePreviewCodeClick(event, onError)) return;
   const anchor = (event.target as Element).closest<HTMLAnchorElement>("a");
   if (!anchor) return;
   event.preventDefault();

@@ -1,7 +1,10 @@
 import { t } from "../shared/i18n";
 import { inspectV2Publication, newV2Preset, publicationPresetInfo, resolveV2Publication } from "../shared/publication-v2";
-import { v2HeadingAnchors, headingText } from "../shared/mdk-anchors";
-import { createMdkMarkdownParser } from "../shared/markdown-parser";
+import { allMarkdownFeatures, type ReviewChoice } from "../shared/markdown-features";
+import { cleanMarkdown } from "../shared/markdown-review";
+import type { MarkdownExtensionEnv } from "../shared/markdown-extensions";
+import { explicitHeadingId, v2HeadingAnchors, headingText } from "../shared/mdk-anchors";
+import { createMdkMarkdownParser, taskCheckboxToken } from "../shared/markdown-parser";
 import { entryDisplayName } from "../shared/mdk";
 import { applyV2Typography, imageStyleMarkup } from "../shared/v2-typography";
 import fs from "node:fs";
@@ -74,6 +77,7 @@ export interface PublicationRuntime {
     file: string,
     format: PublicationFormat,
     presetId?: string,
+    reviewChoice?: ReviewChoice,
   ) => Promise<PreparedPublication>;
   outputRevision: (file: string) => string | null;
   engine: string;
@@ -112,12 +116,13 @@ export interface PublicationChapter {
   hasMath: boolean;
   title: string;
   anchors: Map<string, string>;
-  headings: { id: string; title: string; level: number }[];
+  headings: { id: string; title: string; level: number; authorId?: string }[];
 }
 export interface PreparedPublication {
   format: PublicationFormat;
   snapshot: Pick<Snapshot, "project">;
   renderedHtml?: string;
+  diagrams: { chapter: number; marker: string; path: string; line: number; source: string }[];
   configuration: PublicationConfiguration;
   chapters: PublicationChapter[];
   assets: Map<string, { source: string; data: Buffer; mediaType: string }>;
@@ -362,12 +367,13 @@ export function preparePublication(
   presetId?: string,
   input = publicationSource(file, format, runtime, presetId),
   systemFont?: SystemFontData,
+  reviewChoice?: ReviewChoice,
 ): PreparedPublication {
   const { source, preset, resolved } = input;
   const { project } = source;
   const v2 = !!source.presets;
   const issues = v2
-    ? project.issues.filter(({ scope }) => scope === "core")
+    ? project.issues.filter(({ scope, code, path }) => scope === "core" || (path === "mdk.toml" && code === "mdk.capability.unsupported"))
     : [...project.issues];
   const issue = (
     code: string,
@@ -635,23 +641,38 @@ export function preparePublication(
     }
   };
   const chapters: PublicationChapter[] = [];
+  const diagrams: PreparedPublication["diagrams"] = [];
+  const standalone = isMarkdownFile(file);
+  const markdownFeatures = v2 ? [...(project.features?.required ?? []), ...(project.features?.optional ?? [])] : standalone ? allMarkdownFeatures : [];
   const tokensByChapter: Token[][] = [];
   const problemsByChapter: Map<Token, ValidationIssue[]>[] = [];
   const renderedText: string[] = [];
   const parser = v2
     ? createMdkMarkdownParser()
-    : createMarkdownParser(project.settings.preview.render_containers);
+    : createMarkdownParser(project.settings.preview.render_containers, true, standalone);
   const mathPlugin = math as typeof math | { default: typeof math };
   if (!v2)
     parser.use(
       typeof mathPlugin === "function" ? mathPlugin : mathPlugin.default,
     );
+  parser.renderer.rules[taskCheckboxToken] = (tokens, index) => {
+    const checked = tokens[index].meta.checked;
+    return `<span class="task-marker" role="img" aria-label="${escapeXml(t(checked ? "已完成任务" : "未完成任务"))}">${checked ? "[x]" : "[ ]"}</span> `;
+  };
   const formulaTokens = ["math_inline", "math_inline_block", "math_block"];
   const formulas = new WeakMap<Token, string>();
   for (const type of formulaTokens)
     parser.renderer.rules[type] = (tokens, index) =>
       formulas.get(tokens[index]) ?? "";
+  parser.renderer.rules.mdk_mermaid = (tokens, index) => tokens[index].meta.publicationMarker;
   let formulaCount = 0;
+  parser.renderer.rules.mdk_publication_anchor = (tokens, index) => {
+    const { id, heading, file } = tokens[index].meta;
+    const alias = `<span id="${escapeXml(id)}" class="heading-alias"></span>`;
+    if (format !== "pdf") return alias;
+    const chapter = "chapter-" + String(file + 1).padStart(4, "0") + ".xhtml";
+    return alias + `<a class="pdf-destination-ref" aria-hidden="true" tabindex="-1" href="${chapter}#${escapeXml(heading)}"></a>`;
+  };
   parser.options.xhtmlOut = true;
   parser.validateLink = () => true;
   if (v2) parser.normalizeLink = (url) => url;
@@ -670,8 +691,23 @@ export function preparePublication(
   );
   const numbered =
     !v2 && project.mode === "01" && configuration.book.chapter_numbering;
+  const duplicatedPaths = new Set<string>();
+  const occurrences = new Set<string>();
+  for (const { path } of source.units) {
+    if (occurrences.has(path)) duplicatedPaths.add(path);
+    occurrences.add(path);
+  }
+  const seenPaths = new Set<string>();
   source.units.forEach((unit, index) => {
-    const markdown = unit.markdown ?? "";
+    const repeated = seenPaths.has(unit.path);
+    seenPaths.add(unit.path);
+    const original = unit.markdown ?? "";
+    let markdown = original;
+    try {
+      markdown = cleanMarkdown(original, markdownFeatures, reviewChoice);
+    } catch (error) {
+      issue("E_PUBLICATION_REVIEW", String(error), unit.path);
+    }
     const tokenProblems = new Map<Token, ValidationIssue[]>();
     problemsByChapter.push(tokenProblems);
     if (unit.markdown === null)
@@ -696,14 +732,23 @@ export function preparePublication(
           "warning",
         );
     }
-    const tokens = parser.parse(markdown, {}),
+    const env: MarkdownExtensionEnv = { markdownFeatures: v2 ? markdownFeatures : undefined, docId: "unit-" + (index + 1) };
+    const tokens = parser.parse(markdown, env),
       anchors = new Map<string, string>(),
       headings: PublicationChapter["headings"] = [];
+    for (const diagnostic of env.extensionIssues ?? [])
+      issue(diagnostic.code, `${diagnostic.line}: ${diagnostic.message}`, unit.path, diagnostic.warning ? "warning" : "error");
     let hasMath = false;
-    let formulaError = false;
     walk(tokens, (token) => {
       if (format === "pdf" && token.type === "table_open" && token.map)
         token.attrSet("data-source-line", String(token.map[0] + 1));
+      if (token.type === "mdk_mermaid") {
+        const marker = `<!--mdk-static-diagram-${index}-${diagrams.length}-->`;
+        token.meta = { publicationMarker: marker };
+        diagrams.push({ chapter: index, marker, path: unit.path, line: (token.map?.[0] ?? 0) + 1, source: token.content });
+      }
+      if (token.type === "mdk_alert_open") renderedText.push(token.meta.kind);
+      if (token.type === "mdk_note_backlinks") renderedText.push("↩1234567890");
       if (formulaTokens.includes(token.type)) {
         hasMath = true;
         try {
@@ -741,16 +786,14 @@ export function preparePublication(
             inline ? markup : `<p class="katex-block">${markup}</p>\n`,
           );
         } catch (error) {
-          if (!formulaError) {
-            issue("E_MATH", t("公式无法排版：") + String(error), unit.path);
-            tokenProblems.set(token, [issues[issues.length - 1]]);
-          }
-          formulaError = true;
+          issue("E_MATH", t("公式无法排版：") + token.content + " · " + String(error), unit.path);
+          tokenProblems.set(token, [issues[issues.length - 1]]);
         }
       }
       if (["text", "code_inline", "code_block", "fence"].includes(token.type))
         renderedText.push(token.content);
       if (token.type === "footnote_anchor") renderedText.push("[]:^");
+      if (token.type === taskCheckboxToken) renderedText.push("[x]");
       if (token.type === "mdk_container_open") {
         const kind = token.attrGet("class");
         renderedText.push(
@@ -762,7 +805,7 @@ export function preparePublication(
         );
       }
     });
-    const fragments = v2 ? v2HeadingAnchors(tokens) : undefined;
+    const fragments = v2 || standalone ? v2HeadingAnchors(tokens) : undefined;
     if (v2) applyV2Typography(tokens, project.settings, true);
     const slugs = new Map<string, number>(),
       numberHeading = chapterHeadingNumberer(
@@ -774,7 +817,10 @@ export function preparePublication(
       const token = tokens[i],
         inline = tokens[i + 1],
         level = Number(token.tag.slice(1)),
-        id = fragments?.get(i) ?? "heading-" + (headings.length + 1);
+        fragment = fragments?.get(i) ?? "heading-" + (headings.length + 1),
+        authorId = explicitHeadingId(token),
+        automaticId = format === "epub" && duplicatedPaths.has(unit.path) ? `unit-${index + 1}-${fragment}` : fragment,
+        id = authorId && format === "epub" && repeated ? `unit-${index + 1}-${authorId}` : authorId ?? automaticId;
       const title = v2
         ? headingText(inline.children ?? [])
         : parser.renderer.renderInlineAsText(
@@ -789,14 +835,20 @@ export function preparePublication(
         anchors.set(base + (count ? "-" + count : ""), id);
         anchors.set("mdk-heading-" + (headings.length + 1), id);
       }
-      anchors.set(id, id);
+      anchors.set(fragment, automaticId);
+      if (authorId) {
+        anchors.set(authorId, id);
+        const alias = new Token("mdk_publication_anchor", "", 0);
+        alias.meta = { id: automaticId, heading: id, file: index };
+        inline.children?.unshift(alias);
+      }
       token.attrSet("id", id);
       const prefix = numbered ? numberHeading(level) + " " : "";
       if (prefix)
         inline.children?.unshift(
           Object.assign(new Token("text", "", 0), { content: prefix }),
         );
-      headings.push({ id, title: prefix + title, level });
+      headings.push({ id, title: prefix + title, level, authorId });
     }
     const firstTitle = headings[0]?.level === 1 ? headings[0].title : "";
     chapters.push({
@@ -918,13 +970,9 @@ export function preparePublication(
   let renderIndex = 0;
   chapters.forEach((chapter, index) => {
     renderIndex = index;
-    chapter.html = parser.renderer
-      .render(tokensByChapter[index], parser.options, {})
-      .replace(
-        /<input\b([^>]*)\/?\s*>/g,
-        (_match, attributes: string) =>
-          `<span class="task-marker">${attributes.includes("checked=") ? "[x]" : "[ ]"}</span>`,
-      );
+    chapter.html = parser.renderer.render(
+      tokensByChapter[index], parser.options, { docId: "unit-" + (index + 1) },
+    );
     locateMarkdownIssues(chapter.unit.path, chapter.unit.markdown ?? "", tokensByChapter[index], problemsByChapter[index], parser.normalizeLink);
   });
   const coverFile =
@@ -1095,6 +1143,7 @@ export function preparePublication(
   const fingerprint = sha256(
     JSON.stringify({
       revision: project.revision,
+      reviewChoice,
       configuration: v2
         ? {
             ...configuration,
@@ -1115,6 +1164,7 @@ export function preparePublication(
     snapshot: { project },
     configuration,
     chapters,
+    diagrams,
     assets,
     font,
     fontType,
@@ -1135,10 +1185,11 @@ export async function planPublication(
   format: PublicationFormat,
   runtime: PublicationRuntime,
   presetId?: string,
+  reviewChoice?: ReviewChoice,
 ): Promise<PublicationPlan> {
   runtime.progress?.("prepare");
-  const prepared = await (runtime.prepare?.(file, format, presetId) ??
-    preparePublication(file, format, runtime, presetId));
+  const prepared = await (runtime.prepare?.(file, format, presetId, reviewChoice) ??
+    preparePublication(file, format, runtime, presetId, undefined, undefined, reviewChoice));
   if (!prepared.issues.some((i) => i.severity === "error")) {
     try {
       runtime.progress?.("validate-layout");
@@ -1179,10 +1230,11 @@ async function generatePublication(
   fingerprint: string,
   runtime: PublicationRuntime,
   presetId?: string,
+  reviewChoice?: ReviewChoice,
 ) {
   runtime.progress?.("prepare");
-  const prepared = await (runtime.prepare?.(file, format, presetId) ??
-    preparePublication(file, format, runtime, presetId));
+  const prepared = await (runtime.prepare?.(file, format, presetId, reviewChoice) ??
+    preparePublication(file, format, runtime, presetId, undefined, undefined, reviewChoice));
   if (prepared.fingerprint !== fingerprint)
     throw new Error(t("工程、资源或配置在预检后已变化，请重新严格校验。"));
   if (prepared.issues.some((i) => i.severity === "error"))
@@ -1209,9 +1261,10 @@ export async function previewPdf(
   fingerprint: string,
   runtime: PublicationRuntime,
   presetId?: string,
+  reviewChoice?: ReviewChoice,
 ) {
   const result = await generatePublication(
-    file, "pdf", fingerprint, runtime, presetId,
+    file, "pdf", fingerprint, runtime, presetId, reviewChoice,
   );
   if ((await publicationRevision(file)) !== result.revision)
     throw new Error(t("生成期间源工程已改变，请重新预览。"));
@@ -1225,6 +1278,7 @@ export async function exportPublication(
   fingerprint: string,
   runtime: PublicationRuntime,
   presetId?: string,
+  reviewChoice?: ReviewChoice,
 ): Promise<PublicationResult> {
   if (
     path.extname(output).toLowerCase() !== "." + format ||
@@ -1235,7 +1289,7 @@ export async function exportPublication(
   if ((await publicationRevision(output, true)) !== previous)
     throw new Error(t("输出路径在确认后发生变化，请重新选择文件，未覆盖。"));
   const result = await generatePublication(
-    file, format, fingerprint, runtime, presetId,
+    file, format, fingerprint, runtime, presetId, reviewChoice,
   );
   runtime.progress?.("write");
   const temporary = output + "." + randomUUID() + ".tmp";

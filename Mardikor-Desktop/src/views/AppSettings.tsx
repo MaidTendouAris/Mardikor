@@ -13,6 +13,8 @@ import cliGuide from "../../../docs/CLI.md?raw";
 import cliGuideEnglish from "../../../docs/CLI.en.md?raw";
 import {
   defaultPageLength,
+  defaultResumePromptSeconds,
+  maxResumePromptSeconds,
   minPageLength,
   maxPageLength,
   type Preferences,
@@ -188,6 +190,26 @@ export function AppSettings({
             <option value="source">{t("源码")}</option>
             <option value="write">{t("编辑")}</option>
           </Select>
+        </label>
+        <label className="setting-row">
+          <span>
+            <strong>{t("恢复位置提示时长")}</strong>
+            <small>{t("单位为秒，设为 0 时常驻。也可以在提示上手动关闭。")}</small>
+          </span>
+          <input
+            className="short-input"
+            type="number"
+            min={0}
+            aria-label={t("恢复位置提示时长")}
+            max={maxResumePromptSeconds}
+            step={1}
+            value={draft.resumePromptSeconds ?? defaultResumePromptSeconds}
+            onChange={(event) => {
+              const seconds = event.currentTarget.valueAsNumber;
+              if (Number.isInteger(seconds))
+                setDraft({ ...draft, resumePromptSeconds: Math.min(maxResumePromptSeconds, Math.max(0, seconds)) });
+            }}
+          />
         </label>
         <div className="setting-row">
           <span>

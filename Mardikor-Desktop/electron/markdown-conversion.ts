@@ -2,11 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { t } from "../shared/i18n";
 import { containsControl, displayArchivePath } from "../shared/schema";
+import { inspectMarkdownExtensions } from "../shared/markdown-review";
+import { allMarkdownFeatures } from "../shared/markdown-features";
 import { createMdkMarkdownParser } from "../shared/markdown-parser";
 import {
   headingText,
   legacyHeadingAnchor,
-  v2HeadingAnchors,
+  explicitHeadingId, v2HeadingAnchors,
 } from "../shared/mdk-anchors";
 import { MAX_ENTRIES, MAX_FILE, MAX_TOTAL } from "./archive";
 import { decodeMarkdownSource } from "./markdown-file";
@@ -18,7 +20,7 @@ const reportPath = "markdown/conversion-report.md";
 const markdownExtension = /\.(?:md|markdown)$/i;
 const windows = process.platform === "win32";
 const drive = /^[a-z]:[\\/]/i;
-const headings = createMdkMarkdownParser(false);
+const headings = createMdkMarkdownParser(false, allMarkdownFeatures);
 headings.validateLink = () => true;
 
 type Document = {
@@ -142,6 +144,10 @@ function anchorFor(document: Document, fragment: string) {
         legacy(headingText(tokens[index + 1]?.children ?? [])),
         anchor,
       );
+    for (const [index] of anchors) {
+      const id = explicitHeadingId(tokens[index]);
+      if (id) aliases.set(id, id);
+    }
     let number = 0;
     for (const anchor of anchors.values()) {
       aliases.set("mdk-heading-" + ++number, anchor);
@@ -251,6 +257,10 @@ export function convertMarkdownToMdk(source: string, output: string) {
 
   load(source);
   for (const document of documents) {
+    const { protectedSpans, issues } = inspectMarkdownExtensions(document.content);
+    for (const problem of issues) messages.add(`- ${code(relative(document.source))} · ${problem.line} · ${problem.message}`);
+    if (/(?:^|\n) {0,3}:{3,}[\t ]*(?:note|tip|warning)\b/.test(document.content))
+      messages.add(`- ${code(relative(document.source))} · 保留旧提示容器原文，MDK v2 使用 GitHub 提示块。`);
     document.content = rewriteConversionLinks(
       document.content,
       (url, media) => {
@@ -316,6 +326,7 @@ export function convertMarkdownToMdk(source: string, output: string) {
               : hrefBetween(document.path, target.path)) + anchor,
         };
       },
+      protectedSpans,
     );
   }
 
@@ -342,5 +353,6 @@ export function convertMarkdownToMdk(source: string, output: string) {
     output,
     [{ path: reportPath, title, content: report }, ...documents],
     resources,
+    allMarkdownFeatures,
   );
 }

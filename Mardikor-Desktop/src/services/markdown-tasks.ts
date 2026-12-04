@@ -1,3 +1,4 @@
+import { markdownFeatures } from "../../shared/markdown-features";
 import { appLocale, t } from "../../shared/i18n";
 import { useEffect, useState } from "react";
 import { markdownHeadings, type MarkdownHeading } from "../../shared/markdown";
@@ -5,8 +6,9 @@ import { previewTextLimit } from "./document-size";
 import { mayContainMath, type renderPreview } from "./preview";
 
 export type MarkdownTask =
-  | { kind: "headings"; text: string; v2?: boolean }
-  | { kind: "pages"; text: string; length: number; v2?: boolean }
+  | { kind: "extensions"; text: string }
+  | { kind: "headings"; text: string; v2?: boolean; features?: readonly string[]; standalone?: boolean }
+  | { kind: "pages"; text: string; length: number; v2?: boolean; features?: readonly string[]; standalone?: boolean }
   | { kind: "preview"; args: Parameters<typeof renderPreview> };
 
 const idlePreviewWorkers = {
@@ -24,7 +26,7 @@ export function markdownTask<T>(
   let worker: Worker | undefined;
   const math =
     task.kind === "preview" &&
-    !task.args[1]?.v2 &&
+    (!task.args[1]?.v2 || task.args[1].markdownFeatures?.includes(markdownFeatures.math)) &&
     mayContainMath(task.args[0]);
   // Nearby preview pages share parsers. Longer document-wide work can still
   // be stopped immediately and releases its worker on completion.
@@ -90,7 +92,7 @@ export function markdownTask<T>(
 }
 
 const empty: MarkdownHeading[] = [];
-export function useMarkdownHeadings(path: string, text: string, v2 = false) {
+export function useMarkdownHeadings(path: string, text: string, v2 = false, features?: readonly string[], standalone = false) {
   const [value, setValue] = useState<{
     path: string;
     text: string;
@@ -103,7 +105,7 @@ export function useMarkdownHeadings(path: string, text: string, v2 = false) {
         path,
         text,
         v2,
-        headings: text ? markdownHeadings(text, v2) : empty,
+        headings: text ? markdownHeadings(text, v2, features, standalone) : empty,
       });
       return;
     }
@@ -114,7 +116,7 @@ export function useMarkdownHeadings(path: string, text: string, v2 = false) {
     let cancel: (() => void) | undefined;
     const timeout = setTimeout(() => {
       cancel = markdownTask<MarkdownHeading[]>(
-        { kind: "headings", text, v2 },
+        { kind: "headings", text, v2, features, standalone },
         (headings) => setValue({ path, text, v2, headings }),
       );
     }, 180);
@@ -122,7 +124,7 @@ export function useMarkdownHeadings(path: string, text: string, v2 = false) {
       clearTimeout(timeout);
       cancel?.();
     };
-  }, [path, text, v2]);
+  }, [path, text, v2, features, standalone]);
   return {
     headings: value?.path === path && value.v2 === v2 ? value.headings : empty,
     fresh:

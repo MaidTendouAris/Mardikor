@@ -27,12 +27,19 @@ import {
   type SaveSnapshot,
 } from "../shared/mdk";
 
+import { convertMarkdownToMdk } from "../electron/markdown-conversion";
+import { cleanMarkdown } from "../shared/markdown-review";
+
 const limits =
   "普通 MDK 使用 STORE／ZIP64。文本输入限 64 MiB；附件导入与提取按磁盘空间和操作配额流式处理。";
 const usage = `用法：mardikor <命令> <工程.mdk> [参数] [选项]
 
   new <工程> [--mode default|book|comic]
   list <工程>
+  convert <输出工程.mdk> <源文件.md>
+  clean <工程> <包内文稿路径> [--review suggested|original]
+  references <工程> <包内文稿路径>
+  rename-resource <工程> <包内资源路径> <新名称> --if-revision <修订号>
   pack <输出工程> <解包目录>
   unpack <工程> <输出目录>
   extract <工程> <包内文件路径> <输出文件> [--allow-plaintext]
@@ -87,6 +94,10 @@ const commands: Record<
   },
   new: { args: 0, options: ["mode"] },
   list: { args: 0 },
+  convert: { args: 1 },
+  clean: { args: 1, options: ["review", "allow-plaintext"] },
+  references: { args: 1 },
+  "rename-resource": { args: 2, revision: true },
   pack: { args: 1 },
   unpack: { args: 1, options: ["allow-plaintext"] },
   extract: { args: 2, options: ["allow-plaintext"] },
@@ -153,6 +164,7 @@ function projectView(project: MdkProject) {
     documents: project.contents.documents,
     nodes: project.contents.nodes,
     metadata: project.metadata,
+    features: project.features,
     mode,
     mode_name: mode,
     readonly: project.readonly,
@@ -402,6 +414,7 @@ async function run(args: string[]) {
           "allow-plaintext": { type: "boolean" },
           "allow-overlap": { type: "boolean" },
           compression: { type: "string" },
+          review: { type: "string" },
           remove: { type: "boolean" },
           recovery: { type: "boolean" },
         },
@@ -464,7 +477,7 @@ async function run(args: string[]) {
         !(
           option === "access-passphrase-file" &&
           !expectsMdke &&
-          !["new", "pack", "watch", "unlock"].includes(command)
+          !["new", "pack", "convert", "watch", "unlock"].includes(command)
         ) &&
         !(option === "if-revision" && spec.revision) &&
         !spec.options?.includes(option)
@@ -587,7 +600,7 @@ async function run(args: string[]) {
       throw new UsageError(
         "受保护工程请使用 write 或桌面应用编辑，外部编辑器需要明文暂存文件。",
       );
-    if ((command === "unpack" || command === "extract") && access && !values["allow-plaintext"])
+    if ((command === "unpack" || command === "extract" || command === "clean") && access && !values["allow-plaintext"])
       throw new UsageError(
         "解包受保护工程会写出明文。请明确指定 --allow-plaintext。",
       );
@@ -624,6 +637,28 @@ async function run(args: string[]) {
                 ),
               );
           }
+          break;
+        }
+        case "references":
+          output(mdk.readMdkMarkdownReferences(file, first));
+          break;
+        case "rename-resource":
+          output(projectView(mdk.renameMdkResource(file, first, second, revision)));
+          break;
+        case "convert":
+          convertMarkdownToMdk(first, file);
+          output(projectView(mdk.openMdkProject(file)));
+          break;
+        case "clean": {
+          const choice = values.review;
+          if (choice !== undefined && choice !== "suggested" && choice !== "original") throw new UsageError("--review 必须是 suggested 或 original。");
+          if (!first.startsWith("markdown/") || !first.endsWith(".md")) throw new UsageError("请指定工程内的 Markdown 文稿路径。");
+          const project = mdk.openMdkProject(file);
+          if (project.readonly) throw new Error("工程含未支持的必需能力。");
+          const result = cleanMarkdown(mdk.readMdkTextFile(file, first).content, project.settings.markdownFeatures ?? [], choice);
+          mdk.validateCleanMdkManuscript(file, first, result);
+          if (json) output({ path: first, content: result });
+          else process.stdout.write(result);
           break;
         }
         case "pack":

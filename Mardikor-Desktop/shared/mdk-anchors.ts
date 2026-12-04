@@ -10,7 +10,9 @@ export function normalizeUnicode151(text: string) {
 export function headingText(tokens: Token[]): string {
   return tokens
     .map((token) => {
-      if (["text", "code_inline", "html_inline"].includes(token.type))
+      if (token.type === "mdk_review" && ["deletion", "comment"].includes(token.meta.kind)) return "";
+      if (token.type === "mdk_review" || token.type === "mdk_mark") return headingText(token.children ?? []);
+      if (["text", "code_inline", "html_inline", "math_inline", "mdk_review_invalid"].includes(token.type))
         return token.content;
       if (token.type === "image") return headingText(token.children ?? []);
       return ["softbreak", "hardbreak"].includes(token.type) ? " " : "";
@@ -33,6 +35,10 @@ export function legacyHeadingAnchor() {
     fragments.add(fragment);
     return fragment;
   };
+}
+
+export function explicitHeadingId(token: Token | undefined): string | undefined {
+  return token?.meta?.authorId;
 }
 
 export function v2HeadingAnchors(tokens: Token[]) {

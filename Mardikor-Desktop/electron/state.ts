@@ -4,7 +4,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { serialize, deserialize } from "node:v8";
 import { openRecovery, sealRecovery, type EnvelopeKey } from "./envelope";
 import type { SaveSnapshot } from "../shared/mdk";
-import type { Preferences, RecentProject } from "../shared/desktop";
+import { defaultResumePromptSeconds, maxResumePromptSeconds, type Preferences, type RecentProject } from "../shared/desktop";
 import { isDocumentPosition, type DocumentPosition } from "../shared/document-position";
 import {
   appThemes,
@@ -29,6 +29,7 @@ const defaults: Preferences = {
   autosaveInterval: 30,
   directorySyncThreshold: 200,
   externalOpenView: "preview",
+  resumePromptSeconds: defaultResumePromptSeconds,
   autoCheckUpdates: true,
   followOutline: true,
   appTheme: "light",
@@ -40,6 +41,9 @@ const defaults: Preferences = {
 // A single 64 MiB Markdown entry can take twice its UTF-8 size in a
 // serialized UTF-16 draft. Leave room for the surrounding snapshot metadata.
 const recoveryLimit = 129 * 1024 * 1024;
+function validResumePromptSeconds(value: number | undefined) {
+  return value !== undefined && Number.isInteger(value) && value >= 0 && value <= maxResumePromptSeconds;
+}
 function validPageLength(value: number | undefined) {
   return (
     value !== undefined &&
@@ -109,6 +113,8 @@ export class AppState {
         this.value.preferences.autoCheckUpdates = true;
       if (typeof this.value.preferences.followOutline !== "boolean")
         this.value.preferences.followOutline = true;
+      if (!validResumePromptSeconds(this.value.preferences.resumePromptSeconds))
+        this.value.preferences.resumePromptSeconds = defaultResumePromptSeconds;
       if (!validPageLength(this.value.preferences.pageLength))
         this.value.preferences.pageLength = defaultPageLength;
       if (typeof this.value.preferences.showPageMarkers !== "boolean")
@@ -311,6 +317,7 @@ export class AppState {
         value.autosaveInterval > 3600 ||
         !Number.isInteger(value.directorySyncThreshold) ||
         value.directorySyncThreshold < 1 ||
+        (value.resumePromptSeconds !== undefined && !validResumePromptSeconds(value.resumePromptSeconds)) ||
         (value.externalOpenView !== undefined &&
           !["preview", "source", "write"].includes(value.externalOpenView)) ||
         (value.autoCheckUpdates !== undefined &&

@@ -1,8 +1,46 @@
+import { installMarkdownExtensions } from "./markdown-extensions";
+import { allMarkdownFeatures, markdownFeatures } from "./markdown-features";
 import { t } from "./i18n";
 import MarkdownIt from "markdown-it";
-import taskLists from "markdown-it-task-lists";
 import footnote from "markdown-it-footnote";
 import type { RuleBlock } from "markdown-it/lib/parser_block.mjs";
+
+export const taskCheckboxToken = "mdk_task_checkbox";
+function taskLists(parser: MarkdownIt) {
+  const checks = new WeakMap<object, boolean>();
+  parser.core.ruler.before("inline", "mdk_task_lists", ({ tokens }) => {
+    const lists = new Map<number, (typeof tokens)[number]>();
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.type === "bullet_list_open" || token.type === "ordered_list_open")
+        lists.set(token.level, token);
+      if (token.type !== "inline" || tokens[i - 1]?.type !== "paragraph_open" ||
+          tokens[i - 2]?.type !== "list_item_open") continue;
+      const marker = /^\[([ xX])\][\t \n]+/.exec(token.content);
+      if (!marker) continue;
+      checks.set(token, marker[1] !== " ");
+      token.content = token.content.slice(marker[0].length);
+      const item = tokens[i - 2];
+      item.attrJoin("class", "task-list-item");
+      lists.get(item.level - 1)?.attrSet("class", "contains-task-list");
+    }
+  });
+  parser.core.ruler.after("inline", "mdk_task_markers", ({ tokens, Token }) => {
+    for (const token of tokens) {
+      const checked = checks.get(token);
+      if (checked === undefined || !token.children) continue;
+      const checkbox = new Token(taskCheckboxToken, "input", 0);
+      checkbox.meta = { checked };
+      token.children.unshift(checkbox);
+    }
+  });
+  parser.renderer.rules[taskCheckboxToken] = (tokens, index, options) => {
+    const name = t(tokens[index].meta.checked ? "已完成任务" : "未完成任务");
+    const checked = tokens[index].meta.checked ? ' checked="checked"' : "";
+    return '<input class="task-list-item-checkbox" type="checkbox" disabled="disabled"' +
+      checked + ' aria-label="' + parser.utils.escapeHtml(name) + '"' + (options.xhtmlOut ? " />" : ">") + " ";
+  };
+}
 
 export const mdkContainerOpening = /^(:{3,})[\t ]*(note|warning|tip)[\t ]*$/;
 
@@ -109,7 +147,7 @@ function ignoreInitialBom(parser: MarkdownIt) {
       state.src = state.src.slice(1);
   });
 }
-export function createMarkdownParser(containers = true, taskCheckboxes = true) {
+export function createMarkdownParser(containers = true, taskCheckboxes = true, standalone = false) {
   const parser = new MarkdownIt("commonmark", {
     html: false,
     linkify: false,
@@ -149,10 +187,11 @@ export function createMarkdownParser(containers = true, taskCheckboxes = true) {
     parser.block.ruler.before("fence", "mdk_container", containerRule, {
       alt: ["paragraph", "reference", "blockquote", "list"],
     });
+  if (standalone) installMarkdownExtensions(parser, allMarkdownFeatures.filter((token) => token !== markdownFeatures.math), true);
   return parser;
 }
 
-export function createMdkMarkdownParser(taskCheckboxes = true) {
+export function createMdkMarkdownParser(taskCheckboxes = true, features: readonly string[] = []) {
   const parser = new MarkdownIt("commonmark", {
     html: true,
     linkify: false,
@@ -178,6 +217,7 @@ export function createMdkMarkdownParser(taskCheckboxes = true) {
         : html;
     };
   }
+  installMarkdownExtensions(parser, features);
   if (taskCheckboxes) parser.use(taskLists);
   return parser;
 }

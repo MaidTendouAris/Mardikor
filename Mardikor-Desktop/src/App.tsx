@@ -34,6 +34,7 @@ import type { Preferences, RecentProject } from "../shared/desktop";
 import type { MdkProject } from "../shared/mdk";
 import type { ArchiveProgress } from "../shared/archive-operation";
 import { isMarkdownFile } from "../shared/workspace";
+import { standaloneMediaKind } from "../shared/media-viewer";
 import {
   defaultReadingPreferences,
   type ReadingChange,
@@ -271,8 +272,10 @@ export default function App() {
     [run],
   );
   async function chooseProject() {
-    const file = await desktop().dialog("open-project");
-    if (file) await activate(file);
+    const file = await desktop().dialog("open-file");
+    if (!file) return;
+    if (standaloneMediaKind(file)) await desktop().openLocalMedia(file);
+    else await activate(file);
   }
   async function envelopeAction(file: string, action: EnvelopeAction) {
     setProcessingEnvelope(true);

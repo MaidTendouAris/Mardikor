@@ -153,6 +153,34 @@ export const visualShortcuts = [
 ] as const;
 export type VisualShortcut = (typeof visualShortcuts)[number];
 
+function extensionTool<const Id extends string>(id: Id, label: Parameters<typeof t>[0]) {
+  return {
+    id,
+    get label() {
+      return t(label);
+    },
+    key: null,
+  };
+}
+
+export const extensionShortcuts = [
+  extensionTool("extensions-manage", "查看和启用扩展"),
+  extensionTool("extensions-review", "审阅意见与修订"),
+  extensionTool("extension-comment", "审阅批注"),
+  extensionTool("extension-footnote", "具名脚注"),
+  extensionTool("extension-alert", "GitHub 提示块"),
+  extensionTool("extension-math", "TeX 公式"),
+  extensionTool("extension-autolink", "GFM 自动链接"),
+  extensionTool("extension-mermaid", "Mermaid 图表"),
+  extensionTool("extension-heading-id", "显式标题 ID"),
+  extensionTool("extension-definition", "术语定义列表"),
+  extensionTool("extension-highlight", "高亮正文"),
+  extensionTool("extension-review-copy", "保存审阅稿"),
+  extensionTool("extension-clean-copy", "导出干净 Markdown"),
+] as const;
+export type ExtensionShortcut = (typeof extensionShortcuts)[number];
+export type ExtensionShortcutId = ExtensionShortcut["id"];
+
 export const shortcuts = [
   {
     id: "save",
@@ -183,6 +211,7 @@ export const shortcuts = [
     key: "Ctrl+Shift+2",
   },
   ...visualShortcuts,
+  ...extensionShortcuts,
 ] as const;
 
 export type ShortcutOverrides = Partial<
@@ -206,6 +235,12 @@ export const browserFormatKeys = new Set([
   "Ctrl+K",
   "Ctrl+Shift+K",
 ]);
+
+export function isExtensionShortcut(
+  action: (typeof shortcuts)[number],
+): action is ExtensionShortcut {
+  return extensionShortcuts.some(({ id }) => id === action.id);
+}
 
 export function isVisualShortcut(
   action: (typeof shortcuts)[number],

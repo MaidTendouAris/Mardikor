@@ -1,5 +1,6 @@
 import { t } from "../../shared/i18n";
-import type { AnyExtension, Editor, JSONContent, MarkdownParseResult } from "@tiptap/core";
+import { headingIdSuffix } from "../../shared/markdown-extensions";
+import type { AnyExtension, Editor, JSONContent, MarkdownParseResult, Node as TiptapNode } from "@tiptap/core";
 import type { InsertionDraft } from "../../shared/resources";
 import StarterKit from "@tiptap/starter-kit";
 import { BulletList, OrderedList } from "@tiptap/extension-list";
@@ -30,14 +31,56 @@ function editorContextKeys(keys: ReturnType<NonNullable<AnyExtension["config"]["
   return Object.fromEntries(Object.entries(keys ?? {}).filter(([key]) => !key.startsWith("Mod-")));
 }
 
-const workspaceFormatExtensions = new Set(["bold", "italic", "strike", "code", "heading", "blockquote"]);
-const WorkspaceStarterKit = StarterKit.extend({
+const workspaceFormatExtensions = new Set(["bold", "italic", "strike", "code", "blockquote"]);
+const workspaceStarterKit = (headingIds?: () => boolean) => StarterKit.extend({
   addExtensions() {
-    return (this.parent?.() ?? []).map((extension) =>
-      workspaceFormatExtensions.has(extension.name)
-        ? extension.extend({ addKeyboardShortcuts() { return editorContextKeys(this.parent?.()); } })
-        : extension,
-    );
+    return (this.parent?.() ?? []).map((extension) => {
+      if (extension.name === "paragraph")
+        return extension.extend({
+          parseMarkdown(token, helpers) {
+            const children = token.tokens ?? [];
+            // StarterKit unwraps a lone image for the block Image extension.
+            // Our images are inline, including when they fill a paragraph.
+            if (children.length === 1 && children[0].type === "image")
+              return helpers.createNode("paragraph", undefined, helpers.parseInline(children));
+            return this.parent?.(token, helpers) ?? [];
+          },
+        });
+      if (extension.name === "heading") return (extension as TiptapNode).extend({
+        addAttributes() {
+          return {
+            ...this.parent?.(),
+            authorId: {
+              default: null,
+              parseHTML: (node: HTMLElement) => node.getAttribute("data-author-fragment"),
+              renderHTML: ({ authorId }) => authorId ? { "data-author-fragment": authorId } : {},
+            },
+          };
+        },
+        addKeyboardShortcuts() {
+          return editorContextKeys(this.parent?.());
+        },
+        parseMarkdown(token, helpers) {
+          const source = token.text ?? "";
+          const match = headingIds?.() && headingIdSuffix.exec(source);
+          if (match && match[1] === match[1].normalize("NFC") && !match[1].startsWith("h-"))
+            return helpers.createNode("heading", { level: token.depth || 1, authorId: match[1] },
+              helpers.parseInline(helpers.tokenizeInline!(source.slice(0, match.index))));
+          return this.parent?.(token, helpers) ?? [];
+        },
+        renderMarkdown(node, helpers, context) {
+          const title = this.parent?.(node, helpers, context) ?? "";
+          return node.attrs?.authorId ? title + " {#" + node.attrs.authorId + "}" : title;
+        },
+      });
+      if (workspaceFormatExtensions.has(extension.name))
+        return extension.extend({
+          addKeyboardShortcuts() {
+            return editorContextKeys(this.parent?.());
+          },
+        });
+      return extension;
+    });
   },
 });
 
@@ -58,8 +101,9 @@ export const editorExtensions = (
   resolveResource?: (src: string) => Promise<string>,
   paged = false,
   sectionHistory = false,
+  headingIds?: () => boolean,
 ) => [
-  WorkspaceStarterKit.configure({
+  workspaceStarterKit(headingIds).configure({
     link: false,
     codeBlock: false,
     underline: false,

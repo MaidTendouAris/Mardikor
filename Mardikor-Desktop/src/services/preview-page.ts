@@ -7,7 +7,7 @@ export function previewPageArgs(
   args: PreviewArgs,
   layout: DocumentPages,
   index: number,
-  headings: { line: number; level: number; anchor?: string }[] = layout.headings ?? [],
+  headings: { line: number; level: number; anchor?: string; authorId?: string }[] = layout.headings ?? [],
 ): PreviewArgs {
   const [
     text,
@@ -23,6 +23,8 @@ export function previewPageArgs(
     mapSource,
   ] = args;
   const page = layout.pages[index];
+  const end = layout.pages[index + 1]?.start ?? text.length;
+  const notes = layout.namedNotes?.filter((note) => note.start < page.start || note.start >= end).map((note) => note.text).join("\n\n") ?? layout.notes;
   const headingOffset = headingOffsetAtLine(headings, page.line);
   const prior = headings.slice(0, headingOffset);
   const priorHeadingLevels =
@@ -51,7 +53,8 @@ export function previewPageArgs(
       pageNumber: index + 1,
       literal: page.literal,
       references: layout.references,
-      notes: layout.notes,
+      notes,
+      footnoteNumbers: layout.footnoteNumbers,
     },
     headingFragments,
     mapSource,

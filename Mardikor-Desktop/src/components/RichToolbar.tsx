@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type ReactNode,
   type Ref,
 } from "react";
 import { createPortal } from "react-dom";
@@ -39,6 +40,7 @@ import {
   RemoveFormatting,
   Unlink,
   FileUp,
+  FileText,
   Paperclip,
   BookOpen,
   Copy,
@@ -60,6 +62,7 @@ import {
 } from "../../shared/shortcuts";
 import { relativeReference, resolveReference } from "../../shared/references";
 import { isResourcePath } from "../../shared/resources";
+import { isMarkdownFile } from "../../shared/workspace";
 import {
   markdownInsertion,
   markdownSyntax,
@@ -78,7 +81,7 @@ import { Select } from "./Select";
 import type { Notify } from "../App";
 
 type DialogKind =
-  "link" | "image" | "resource" | "table" | "code" | "language" | "syntax";
+  "link" | "manuscript" | "image" | "resource" | "table" | "code" | "language" | "syntax";
 const resourceChoicesLimit = 200;
 type EditOrigin = {
   editor: Editor;
@@ -101,6 +104,8 @@ interface Props {
   commandRef: Ref<RichToolbarHandle>;
   active: boolean;
   tableToolsHost: HTMLElement | null;
+  extensionTools?: ReactNode;
+  onReviewComment: (selection: Selection) => void;
   packaged: boolean;
   shortcutOverrides?: ShortcutOverrides;
   disabled: boolean;
@@ -176,11 +181,27 @@ function isolatedEdit(editor: Editor, run: () => boolean) {
   return applied;
 }
 
+function syncNativeSelection(editor: Editor) {
+  const { view, state } = editor;
+  const native = view.hasFocus() ? view.dom.ownerDocument.getSelection() : null;
+  if (!(state.selection instanceof TextSelection) || !native?.anchorNode || !native.focusNode ||
+      !view.dom.contains(native.anchorNode) || !view.dom.contains(native.focusNode)) return;
+  const anchor = view.posAtDOM(native.anchorNode, native.anchorOffset);
+  const head = view.posAtDOM(native.focusNode, native.focusOffset);
+  if (anchor >= 0 && head >= 0 &&
+      (anchor !== state.selection.anchor || head !== state.selection.head)) {
+    const selection = TextSelection.between(state.doc.resolve(anchor), state.doc.resolve(head));
+    view.dispatch(state.tr.setSelection(selection).setMeta("addToHistory", false));
+  }
+}
+
 export function RichToolbar({
   editor,
   commandRef,
   active,
   tableToolsHost,
+  extensionTools,
+  onReviewComment,
   packaged,
   shortcutOverrides,
   disabled,
@@ -227,10 +248,25 @@ export function RichToolbar({
     x: number;
     y: number;
     media?: EditorMediaTarget;
+    selection: Selection;
     keyboard?: boolean;
   } | null>(null);
   const [form, setForm] = useState<ToolForm | null>(null);
   const formElement = useRef<HTMLFormElement>(null);
+  const ribbonScroll = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const ribbon = ribbonScroll.current;
+    if (!ribbon) return;
+    const scroll = (event: WheelEvent) => {
+      if (event.deltaX || event.shiftKey || event.ctrlKey ||
+          ribbon.scrollWidth <= ribbon.clientWidth) return;
+      event.preventDefault();
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? ribbon.clientWidth : 1;
+      ribbon.scrollLeft += event.deltaY * scale;
+    };
+    ribbon.addEventListener("wheel", scroll, { passive: false });
+    return () => ribbon.removeEventListener("wheel", scroll);
+  }, []);
   const focusInvalid = useCallback(() => {
     const field = formElement.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
     field?.focus();
@@ -250,6 +286,10 @@ export function RichToolbar({
         : [],
     [files, packaged],
   );
+  const manuscripts = useMemo(() => packaged
+    ? files.filter(({ kind, path }) => kind !== "directory" && path !== sourcePath &&
+        path.startsWith("markdown/") && isMarkdownFile(path)).map(({ path }) => path)
+    : [], [files, packaged, sourcePath]);
   const closeMenu = useCallback(() => {
     setMenu(null);
     editor?.view.focus();
@@ -261,24 +301,7 @@ export function RichToolbar({
   };
   function capture(): EditOrigin | undefined {
     if (!editor?.isEditable || disabled || editor.view.composing) return;
-    const { view, state } = editor;
-    const native = view.hasFocus() ? view.dom.ownerDocument.getSelection() : null;
-    if (
-      state.selection instanceof TextSelection && native?.anchorNode && native.focusNode &&
-      view.dom.contains(native.anchorNode) && view.dom.contains(native.focusNode)
-    ) {
-      const anchor = view.posAtDOM(native.anchorNode, native.anchorOffset);
-      const head = view.posAtDOM(native.focusNode, native.focusOffset);
-      if (
-        anchor >= 0 && head >= 0 &&
-        (anchor !== state.selection.anchor || head !== state.selection.head)
-      ) {
-        const selection = TextSelection.between(
-          state.doc.resolve(anchor), state.doc.resolve(head),
-        );
-        view.dispatch(state.tr.setSelection(selection).setMeta("addToHistory", false));
-      }
-    }
+    syncNativeSelection(editor);
     return {
       editor,
       path: sourcePath,
@@ -403,6 +426,15 @@ export function RichToolbar({
           ),
         },
       });
+    } else if (kind === "manuscript") {
+      setForm({
+        kind,
+        origin,
+        values: {
+          path: "", url: "", title: "", name: "",
+          label: editor.state.doc.textBetween(origin.selection.from, origin.selection.to, " "),
+        },
+      });
     } else if (kind === "image") {
       const attrs = editor.getAttributes("image");
       setForm({
@@ -443,6 +475,7 @@ export function RichToolbar({
     if (!editor) return;
     const context = (event: MouseEvent) => {
       event.preventDefault();
+      syncNativeSelection(editor);
       const hit = editor.view.posAtCoords({
         left: event.clientX,
         top: event.clientY,
@@ -479,7 +512,7 @@ export function RichToolbar({
       )
         editor.commands.setTextSelection(hit.pos);
       editor.view.focus();
-      setMenu({ x: event.clientX, y: event.clientY, media });
+      setMenu({ x: event.clientX, y: event.clientY, media, selection: editor.state.selection });
     };
     const key = (event: KeyboardEvent) => {
       if (
@@ -490,6 +523,7 @@ export function RichToolbar({
       )
         return;
       event.preventDefault();
+      syncNativeSelection(editor);
       const { selection } = editor.state;
       const selected =
         selection instanceof NodeSelection
@@ -509,7 +543,7 @@ export function RichToolbar({
           ? editorMediaTarget(target, sourcePath)
           : undefined;
       const point = editor.view.coordsAtPos(selection.head);
-      setMenu({ x: point.left, y: point.bottom, media, keyboard: true });
+      setMenu({ x: point.left, y: point.bottom, media, selection, keyboard: true });
     };
     const node = editor.view.dom;
     node.addEventListener("contextmenu", context);
@@ -526,6 +560,11 @@ export function RichToolbar({
           values: { ...current.values, [name]: value } }
         : null,
     );
+  }
+  function selectManuscript(origin: EditOrigin, href: string, name: string, path = "") {
+    setForm((current) => current?.kind === "manuscript" && current.origin === origin
+      ? { ...current, invalid: undefined, values: { ...current.values, path, url: href, name } }
+      : current);
   }
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -578,15 +617,17 @@ export function RichToolbar({
           editor.commands.insertContent(
             inTable ? link : { type: "paragraph", content: [link] },
           );
-      } else if (form.kind === "link" || form.kind === "image") {
+      } else if (form.kind === "link" || form.kind === "manuscript" || form.kind === "image") {
         const url = v.url.trim();
+        const manuscript = form.kind === "manuscript";
         if (
           !url ||
-          resolveReference(sourcePath, url, form.kind === "image").kind ===
-            "unsafe"
+          (!manuscript && resolveReference(sourcePath, url, form.kind === "image").kind ===
+            "unsafe")
         )
-          return invalid("url", t("请输入有效的 HTTP(S)、mailto、片段或工程内相对地址。"));
-        if (form.kind === "link") {
+          return invalid("url", manuscript ? t("请选择 Markdown 文件。") :
+            t("请输入有效的 HTTP(S)、mailto、片段或工程内相对地址。"));
+        if (form.kind !== "image") {
           const attrs = { href: url, title: v.title || null };
           const { from, to } = form.range ?? form.origin.selection;
           const selected = editor.state.doc.textBetween(from, to, " ");
@@ -597,7 +638,7 @@ export function RichToolbar({
             } else {
               chain.insertContent({
                 type: "text",
-                text: v.label || url,
+                text: v.label || v.name || url,
                 marks: [{ type: "link", attrs }],
               });
             }
@@ -925,6 +966,17 @@ export function RichToolbar({
           run: () => editor.chain().focus().selectAll().run(),
         },
         {
+          id: "extension-comment",
+          label: t("审阅批注"),
+          shortcut: binding("extension-comment"),
+          separator: true,
+          disabled,
+          run: () => {
+            const origin = menu?.selection;
+            if (origin?.$from.doc === editor.state.doc) onReviewComment(origin);
+          },
+        },
+        {
           id: "link",
           label: editor.isActive("link") ? t("编辑链接") : t("插入链接"),
           separator: true,
@@ -1062,7 +1114,7 @@ export function RichToolbar({
   if (chosenResource && !resourceChoices.includes(chosenResource))
     resourceChoices.unshift(chosenResource);
   return (
-    <div className="rich-toolbar-container">
+    <div className="rich-toolbar-container" ref={ribbonScroll}>
       <div
         className="format-toolbar markdown-ribbon"
         role="toolbar"
@@ -1281,6 +1333,13 @@ export function RichToolbar({
                   binding("unlink"),
                 )}
                 {tool(
+                  t("引用 Markdown 文档"),
+                  FileText,
+                  () => open("manuscript"),
+                  false,
+                  disabled || editor.isActive("codeBlock") || (packaged && !manuscripts.length),
+                )}
+                {tool(
                   t("插入图片"),
                   Image,
                   () => runVisual(visualAction("image")),
@@ -1347,6 +1406,7 @@ export function RichToolbar({
               </div>
               <small>{t("插入")}</small>
             </section>
+            {extensionTools}
           </>
         )}
       </div>
@@ -1413,7 +1473,9 @@ export function RichToolbar({
       {form && (
         <EditorDialog
           title={
-            form.kind === "link"
+            form.kind === "manuscript"
+              ? t("引用 Markdown 文档")
+              : form.kind === "link"
               ? t("链接")
               : form.kind === "resource"
                 ? t("插入包内资源")
@@ -1558,6 +1620,25 @@ export function RichToolbar({
               </>
             ) : (
               <>
+                {form.kind === "manuscript" && (packaged ? (
+                  <label>
+                    {t("包内文稿")}
+                    <Select aria-label={t("包内文稿")} value={form.values.path}
+                      onValueChange={(path) => selectManuscript(
+                        form.origin, path ? relativeReference(sourcePath, path) : "",
+                        path.split("/").at(-1)?.replace(/\.md$/i, "") ?? "", path,
+                      )}>
+                      <option value="">{t("选择 Markdown 文件…")}</option>
+                      {manuscripts.map((path) => <option key={path} value={path}>{path}</option>)}
+                    </Select>
+                  </label>
+                ) : (
+                  <button type="button" className="button" onClick={() => safe(async () => {
+                    const reference = await desktop().chooseMarkdownReference();
+                    if (reference && valid(form.origin))
+                      selectManuscript(form.origin, reference.href, reference.name);
+                  })}>{t("选择 Markdown 文件…")}</button>
+                ))}
                 <label>
                   {form.kind === "image" ? t("图片地址") : t("链接地址")}
                   <input
@@ -1567,6 +1648,7 @@ export function RichToolbar({
                     }
                     aria-invalid={form.invalid?.field === "url"}
                     value={form.values.url}
+                    readOnly={form.kind === "manuscript"}
                     onChange={(e) => values("url", e.target.value)}
                     placeholder={t("https://… 或工程内相对路径")}
                   />
@@ -1603,6 +1685,7 @@ export function RichToolbar({
                       form.kind === "image" ? t("图片说明") : t("链接文字")
                     }
                     value={form.values[form.kind === "image" ? "alt" : "label"]}
+                    placeholder={form.values.name}
                     onChange={(e) =>
                       values(
                         form.kind === "image" ? "alt" : "label",
@@ -1656,7 +1739,8 @@ export function RichToolbar({
                 disabled={
                   form.kind === "syntax"
                     ? !sourceEditable
-                    : disabled || (form.kind === "resource" && !chosenResource)
+                    : disabled || (form.kind === "resource" && !chosenResource) ||
+                      (form.kind === "manuscript" && !form.values.url)
                 }
               >
                 {form.kind === "syntax"

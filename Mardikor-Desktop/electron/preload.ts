@@ -227,11 +227,16 @@ const api: DesktopApi = {
     ipcRenderer.invoke("app:rename-archive", name, revision, mode),
   openMarkdownLink: (href) =>
     ipcRenderer.invoke("app:open-markdown-link", href),
+  chooseMarkdownReference: () => ipcRenderer.invoke("app:choose-markdown-reference"),
+  openLocalMedia: (file) => ipcRenderer.invoke("app:open-local-media", file),
   openMedia: (project, path, kind) =>
     ipcRenderer.invoke("app:open-media", project, path, kind),
   preparePlayback: (project, path, kind) =>
     ipcRenderer.invoke("app:prepare-playback", project, path, kind),
   releasePlayback: (url) => ipcRenderer.invoke("app:release-playback", url),
+  playbackTracks: (url) => ipcRenderer.invoke("app:playback-tracks", url),
+  playbackSubtitle: (url, index) => ipcRenderer.invoke("app:playback-subtitle", url, index),
+  playbackAudioTrack: (url, index, current) => ipcRenderer.invoke("app:playback-audio-track", url, index, current),
   videoFrame: (url, action, frame) => ipcRenderer.invoke("app:video-frame", url, action, frame),
   revealFile: (path) => ipcRenderer.invoke("app:reveal-file", path),
   onWindowMaximized: (callback) => {

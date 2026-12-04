@@ -2,9 +2,11 @@ import {
   createMarkdownParser,
   createMdkMarkdownParser,
 } from "./markdown-parser";
-import { headingText, v2HeadingAnchors } from "./mdk-anchors";
+import { markdownFeatures } from "./markdown-features";
+import { explicitHeadingId, headingText, v2HeadingAnchors } from "./mdk-anchors";
 
 const parser = createMarkdownParser();
+const standaloneParser = createMarkdownParser(true, false, true);
 const mdkParser = createMdkMarkdownParser(false);
 export interface MarkdownHeading {
   index: number;
@@ -13,6 +15,7 @@ export interface MarkdownHeading {
   title: string;
   line: number;
   anchor?: string;
+  authorId?: string;
   section?: {
     parent: number;
     end?: { line: number; index: number };
@@ -24,9 +27,11 @@ export interface MarkdownHeading {
 export function markdownHeadings(
   source: string,
   v2 = false,
+  features?: readonly string[],
+  standalone = false,
 ): MarkdownHeading[] {
-  const tokens = (v2 ? mdkParser : parser).parse(source, {}),
-    anchors = v2 ? v2HeadingAnchors(tokens) : undefined,
+  const tokens = (v2 ? mdkParser : standalone ? standaloneParser : parser).parse(source, { markdownFeatures: features }),
+    anchors = v2 || standalone ? v2HeadingAnchors(tokens) : undefined,
     headings: MarkdownHeading[] = [],
     stack: number[] = [],
     sections: MarkdownHeading[] = [],
@@ -47,7 +52,7 @@ export function markdownHeadings(
       index: headings.length,
       level,
       depth: stack.length,
-      title: v2
+      title: v2 || standalone
         ? headingText(tokens[i + 1]?.children ?? [])
         : parser.renderer.renderInlineAsText(
             tokens[i + 1]?.children ?? [],
@@ -55,7 +60,7 @@ export function markdownHeadings(
             {},
           ),
       line: token.map[0] + 1,
-      ...(anchors ? { anchor: anchors.get(i) } : {}),
+      ...(anchors ? { anchor: anchors.get(i), authorId: explicitHeadingId(token) } : {}),
     };
     headings.push(heading);
     if (token.level === 0 && token.map[0] >= preambleEnd) {
@@ -107,6 +112,8 @@ export function moveMarkdownSection(
   target: MarkdownHeading,
   side: SectionSide,
   v2 = false,
+  features?: readonly string[],
+  standalone = false,
 ) {
   if (!canMoveMarkdownSection(from, target, side)) return;
   const bom = source.startsWith("\ufeff") ? 1 : 0;
@@ -176,7 +183,7 @@ export function moveMarkdownSection(
   for (const repair of [false, true]) {
     const content = build(repair);
     if (content === source) return;
-    const result = markdownHeadings(content, v2).filter(
+    const result = markdownHeadings(content, v2, features, standalone).filter(
       (heading) => heading.section,
     );
     if (
@@ -192,17 +199,21 @@ export function moveMarkdownSection(
   }
 }
 const safetyParser = createMarkdownParser(true, false).set({ html: true });
-export function requiresSourceMode(value: string) {
-  const env: { references?: Record<string, unknown>; footnotes?: unknown } = {};
-  const tokens = safetyParser.parse(value, env);
-  if (env.footnotes || (env.references && Object.keys(env.references).length))
+const standaloneSafetyParser = createMarkdownParser(true, false, true).set({ html: true });
+export function requiresSourceMode(value: string, features?: readonly string[], standalone = false) {
+  const env: { references?: Record<string, unknown>; footnotes?: unknown; markdownFeatures?: readonly string[]; preserveNoteDefinitions?: boolean } = {
+    markdownFeatures: features, preserveNoteDefinitions: true,
+  };
+  const named = features?.includes(markdownFeatures.footnotes);
+  const tokens = (standalone ? standaloneSafetyParser : named ? mdkParser : safetyParser).parse(value, env);
+  if (!named && env.footnotes || (env.references && Object.keys(env.references).length))
     return true;
   const unsafe = (token: (typeof tokens)[number]): boolean =>
     token.type === "mdk_front_matter" ||
     token.type === "html_block" ||
     token.type === "html_inline" ||
     (token.type === "inline" &&
-      /(?:^|\n)\s*(?::{3,}|\[\^[^\]]+\]:)/.test(token.content)) ||
+      (named ? /(?:^|\n)\s*:{3,}/ : /(?:^|\n)\s*(?::{3,}|\[\^[^\]]+\]:)/).test(token.content)) ||
     !!token.children?.some(unsafe);
   return tokens.some(unsafe);
 }

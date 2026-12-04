@@ -15,6 +15,7 @@ export function EditorMenu({
   items,
   onClose,
   focusFirst = false,
+  trigger,
   ariaLabel,
   container,
   className,
@@ -24,6 +25,7 @@ export function EditorMenu({
   items: EditorMenuItem[];
   onClose: () => void;
   focusFirst?: boolean;
+  trigger?: HTMLElement;
   ariaLabel?: string;
   container?: Element;
   className?: string;
@@ -41,7 +43,8 @@ export function EditorMenu({
         .querySelector<HTMLButtonElement>("button:not(:disabled)")
         ?.focus({ preventScroll: true });
     const pointer = (event: PointerEvent) => {
-      if (!node.contains(event.target as Node)) onClose();
+      const target = event.target as Node;
+      if (!node.contains(target) && !trigger?.contains(target)) onClose();
     };
     const scroll = (event: Event) => {
       if (!node.contains(event.target as Node)) onClose();
@@ -87,7 +90,7 @@ export function EditorMenu({
       window.removeEventListener("scroll", scroll, true);
       window.removeEventListener("resize", onClose);
     };
-  }, [x, y, onClose, focusFirst]);
+  }, [x, y, onClose, focusFirst, trigger]);
   return createPortal(
     <div
       className={className ? `editor-context-menu ${className}` : "editor-context-menu"}

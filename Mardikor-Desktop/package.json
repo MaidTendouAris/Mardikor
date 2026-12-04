@@ -1,6 +1,6 @@
 {
   "name": "mardikor",
-  "version": "0.3.8",
+  "version": "0.4.0",
   "description": "A portable creative workspace for MDK projects.",
   "author": "Mardikor",
   "private": true,
@@ -77,9 +77,12 @@
     "lucide-react": "^0.468.0",
     "markdown-it": "^14.2.0",
     "markdown-it-container": "^4.0.0",
+    "markdown-it-deflist": "3.0.0",
     "markdown-it-footnote": "4.0.0",
     "markdown-it-task-lists": "2.1.1",
+    "mermaid": "11.12.0",
     "micromark": "4.0.3",
+    "micromark-extension-gfm-autolink-literal": "2.1.0",
     "micromark-extension-gfm-table": "2.1.2",
     "monaco-editor": "0.57.0",
     "pdf-lib": "1.17.1",
@@ -137,7 +140,9 @@
       {
         "from": "../docs",
         "to": "docs",
-        "filter": ["THIRD_PARTY_NOTICES.txt"]
+        "filter": [
+          "THIRD_PARTY_NOTICES.txt"
+        ]
       },
       "!**/*.map",
       "!node_modules/monaco-editor{,/**}",
@@ -178,12 +183,11 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
       "include": "build-scripts/installer.nsh",
       "artifactName": "Mardikor-Setup-${version}-${arch}.${ext}",
       "installerLanguages": [
-        "zh_CN",
-        "en_US"
+        "en_US",
+        "zh_CN"
       ]
     },
     "mac": {

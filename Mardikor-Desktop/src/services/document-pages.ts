@@ -1,5 +1,7 @@
 import type Token from "markdown-it/lib/token.mjs";
 import { createMarkdownParser, createMdkMarkdownParser } from "../../shared/markdown-parser";
+import type { MarkdownExtensionEnv } from "../../shared/markdown-extensions";
+import { allMarkdownFeatures, markdownFeatures } from "../../shared/markdown-features";
 import { markdownHeadings, requiresSourceMode } from "../../shared/markdown";
 import { previewTextLimit } from "./document-size";
 
@@ -16,6 +18,8 @@ export type DocumentPages = {
   pages: TextPage[];
   references?: References;
   notes?: string;
+  namedNotes?: { start: number; end: number; text: string }[];
+  footnoteNumbers?: Record<string, number>;
   headings?: { line: number; level: number; anchor?: string }[];
 };
 
@@ -53,6 +57,7 @@ export function shiftEditWindow(
 }
 
 const blocks = createMarkdownParser(true, false).set({ html: true });
+const standaloneBlocks = createMarkdownParser(true, false, true).set({ html: true });
 const v2Blocks = createMdkMarkdownParser(false);
 const eol = /\r\n|\r|\n/g;
 export function lineBreaks(text: string) {
@@ -105,7 +110,7 @@ function boundedRanges(
   return result;
 }
 
-export function paginateMarkdown(text: string, length: number, v2 = false): DocumentPages {
+export function paginateMarkdown(text: string, length: number, v2 = false, features?: readonly string[], standalone = false): DocumentPages {
   if (text.length > previewTextLimit) {
     return { length, pages: boundedRanges(text, 0, text.length, length, 1) };
   }
@@ -113,8 +118,8 @@ export function paginateMarkdown(text: string, length: number, v2 = false): Docu
   for (const match of text.matchAll(eol))
     offsets.push(match.index + match[0].length);
   const tokens: Token[] = [];
-  const env: { references?: References } = {};
-  const parser = v2 ? v2Blocks : blocks;
+  const env: { references?: References; markdownFeatures?: readonly string[] } = { markdownFeatures: v2 ? features : standalone ? features ?? allMarkdownFeatures : undefined };
+  const parser = v2 ? v2Blocks : standalone ? standaloneBlocks : blocks;
   parser.block.parse(
     text.replace(/^\ufeff/, "").replace(/\r\n?/g, "\n").replaceAll("\0", "\ufffd"),
     parser,
@@ -136,7 +141,14 @@ export function paginateMarkdown(text: string, length: number, v2 = false): Docu
     ),
   );
   const notes: string[] = [];
+  const namedNotes: NonNullable<DocumentPages["namedNotes"]> = [];
   for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].type === "mdk_note_definition" && tokens[i].map) {
+      const start = offsets[tokens[i].map![0]];
+      const end = offsets[tokens[i].map![1]] ?? text.length;
+      namedNotes.push({ start, end, text: text.slice(start, end) });
+      continue;
+    }
     if (tokens[i].type !== "footnote_reference_open" || tokens[i].level !== 0)
       continue;
     let first = Infinity;
@@ -227,16 +239,20 @@ export function paginateMarkdown(text: string, length: number, v2 = false): Docu
     const body = text.slice(pages[i].start, pages[i + 1]?.start);
     if (
       (env.references && body.includes("[")) ||
-      (/[<[:]|^---/.test(body) && requiresSourceMode(body))
+      (/[<[:]|^---/.test(body) && requiresSourceMode(body, standalone ? features ?? allMarkdownFeatures : features, standalone))
     )
       pages[i].readOnly = true;
   }
-  const headings = v2 ? markdownHeadings(text, true) : tokens
+  const headings = v2 || standalone ? markdownHeadings(text, v2, features, standalone) : tokens
     .filter((t) => t.type === "heading_open" && t.map)
     .map((t) => ({ line: t.map![0] + 1, level: Number(t.tag.slice(1)) }));
+  const noteEnv: MarkdownExtensionEnv = { markdownFeatures: env.markdownFeatures };
+  if (noteEnv.markdownFeatures?.includes(markdownFeatures.footnotes)) v2Blocks.parse(text, noteEnv);
   return {
     length,
     pages,
+    namedNotes: namedNotes.length ? namedNotes : undefined,
+    footnoteNumbers: noteEnv.parsedFootnoteNumbers,
     references: env.references,
     notes: notes.length ? notes.join("\n\n") : undefined,
     headings,

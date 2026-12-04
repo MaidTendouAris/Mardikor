@@ -38,7 +38,7 @@ mdk.saveMdkTextFile(file, "markdown/second.md", text("右侧文稿", 65));
 const env = {
   ...process.env,
   MARDIKOR_USER_DATA: userData,
-  MARDIKOR_HEADLESS: "1",
+  MARDIKOR_HEADLESS: process.env.MARDIKOR_HEADLESS ?? "1",
 };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.VITE_DEV_SERVER_URL;
@@ -128,19 +128,17 @@ try {
     "markdown/second.md",
   );
   await expect(
-    page.getByRole("tab", { name: "预览", exact: true }),
+    page.getByRole("tab", { name: "编辑", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".reading-preview h1")).toHaveText("右侧文稿");
+  await expect(page.locator(".document-body h1")).toHaveText("右侧文稿");
   await page.getByRole("tab", { name: "源码", exact: true }).click();
   await tree.locator('[data-path="markdown/001.md"]').click();
   await expect(page.locator(".document-title")).toContainText(
     "markdown/001.md",
   );
   await expect(
-    page.getByRole("tab", { name: "预览", exact: true }),
+    page.getByRole("tab", { name: "源码", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".reading-preview h1")).toHaveText("左侧文稿");
-  await page.getByRole("tab", { name: "源码", exact: true }).click();
   const separator = page.getByRole("separator", {
     name: "调整文稿目录与标题大纲高度",
     exact: true,

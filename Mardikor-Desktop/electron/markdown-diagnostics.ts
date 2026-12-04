@@ -100,6 +100,7 @@ export function locateMarkdownIssues(
           for (const issue of errors) issue.location = location;
         }
       }
+      if (token.meta?.oldTokens) walk(token.meta.oldTokens, block);
       if (token.children) walk(token.children, block);
     }
   }

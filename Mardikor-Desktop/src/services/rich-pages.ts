@@ -1,3 +1,4 @@
+import { preserveRichSource } from "./rich-extension-source";
 import { Extension, type Editor } from "@tiptap/core";
 import { Fragment, type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import {
@@ -15,12 +16,12 @@ type PagePart = PageStart & { end: number; fragment: Fragment };
 
 const pageKey = new PluginKey<PageStart[]>("mardikor-page-window");
 
-function parsePage(editor: Editor, text: string) {
+function parsePage(editor: Editor, text: string, prepare = (value: string) => value) {
   // replacePages keeps the source separators. Parsing them would create
   // editable blank paragraphs at internal seams.
   const body = text.replace(/(?:\r\n|\r|\n)[\t \r\n]*$/, "");
   return body
-    ? editor.schema.nodeFromJSON(editor.markdown!.parse(body)).content
+    ? editor.schema.nodeFromJSON(editor.markdown!.parse(prepare(body))).content
     : Fragment.empty;
 }
 
@@ -104,10 +105,27 @@ export const RichPages = Extension.create({
   },
 });
 
+export function replaceRichBlocks(transaction: Transaction, offset: number, old: Fragment, next: Fragment) {
+  let first = 0, last = 0;
+  const count = Math.min(old.childCount, next.childCount);
+  let from = 0, tail = 0;
+  while (first < count && old.child(first).eq(next.child(first))) {
+    from += old.child(first).nodeSize;
+    first++;
+  }
+  while (first + last < count && old.child(old.childCount - 1 - last).eq(next.child(next.childCount - 1 - last))) {
+    tail += old.child(old.childCount - 1 - last).nodeSize;
+    last++;
+  }
+  if (from !== old.size - tail || from !== next.size - tail)
+    transaction.replaceWith(offset + from, offset + old.size - tail, next.cut(from, next.size - tail));
+}
+
 export function loadRichPages(
   editor: Editor,
   pages: RichPage[],
   loaded: ReadonlyMap<number, string>,
+  prepare?: (value: string) => string,
 ) {
   const previous = richPageParts(editor.state);
   const desired = pages.map((page) => {
@@ -115,7 +133,7 @@ export function loadRichPages(
     const fragment =
       old && loaded.get(page.index) === page.text
         ? old.fragment
-        : parsePage(editor, page.index === 0 ? page.text.replace(/^\ufeff/, "") : page.text);
+        : parsePage(editor, page.index === 0 ? page.text.replace(/^\ufeff/, "") : page.text, prepare);
     return { ...page, fragment };
   });
   const join = (start: number, end: number) =>
@@ -148,8 +166,7 @@ export function loadRichPages(
     for (let offset = commonCount - 1; offset >= 0; offset--) {
       const old = previous[commonStart + offset];
       const fresh = desired[desiredStart + offset].fragment;
-      if (!old.fragment.eq(fresh))
-        transaction.replaceWith(old.pos, old.end, fresh);
+      replaceRichBlocks(transaction, old.pos, old.fragment, fresh);
     }
     const head = join(0, desiredStart);
     const headEnd = previous[commonStart].pos;
@@ -174,6 +191,7 @@ export function richPageChanges(
   previous: EditorState,
   doc: ProseMirrorNode,
   starts: PageStart[],
+  sources?: ReadonlyMap<number, string>,
 ): RichPageChange[] {
   const original = richPageParts(previous);
   return parts(doc, starts).flatMap(({ index, fragment }, i) =>
@@ -182,7 +200,9 @@ export function richPageChanges(
       : [
           {
             index,
-            text: editor.markdown!.serialize(doc.copy(fragment).toJSON()),
+            text: sources?.has(index) && original[i]
+              ? preserveRichSource(editor, sources.get(index)!, doc.copy(original[i].fragment), doc.copy(fragment)) ?? sources.get(index)!
+              : editor.markdown!.serialize(doc.copy(fragment).toJSON()),
           },
         ],
   );
