@@ -13,6 +13,7 @@ import {
   codeFence,
 } from "../shared/markdown-editing";
 import math from "@vscode/markdown-it-katex";
+import katex from "../shared/katex";
 import { enablePreviewMath, renderPreview } from "../src/services/preview";
 import {
   paginateMarkdown,
@@ -282,7 +283,7 @@ test("source formatting generates safe inline code, fenced blocks and nested par
 });
 
 test("math preview renders inline and block MathML without enabling external content", () => {
-  enablePreviewMath(math);
+  enablePreviewMath(math, katex);
   const html = renderPreview(
     "能量 $E=mc^2$，代码 `$a+b$`。\n\n$$\n\\frac{a}{b}\n$$\n\n$\\includegraphics{https://example.com/image.png}$",
   );

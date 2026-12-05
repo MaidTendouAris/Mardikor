@@ -17,6 +17,27 @@ after(() => {
   assert(root.startsWith(path.resolve(".test-artifacts") + path.sep));
   fs.rmSync(root, { recursive: true, force: true });
 });
+test("imports selected UTF-8 Markdown in one commit, preserving copies and rejecting a mixed legacy batch", () => {
+  const project = path.join(root, "markdown-import.mdk");
+  mdk.writeImportedMdk(project, [{ path: "markdown/draft.md", content: "# Existing" }], new Map());
+  const source = path.join(root, "draft.MARKDOWN");
+  const broken = path.join(root, "legacy.md");
+  const bytes = Buffer.from("\ufeff# 导入\r\n\r\n原始正文");
+  fs.writeFileSync(source, bytes);
+  fs.writeFileSync(broken, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("旧编码", "utf16le")]));
+  const revision = mdk.openMdkProject(project).revision;
+  assert.throws(() => mdk.importMdkMarkdown(project, [source, broken], revision), /UTF-16LE/);
+  assert.equal(mdk.openMdkProject(project).revision, revision);
+  const imported = mdk.importMdkMarkdown(project, [source], revision);
+  const added = imported.entries[0];
+  assert.notEqual(added.path, "markdown/draft.md");
+  assert.equal(added.position, "2");
+  assert.equal(mdk.readMdkTextFile(project, "markdown/draft.md").content, "# Existing");
+  assert.deepEqual(Buffer.from(mdk.readMdkTextFile(project, added.path).content), bytes);
+  assert.deepEqual(fs.readFileSync(source), bytes);
+  assert.throws(() => mdk.importMdkMarkdown(project, [source], revision), mdk.MdkRevisionError);
+});
+
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD1cAAAAASUVORK5CYII=",
   "base64",

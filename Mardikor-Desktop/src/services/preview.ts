@@ -16,6 +16,7 @@ import { chapterHeadingNumberer } from "../../shared/heading-numbering";
 import type { MdkSettings } from "./mdk";
 import Token from "markdown-it/lib/token.mjs";
 import type katex from "katex";
+import type { KatexOptions } from "katex";
 import type mathPlugin from "@vscode/markdown-it-katex";
 import type { DocumentPages } from "./document-pages";
 
@@ -109,10 +110,21 @@ export function mayContainMath(markdown: string) {
 let mathEnabled = false;
 export function enablePreviewMath(
   module: typeof mathPlugin | { default: typeof mathPlugin },
-  renderer?: typeof katex,
+  renderer: typeof katex,
 ) {
   if (mathEnabled) return;
   const plugin = typeof module === "function" ? module : module.default;
+  const previewKatex = {
+    ...renderer,
+    renderToString(source: string, options?: KatexOptions) {
+      // Chromium does not stretch the MathML equals operator. KaTeX's HTML
+      // reserves the label width and draws the long relation with bundled SVG.
+      const html = /\\(?:ce|pu|xlongequal)(?![a-zA-Z])/.test(source);
+      return renderer.renderToString(
+        source, html ? { ...options, output: "htmlAndMathml" } : options,
+      );
+    },
+  };
   const options = {
     output: "mathml",
     trust: false,
@@ -122,7 +134,7 @@ export function enablePreviewMath(
     throwOnError: false,
   } as const;
   for (const parser of [md, plain, standaloneParser, standalonePlain]) {
-    parser.use(plugin, options);
+    parser.use(plugin, { ...options, katex: previewKatex });
     for (const rule of ["math_inline", "math_inline_block", "math_block"]) {
       const render = parser.renderer.rules[rule]!;
       parser.renderer.rules[rule] = (tokens, index, opts, env, renderer) => {
@@ -134,13 +146,13 @@ export function enablePreviewMath(
       };
     }
   }
-  if (renderer) for (const kind of ["math_inline", "math_block"]) {
+  for (const kind of ["math_inline", "math_block"]) {
     mdkV2.renderer.rules[kind] = (tokens, index, _opts, env) => {
       const token = tokens[index];
       try {
         env.mathCount = (env.mathCount ?? 0) + 1;
         if (env.mathCount > 500 || token.content.length > 4000) throw new Error("公式超过显示限额");
-        const html = renderer.renderToString(token.content, { ...options, throwOnError: true, displayMode: kind === "math_block" });
+        const html = previewKatex.renderToString(token.content, { ...options, throwOnError: true, displayMode: kind === "math_block" });
         return kind === "math_block" ? `<p class="katex-block">${html}</p>` : html;
       } catch (error) {
         return `<code class="mdk-math-source" title="${mdkV2.utils.escapeHtml(String(error))}">${mdkV2.utils.escapeHtml(token.content)}</code>`;
@@ -148,6 +160,13 @@ export function enablePreviewMath(
     };
   }
   mathEnabled = true;
+}
+
+export function renderOutlineMath(source: string, v2: boolean) {
+  const parser = v2 ? mdkV2 : md;
+  const token = new Token("math_inline", "math", 0);
+  token.content = source;
+  return parser.renderer.renderInline([token], parser.options, {});
 }
 
 export type PreviewContext = {

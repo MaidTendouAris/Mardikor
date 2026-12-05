@@ -1,4 +1,4 @@
-import { enhanceDiagrams } from "../services/preview-diagrams";
+import { enhancePreviewContent } from "../services/preview-content";
 import { markdownFeatures } from "../../shared/markdown-features";
 import { useEffect, useId, useMemo, useRef, type CSSProperties } from "react";
 import { t } from "../../shared/i18n";
@@ -97,7 +97,7 @@ export function ReadingPreview({
     ],
   );
   const markup = useMemo(() => ({ __html: html }), [html]);
-  useEffect(() => content.current ? enhanceDiagrams(content.current) : undefined, [html]);
+  useEffect(() => content.current ? enhancePreviewContent(content.current) : undefined, [html]);
   const playback = usePreviewPlayback(content, file, path, html);
   const location = useMemo(
     () =>

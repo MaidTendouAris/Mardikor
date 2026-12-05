@@ -19,6 +19,7 @@ import {
   extensionShortcuts, shortcutHint, type ExtensionShortcutId, type ShortcutOverrides,
 } from "../../shared/shortcuts";
 import { markdownSourceBlocks } from "../services/rich-extension-source";
+import { Select } from "./Select";
 
 const syntax = {
   "extension-comment": [features.criticmarkup, ""],
@@ -89,7 +90,7 @@ export function ExtensionToolbar({
   unknown: readonly string[];
   standalone: boolean;
   readOnly: boolean;
-  variant: "ribbon" | "source" | "fallback";
+  variant: "ribbon" | "fallback";
   ask: Ask;
   selection: () => Selection | undefined;
   apply: (expected: string, next: string, feature?: string) => Promise<void>;
@@ -295,7 +296,7 @@ export function ExtensionToolbar({
       {panel && (
         <Popover.Portal>
           <Popover.Content
-            className="markdown-extension-panel"
+            className={"markdown-extension-panel" + (panel === "features" ? " extension-declarations" : "")}
             aria-label={panelTitle}
             align="start"
             side="bottom"
@@ -307,66 +308,59 @@ export function ExtensionToolbar({
             collisionPadding={8}
           >
             <header>
-              <strong>{panelTitle}</strong>
+              <h2>{panelTitle}</h2>
               <Popover.Close className="icon-button" aria-label={t("关闭")}>
                 <X size={16} />
               </Popover.Close>
             </header>
             {panel === "features" && (
-              <>
-                <p>
+              <div className="extension-declarations-body">
+                <p className="extension-scope">
                   {standalone
-                    ? "设置此独立 Markdown 当前的解析方式。"
-                    : "以下声明应用于工程中的所有 Markdown，包括未编排草稿。"}
+                    ? t("设置当前 Markdown 的解析方式。")
+                    : t("声明应用于工程内的 Markdown，包括未编排的草稿。")}
                 </p>
+                <ul className="extension-declaration-list">
+                  {insertions.map(({ token, label }) => (
+                    <li key={token} className="extension-declaration-row">
+                      <div className="extension-declaration-name">
+                        <strong>{label}</strong>
+                        <code>{token}</code>
+                      </div>
+                      <Select
+                        aria-label={label}
+                        disabled={readOnly}
+                        value={
+                          required.includes(token)
+                            ? "required"
+                            : enabled.includes(token)
+                              ? "optional"
+                              : "off"
+                        }
+                        onValueChange={(value) => perform(() => declare(token, value as Choice))}
+                      >
+                        <option value="off">{t("未启用")}</option>
+                        <option value="optional">{t(standalone ? "启用" : "可选")}</option>
+                        {!standalone && <option value="required">{t("必需")}</option>}
+                      </Select>
+                    </li>
+                  ))}
+                </ul>
                 {!standalone && (
-                  <details>
-                    <summary>受影响的文稿（{manuscripts.length}）</summary>
+                  <details className="extension-manuscripts">
+                    <summary>{t("受影响的文稿（{0}）", manuscripts.length)}</summary>
                     <ul>
-                      {manuscripts.map((document) => (
-                        <li key={document}>
-                          <code>{document}</code>
-                        </li>
-                      ))}
+                      {manuscripts.map((document) => <li key={document}><code>{document}</code></li>)}
                     </ul>
                   </details>
                 )}
                 {unknown.length > 0 && (
-                  <p>未知能力保留在工程中 · {unknown.join("、")}</p>
+                  <div className="extension-unknown">
+                    <strong>{t("未知能力保留在工程中")}</strong>
+                    <ul>{unknown.map((token) => <li key={token}><code>{token}</code></li>)}</ul>
+                  </div>
                 )}
-                <ul>
-                  {insertions.map(({ token, label }) => (
-                    <li key={token}>
-                      <label>
-                        {label} <code>{token}</code>{" "}
-                        <select
-                          aria-label={label}
-                          disabled={readOnly}
-                          value={
-                            required.includes(token)
-                              ? "required"
-                              : enabled.includes(token)
-                                ? "optional"
-                                : "off"
-                          }
-                          onChange={(event) => {
-                            const choice = event.target.value as Choice;
-                            perform(() => declare(token, choice));
-                          }}
-                        >
-                          <option value="off">关闭</option>
-                          <option value="optional">
-                            {standalone ? "启用" : "可选"}
-                          </option>
-                          {!standalone && (
-                            <option value="required">必需</option>
-                          )}
-                        </select>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-              </>
+              </div>
             )}
             {panel === "review" &&
               (!report?.reviews.length && !report?.issues.length ? (

@@ -64,6 +64,7 @@ import {
 } from "../shared/tree";
 import { splitMarkdownByHeading } from "../shared/markdown";
 import { assertPassiveSvg, classifyResource, detectMediaType, fontDataUrl } from "./media";
+import { canBeSourceFile, readSourceBytes, sourceEncodingWarning } from "./source-text";
 import {
   createResourceFolder,
   extractResourceEntries,
@@ -75,6 +76,7 @@ import {
   writeExtractedEntry,
 } from "./resource-files";
 import { isFixedResourceFolder } from "../shared/resources";
+import { numberedManuscriptName } from "../shared/workspace";
 import { markdownLinkTokens, rewriteResourceLinks } from "./resource-references";
 import { CONTENTS_MARKDOWN_PATH, entryDisplayName } from "../shared/mdk";
 import {
@@ -343,6 +345,23 @@ function assertEditable(doc: Document) {
     throw new Error(t("工程需要当前应用未支持的能力，内容只读。"));
 }
 
+function sourceFile(doc: Document, name: string) {
+  validatePath(name);
+  const entry = doc.zip.getEntry(name);
+  if (!entry || entry.isDirectory)
+    throw new Error(t("工程中没有文件：{0}", name));
+  const data = entry.getData();
+  const value = readSourceBytes(data, name);
+  if (!value) throw new Error(t("二进制资源不能作为源码打开。"));
+  return value;
+}
+
+function assertUtf8Source(doc: Document, name: string) {
+  const value = sourceFile(doc, name);
+  if (value.encoding !== "UTF-8") throw new Error(sourceEncodingWarning(value.encoding));
+  return value.content;
+}
+
 function readText(doc: Document, name: string) {
   validatePath(name);
   const entry = doc.zip.getEntry(name);
@@ -601,7 +620,7 @@ function projectFiles(doc: Document): MdkProject["files"] {
     path: e.entryName.replace(/\/$/, ""),
     bytes: e.header.size,
     is_text: !e.isDirectory && e.header.size <= BUFFERED_ENTRY_LIMIT &&
-      !e.entryName.startsWith("resources/") && isTextData(e.header.size > 65536 ? e.prefix(65536) : e.getData(), e.entryName),
+      canBeSourceFile(e.entryName) && !!readSourceBytes(e.prefix(65536), e.entryName, e.header.size > 65536),
     ...(e.entryName === CONTENTS_MARKDOWN_PATH &&
     isGeneratedContents(e.prefix())
       ? { readonly: true }
@@ -632,7 +651,7 @@ function isTextData(data: Buffer, name = "") {
   try {
     const value = text(data);
     for (let i = 0; i < value.length; i++)
-      if (value.charCodeAt(i) < 32 && !"\r\n\t".includes(value[i]))
+      if (value.charCodeAt(i) < 32 && !"\r\n\t\f".includes(value[i]))
         return false;
     return true;
   } catch {
@@ -930,6 +949,7 @@ function uniqueName(
   filename: string,
   except?: string,
   formatDuplicate = (stem: string, sequence: number) => `${stem}-${sequence + 1}`,
+  reserved?: ReadonlySet<string>,
 ) {
   filename = filename.normalize("NFC");
   const resourceNames = directory.startsWith("resources/") ? resourceNameIndex(doc.zip) : null;
@@ -947,7 +967,8 @@ function uniqueName(
     stem = filename.slice(0, filename.length - extension.length);
   for (
     let index = 1;
-    (resourceNames?.has(candidate.toLowerCase()) || doc.zip.getEntry(candidate)) && candidate !== except;
+    (resourceNames?.has(candidate.toLowerCase()) || reserved?.has(candidate.toLowerCase()) ||
+      doc.zip.getEntry(candidate)) && candidate !== except;
     index++
   )
     candidate = `${directory}/${formatDuplicate(stem, index)}${extension}`;
@@ -1138,6 +1159,46 @@ export function addMdkEntry(
   assertEditable(doc);
   commit(file, doc);
   return project(doc);
+}
+
+export function importMdkMarkdown(file: string, sources: readonly string[], revision: string) {
+  const doc = load(file, revision);
+  assertEditable(doc);
+  const control = contents(doc);
+  let position = control.entries.reduce((last, entry) => {
+    const top = BigInt(entry.position.split(".")[0]);
+    return top > last ? top : last;
+  }, 0n);
+  const usedNames = new Set<string>();
+  for (const existing of [
+    ...doc.zip.getEntries().map((entry) => entry.entryName),
+    ...(control.documents ?? []).map((document) => document.path),
+  ]) {
+    const topLevel = /^markdown\/[^/]+/.exec(existing)?.[0];
+    if (topLevel) usedNames.add(topLevel.normalize("NFC").toLowerCase());
+  }
+  const entries: MdkEntry[] = [];
+  for (const source of new Set(sources)) {
+    archiveCheckpoint();
+    const filename = path.basename(source);
+    if (!/\.(?:md|markdown)$/i.test(filename))
+      throw new Error(t("请选择 Markdown 文件。"));
+    const name = uniqueName(
+      doc, "markdown", filename.replace(/\.(?:md|markdown)$/i, ".md"),
+      undefined, numberedManuscriptName, usedNames,
+    );
+    const item = addedFile(filename, source);
+    const content = readSourceBytes(item.getData(BUFFERED_ENTRY_LIMIT, t("导入 Markdown")), filename);
+    if (!content) throw new Error(t("无法以 Markdown 文本读取：{0}", filename));
+    if (content.encoding !== "UTF-8")
+      throw new Error(filename + " · " + sourceEncodingWarning(content.encoding));
+    doc.zip.set(item.renamed(name));
+    usedNames.add(name.toLowerCase());
+    entries.push({ id: randomUUID(), path: name, position: String(++position) });
+  }
+  control.entries = control.entries.concat(entries);
+  putContents(doc, control);
+  return { project: commit(file, doc), entries };
 }
 
 function withEntryTitle(entry: MdkEntry, title?: string): MdkEntry {
@@ -1571,11 +1632,8 @@ export function renameMdkResource(
 }
 export function readMdkTextFile(file: string, internalPath: string) {
   const doc = loadContainer(file);
-  return {
-    path: internalPath,
-    content: readText(doc, internalPath),
-    revision: doc.revision!,
-  };
+  const source = sourceFile(doc, internalPath);
+  return { path: internalPath, ...source, revision: doc.revision! };
 }
 export function readMdkMarkdownReferences(file: string, internalPath: string) {
   const doc = load(file);
@@ -1607,8 +1665,8 @@ export function saveMdkTextFile(
   assertWritableText(doc, internalPath);
   validateMdkText(doc, internalPath, content);
   const existing = doc.zip.getEntry(internalPath);
-  if (existing) readText(doc, internalPath);
-  else if (!isTextData(Buffer.from(content), internalPath))
+  if (existing) assertUtf8Source(doc, internalPath);
+  if (typeof content !== "string" || /[\uD800-\uDFFF]/u.test(content) || !isTextData(Buffer.from(content), internalPath))
     throw new Error(t("只能创建 UTF-8 纯文本文件。"));
   put(doc, internalPath, content);
   commit(file, doc);
@@ -2524,8 +2582,8 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
     )
       throw new Error(t("只能写入有效的 UTF-8 文本：") + internalPath);
     validateMdkText(doc, internalPath, content);
-    if (doc.zip.getEntry(internalPath) && !controlFiles.includes(internalPath)) {
-      const prior = readText(doc, internalPath);
+    if (doc.zip.getEntry(internalPath)) {
+      const prior = assertUtf8Source(doc, internalPath);
       if (canRewriteAnchors && internalPath.startsWith("markdown/") && internalPath.endsWith(".md")) {
         const updates = headingIdRenames(prior, content, markdownFeatures);
         if (updates) aliasUpdates.set(internalPath, updates);

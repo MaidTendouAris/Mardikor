@@ -31,7 +31,7 @@ import { ReaderSettings, type ReaderSettingsProps } from "./ReaderSettings";
 import { Select } from "./Select";
 import type { PreviewArgs } from "../services/preview-page";
 import { CurrentMessage } from "./MessageCenter";
-import { enhanceDiagrams } from "../services/preview-diagrams";
+import { enhancePreviewContent } from "../services/preview-content";
 import { usePreviewPlayback } from "./usePreviewPlayback";
 import "../styles/reader.css";
 
@@ -93,7 +93,7 @@ function ReaderManuscript({
 }) {
   const [output, setOutput] = useState<{ html?: string; error?: string }>();
   const article = useRef<HTMLElement>(null);
-  useEffect(() => article.current ? enhanceDiagrams(article.current) : undefined, [output]);
+  useEffect(() => article.current ? enhancePreviewContent(article.current) : undefined, [output]);
   const onReady = useRef(ready);
   onReady.current = ready;
   useEffect(() => {

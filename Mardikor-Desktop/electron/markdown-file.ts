@@ -7,7 +7,8 @@ import { defaultSettings } from "../shared/defaults";
 import { containsControl, validatePath } from "../shared/schema";
 import { createMarkdownParser } from "../shared/markdown-parser";
 import { resolveReference } from "../shared/references";
-import { isMarkdownFile } from "../shared/workspace";
+import { isMarkdownFile, isMdkFile } from "../shared/workspace";
+import { readSourceBytes, sourceEncodingWarning } from "./source-text";
 import { insertionFormats } from "../shared/resources";
 import { imageMarkdown, markdownDestination } from "../shared/markdown-editing";
 import type {
@@ -106,15 +107,34 @@ export function decodeMarkdownSource(bytes: Buffer) {
   if (content.includes("\0")) throw new Error(invalidEncoding);
   return { content, encoding };
 }
-function read(file: string) {
-  if (!isMarkdownFile(file))
+export function canOpenSourceFile(file: string) {
+  try {
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink > 1 || info.size > limit) return false;
+    const fd = fs.openSync(file, "r");
+    try {
+      const prefix = Buffer.alloc(Math.min(info.size, 65536));
+      const size = fs.readSync(fd, prefix, 0, prefix.length, 0);
+      return !!readSourceBytes(prefix.subarray(0, size), file, info.size > size);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function read(file: string, allowText = false) {
+  if (!isMarkdownFile(file) && !allowText)
     throw new Error(t("单 Markdown 工程须使用 .md 扩展名。"));
   const info = fs.lstatSync(file);
   if (!info.isFile() || info.isSymbolicLink() || info.nlink > 1)
     throw new Error(t("请选择普通 Markdown 文件，不支持链接文件。"));
-  if (info.size > limit) throw new Error(t("Markdown 文件超过 64 MiB。"));
+  if (info.size > limit) throw new Error(t("文本文件超过 64 MiB。"));
   const bytes = fs.readFileSync(file);
-  return { ...decodeMarkdownSource(bytes), revision: digest(bytes) };
+  const source = allowText ? readSourceBytes(bytes, file) : decodeMarkdownSource(bytes);
+  if (!source) throw new Error(t("无法作为文本打开此文件。"));
+  return { ...source, revision: digest(bytes) };
 }
 export function resolveLocalMarkdownPath(file: string, relative: string) {
   validatePath(relative);
@@ -132,6 +152,7 @@ function write(file: string, content: string, revision?: string) {
   if (
     typeof content !== "string" ||
     content.includes("\0") ||
+    /[\uD800-\uDFFF]/u.test(content) ||
     Buffer.byteLength(content) > limit
   )
     throw new Error(t("Markdown 内容无效或超过 64 MiB。"));
@@ -148,7 +169,7 @@ function write(file: string, content: string, revision?: string) {
     } finally {
       fs.closeSync(fd);
     }
-    if (revision && read(file).revision !== revision)
+    if (revision && read(file, true).revision !== revision)
       throw new Error(t("磁盘 Markdown 已被其他进程修改，未覆盖文件。"));
     if (revision) fs.renameSync(temporary, file);
     else {
@@ -160,14 +181,15 @@ function write(file: string, content: string, revision?: string) {
   }
 }
 export function openMarkdownFile(file: string): MdkProject {
-  const { content, encoding, revision } = read(file),
+  const { content, encoding, revision } = read(file, true),
     name = path.basename(file);
+  const markdown = isMarkdownFile(file);
   const files: MdkProject["files"] = [
     {
       path: name,
-      kind: "markdown",
+      kind: markdown ? "markdown" : "other",
       is_text: true,
-      bytes: Buffer.byteLength(content),
+      bytes: fs.statSync(file).size,
     },
   ];
   const seen = new Set([name]);
@@ -212,13 +234,13 @@ export function openMarkdownFile(file: string): MdkProject {
   // The source editor can open files much larger than the preview limit.
   // Resource reads resolve relative paths independently of this optional list.
   if (
-    content.length <= 2_000_000 &&
+    markdown && content.length <= 2_000_000 &&
     (content.includes("[") || content.includes("<"))
   )
     visit(parser.parse(content, {}));
   const settings = defaultSettings();
   return {
-    format: "markdown",
+    format: markdown ? "markdown" : "text",
     encoding,
     mode: "00",
     revision,
@@ -230,7 +252,7 @@ export function openMarkdownFile(file: string): MdkProject {
     files,
     issues: [],
     settings_readonly: true,
-    readonly: (fs.statSync(file).mode & 0o222) === 0,
+    readonly: encoding !== "UTF-8" || (fs.statSync(file).mode & 0o222) === 0,
   };
 }
 export function createMarkdownFile(file: string) {
@@ -242,10 +264,10 @@ export function createMarkdownFile(file: string) {
 export function readMarkdownFile(file: string, internalPath: string) {
   if (internalPath !== path.basename(file))
     throw new Error(t("单 Markdown 模式仅编辑当前 .md 文件。"));
-  return { path: internalPath, content: read(file).content };
+  return { path: internalPath, ...read(file, true) };
 }
 export function saveMarkdownSnapshot(file: string, snapshot: SaveSnapshot) {
-  const current = read(file);
+  const current = read(file, true);
   if (!snapshot || snapshot.revision !== current.revision)
     throw new Error(t("磁盘 Markdown 已被其他进程修改，未覆盖文件。"));
   if (snapshot.settings !== undefined || snapshot.positions !== undefined || snapshot.outline !== undefined)
@@ -259,6 +281,7 @@ export function saveMarkdownSnapshot(file: string, snapshot: SaveSnapshot) {
   if (texts.length) {
     if (texts[0].path !== path.basename(file))
       throw new Error(t("不能修改单 Markdown 工程以外的文件。"));
+    if (current.encoding !== "UTF-8") throw new Error(sourceEncodingWarning(current.encoding));
     if (texts[0].content !== current.content)
       write(file, texts[0].content, current.revision);
   }
@@ -274,7 +297,7 @@ export function copyMarkdownDraft(
     ...(snapshot.texts ?? []),
   ];
   if (
-    !isMarkdownFile(output) ||
+    (isMarkdownFile(file) ? !isMarkdownFile(output) : isMdkFile(output)) ||
     texts.length !== 1 ||
     texts[0].path !== path.basename(file)
   )

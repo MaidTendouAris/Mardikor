@@ -2,16 +2,9 @@ import { t } from "../../shared/i18n";
 import {
   useEffect,
   useRef,
-  useState,
   forwardRef,
   useImperativeHandle,
 } from "react";
-import { EditorDialog } from "./EditorMenu";
-import { Select } from "./Select";
-import {
-  markdownInsertion,
-  markdownSyntax,
-} from "../../shared/markdown-editing";
 import type { InsertionDraft } from "../../shared/resources";
 import {
   lineStarts,
@@ -22,15 +15,13 @@ import {
 } from "../services/document-find";
 import * as monaco from "monaco-editor/editor";
 import "monaco-editor/features/register.all.js";
-import "monaco-editor/languages/definitions/markdown/register.js";
-import "monaco-editor/languages/definitions/xml/register.js";
-import "monaco-editor/languages/definitions/yaml/register.js";
+import "monaco-editor/languages/definitions/register.all.js";
 import "monaco-editor/languages/features/json/register.js";
 import { language as iniLanguage } from "monaco-editor/languages/definitions/ini/ini.js";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker&inline";
 import JsonWorker from "monaco-editor/languages/features/json/json.worker?worker&inline";
 import { sourceIssue } from "../../shared/source-diagnostics";
-import type { ProjectFile, SourceLocation } from "../../shared/mdk";
+import type { SourceLocation } from "../../shared/mdk";
 import type { ResolvedAppTheme } from "../../shared/desktop";
 
 (
@@ -142,18 +133,16 @@ monaco.languages.registerCompletionItemProvider("toml", {
     };
   },
 });
-const language = (path: string) =>
-  /\.md$/i.test(path)
-    ? "markdown"
-    : /\.toml$/i.test(path)
-      ? "toml"
-      : /\.json$/i.test(path)
-        ? "json"
-        : /\.(svg|xml|html)$/i.test(path)
-          ? "xml"
-          : /\.ya?ml$/i.test(path)
-            ? "yaml"
-            : "plaintext";
+function language(path: string) {
+  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+  const languages = monaco.languages.getLanguages();
+  const exact = languages.find((entry) =>
+    entry.filenames?.some((filename) => filename.toLowerCase() === name),
+  );
+  return (exact ?? languages.find((entry) => entry.extensions?.some((extension) =>
+    name.endsWith(extension.toLowerCase()),
+  )))?.id ?? "plaintext";
+}
 
 export interface SourceEditorHandle {
   insertMarkdown: (text: string) => void;
@@ -236,7 +225,6 @@ export const SourceEditor = forwardRef<
   {
     path: string;
     value: string;
-    files: ProjectFile[];
     readOnly: boolean;
     theme: ResolvedAppTheme;
     zoom: number;
@@ -244,7 +232,6 @@ export const SourceEditor = forwardRef<
     mdkV2Mode?: string;
     resumeCursor?: { line: number; column: number };
     onChange: (value: string) => void;
-    onReviewComment?: () => void;
     onPosition: (line: number, column: number) => void;
     onScroll?: (ratio: number, firstLine: number) => void;
     onViewportReady?: () => void;
@@ -258,7 +245,6 @@ export const SourceEditor = forwardRef<
   {
     path,
     value,
-    files,
     readOnly,
     theme,
     zoom,
@@ -266,7 +252,6 @@ export const SourceEditor = forwardRef<
     mdkV2Mode,
     resumeCursor,
     onChange,
-    onReviewComment,
     onPosition,
     onScroll,
     onViewportReady,
@@ -297,11 +282,6 @@ export const SourceEditor = forwardRef<
   const updating = useRef(false);
   const changingModel = useRef(false);
   const session = useRef(modelPool?.id ?? crypto.randomUUID());
-  const markdownKey = useRef<monaco.editor.IContextKey<boolean>>(null);
-  const reviewKey = useRef<monaco.editor.IContextKey<boolean>>(null);
-  const reviewEnabled = !!onReviewComment;
-  const [palette, setPalette] = useState(false);
-  const [syntaxId, setSyntaxId] = useState("heading1");
   function insertMarkdown(
     text: string,
     range?: monaco.IRange,
@@ -341,47 +321,11 @@ export const SourceEditor = forwardRef<
     editor.revealPositionInCenterIfOutsideViewport(to);
     editor.focus();
   }
-  function runMarkdown(id: string) {
-    const editor = instance.current,
-      model = editor?.getModel();
-    if (!editor || !model) return;
-    let range: monaco.IRange = editor.getSelection()!;
-    const block =
-      /^heading[1-6]$/.test(id) ||
-      ["quote", "bullet", "ordered", "task"].includes(id);
-    if (block)
-      range = new monaco.Range(
-        range.startLineNumber,
-        1,
-        range.endLineNumber,
-        model.getLineMaxColumn(range.endLineNumber),
-      );
-    const selected = model.getValueInRange(range);
-    const insertion = id === "break" ? "  \n" : markdownInsertion(id, selected);
-    insertMarkdown(
-      [
-        "fence",
-        "indented-code",
-        "table",
-        "rule",
-        "reference",
-        "reference-image",
-        "html",
-        "setext",
-      ].includes(id)
-        ? "\n\n" + insertion + "\n\n"
-        : insertion,
-      range,
-      selected ? undefined : id === "fence" ? t("代码") : t("文字"),
-    );
-  }
   const callbacks = useRef({
     onChange,
-    onReviewComment,
     onPosition,
     onScroll,
     onViewportReady,
-    files,
     path,
     mdkV2Mode,
   });
@@ -514,11 +458,9 @@ export const SourceEditor = forwardRef<
   );
   callbacks.current = {
     onChange,
-    onReviewComment,
     onPosition,
     onScroll,
     onViewportReady,
-    files,
     path,
     mdkV2Mode,
   };
@@ -548,45 +490,6 @@ export const SourceEditor = forwardRef<
       fixedOverflowWidgets: true,
     });
     instance.current = editor;
-    markdownKey.current = editor.createContextKey("mdkMarkdown", false);
-    reviewKey.current = editor.createContextKey("mdkReviewComment", !!callbacks.current.onReviewComment);
-    const actions = [
-      editor.addAction({
-        id: "mdk.markdown.review-comment",
-        label: t("审阅批注"),
-        precondition: "mdkReviewComment && !editorReadonly",
-        contextMenuGroupId: "9_markdown",
-        contextMenuOrder: 0,
-        run: () => callbacks.current.onReviewComment?.(),
-      }),
-      editor.addAction({
-        id: "mdk.markdown.syntax",
-        label: t("插入 Markdown 语法…"),
-        precondition: "mdkMarkdown && !editorReadonly",
-        contextMenuGroupId: "9_markdown",
-        contextMenuOrder: 1,
-        run: () => setPalette(true),
-      }),
-      ...[
-        { id: "bold", label: t("Markdown 加粗"), key: monaco.KeyCode.KeyB },
-        { id: "italic", label: t("Markdown 斜体"), key: monaco.KeyCode.KeyI },
-        { id: "link", label: t("Markdown 链接") },
-        { id: "fence", label: t("Markdown 代码块") },
-        { id: "table", label: t("Markdown 表格") },
-      ].map((action, index) =>
-        editor.addAction({
-          id: "mdk.markdown." + action.id,
-          label: action.label,
-          precondition: "mdkMarkdown && !editorReadonly",
-          contextMenuGroupId: "9_markdown",
-          contextMenuOrder: index + 2,
-          ...(action.key
-            ? { keybindings: [monaco.KeyMod.CtrlCmd | action.key] }
-            : {}),
-          run: () => runMarkdown(action.id),
-        }),
-      ),
-    ];
     const change = editor.onDidChangeModelContent(() => {
       if (updating.current) return;
       const model = editor.getModel();
@@ -609,7 +512,6 @@ export const SourceEditor = forwardRef<
       change.dispose();
       cursor.dispose();
       scroll.dispose();
-      actions.forEach((action) => action.dispose());
       const model = editor.getModel();
       editor.dispose();
       instance.current = null;
@@ -622,15 +524,11 @@ export const SourceEditor = forwardRef<
     };
   }, []);
   useEffect(() => {
-    reviewKey.current?.set(reviewEnabled);
-  }, [reviewEnabled]);
-  useEffect(() => {
     monaco.editor.setTheme(`mdk-${theme}`);
   }, [theme]);
   useEffect(() => {
     const editor = instance.current;
     if (!editor || !path) return;
-    markdownKey.current?.set(language(path) === "markdown");
     if (selected.current !== path) {
       const previousPath = selected.current;
       const previousModel = editor.getModel();
@@ -830,70 +728,5 @@ export const SourceEditor = forwardRef<
       if (editor.getModel()) marks.clear();
     };
   }, [diagnostic, path]);
-  useEffect(() => {
-    if (readOnly) setPalette(false);
-  }, [readOnly, path]);
-  return (
-    <>
-      <div className="monaco-source" ref={element} data-file={path} />
-      {palette && (
-        <EditorDialog
-          title={t("插入 Markdown 语法")}
-          onClose={() => {
-            setPalette(false);
-            instance.current?.focus();
-          }}
-        >
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              setPalette(false);
-              runMarkdown(syntaxId);
-            }}
-          >
-            <label>
-              {t("语法")}
-              <Select
-                aria-label={t("Markdown 语法")}
-                value={syntaxId}
-                onValueChange={setSyntaxId}
-              >
-                {[...new Set(markdownSyntax.map((s) => s.group))].map(
-                  (group) => (
-                    <optgroup key={group} label={group}>
-                      {markdownSyntax
-                        .filter((s) => s.group === group)
-                        .map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.label}
-                          </option>
-                        ))}
-                    </optgroup>
-                  ),
-                )}
-              </Select>
-            </label>
-            <pre className="syntax-example">
-              {markdownSyntax.find((s) => s.id === syntaxId)?.example}
-            </pre>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="button"
-                onClick={() => {
-                  setPalette(false);
-                  instance.current?.focus();
-                }}
-              >
-                {t("取消")}
-              </button>
-              <button className="button primary" type="submit">
-                {t("插入")}
-              </button>
-            </div>
-          </form>
-        </EditorDialog>
-      )}
-    </>
-  );
+  return <div className="monaco-source" ref={element} data-file={path} />;
 });

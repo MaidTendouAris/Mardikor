@@ -15,6 +15,7 @@ import {
 import {
   FileCode2,
   FilePlus2,
+  FileUp,
   FolderPlus,
   ListChecks,
   FolderSearch,
@@ -71,15 +72,15 @@ import {
 import { comparePosition } from "../../shared/outline";
 import { MAX_OUTLINE_DEPTH } from "../../shared/mdk-v2";
 import {
-  splitMarkdownByHeading,
   markdownHeadings,
   moveMarkdownSection,
+  splitMarkdownByHeading,
   requiresSourceMode,
   type MarkdownHeading,
   type SectionSide,
 } from "../../shared/markdown";
 import { defaultSettings } from "../../shared/defaults";
-import { isManuscript, nextManuscriptName } from "../../shared/workspace";
+import { isManuscript, isStandaloneFile, nextManuscriptName } from "../../shared/workspace";
 import {
   editorFileKind,
   editorView,
@@ -202,7 +203,7 @@ export const Workspace = forwardRef<
     savedOutline.current = loaded.contents.entries;
     displayProject(entries ? { ...loaded, contents: { ...loaded.contents, entries } } : loaded);
   }
-  const standalone = project?.format === "markdown";
+  const standalone = isStandaloneFile(project);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const publicationRef = useRef<PublicationHandle>(null);
   const [publicationDirty, setPublicationDirty] = useState(false);
@@ -773,11 +774,9 @@ export const Workspace = forwardRef<
     let current: Buffer | undefined = buffersRef.current[path];
     if (kind === "markdown" || kind === "text") {
       if (!current || (!reuse && current.content === current.saved)) {
-        const content = item
-          ? (await desktop().invoke("readText", file, path)).content
-          : loaded.projectId
-            ? ""
-            : stringify(loaded.settings);
+        const { content, encoding } = item
+          ? await desktop().invoke("readText", file, path)
+          : { content: loaded.projectId ? "" : stringify(loaded.settings), encoding: undefined };
         const latest = buffersRef.current[path];
         if (latest && latest !== current) current = latest;
         else {
@@ -785,6 +784,7 @@ export const Workspace = forwardRef<
             path,
             content,
             saved: item ? content : "",
+            encoding,
             pagination: current?.content === content ? current.pagination : undefined,
           };
           putBuffer(current);
@@ -801,7 +801,7 @@ export const Workspace = forwardRef<
       kind,
       view,
       current?.content,
-      loaded.format === "markdown",
+      isStandaloneFile(loaded),
       supportsReadingMode(loaded),
     );
     let heading: EditorGroupState["heading"];
@@ -870,9 +870,8 @@ export const Workspace = forwardRef<
       if (!loaded.files.some((f) => f.path === path && f.is_text)) continue;
       if (current.content !== current.saved) next[path] = { ...current, path };
       else {
-        const content = (await desktop().invoke("readText", file, path))
-          .content;
-        next[path] = { path, content, saved: content };
+        const { content, encoding } = await desktop().invoke("readText", file, path);
+        next[path] = { path, content, saved: content, encoding };
       }
     }
     buffersRef.current = next;
@@ -938,22 +937,25 @@ export const Workspace = forwardRef<
           ...(draft.text ? [draft.text] : []),
           ...(draft.texts ?? []),
         ];
+        const editableTexts = [];
         for (const text of texts) {
           let saved = "";
+          let encoding: string | undefined;
           try {
-            saved = (await desktop().invoke("readText", file, text.path))
-              .content;
+            ({ content: saved, encoding } = await desktop().invoke("readText", file, text.path));
           } catch {
             /* Missing source retained in recovery. */
           }
           if (!live) return;
-          putBuffer({ ...text, saved });
+          if (encoding && encoding !== "UTF-8") continue;
+          putBuffer({ ...text, saved, encoding });
+          editableTexts.push(text);
         }
-        if (texts.length) {
-          setActivePath(texts[0].path);
+        if (editableTexts.length) {
+          setActivePath(editableTexts[0].path);
           setTab("source");
-          if (texts.length > 1) {
-            const recovered = texts
+          if (editableTexts.length > 1) {
+            const recovered = editableTexts
               .slice(0, 2)
               .map((text) => newEditorGroup(text.path));
             groupsRef.current = recovered;
@@ -1034,7 +1036,7 @@ export const Workspace = forwardRef<
       for (const group of groupsRef.current) {
         const path =
           loaded.files.some((item) => item.path === group.path) ||
-          (group.path === "settings.toml" && loaded.format !== "markdown")
+          (group.path === "settings.toml" && !isStandaloneFile(loaded))
             ? group.path
             : fallback;
         const item = loaded.files.find((item) => item.path === path);
@@ -1042,10 +1044,10 @@ export const Workspace = forwardRef<
           !next[path] &&
           (item?.is_text || (path === "settings.toml" && !item))
         ) {
-          const content = item
-            ? (await desktop().invoke("readText", file, path)).content
-            : stringify(loaded.settings);
-          next[path] = { path, content, saved: item ? content : "" };
+          const { content, encoding } = item
+            ? await desktop().invoke("readText", file, path)
+            : { content: stringify(loaded.settings), encoding: undefined };
+          next[path] = { path, content, saved: item ? content : "", encoding };
         }
         updated.push({
           ...group,
@@ -1090,10 +1092,11 @@ export const Workspace = forwardRef<
   }, [diskChange, project?.revision, draftReady, dirty, busy]);
 
   async function saveDraftCopy() {
-    const extension = standalone ? ".md" : ".mdk";
+    const name = basename(file);
+    const extension = /.+(\.[^.]+)$/.exec(name)?.[1] ?? "";
     const output = await desktop().dialog(
-      standalone ? "save-markdown" : "save-project",
-      basename(file).replace(/\.(mdk|md)$/i, "") + t("-草稿") + extension,
+      project?.format === "text" ? "save-text" : standalone ? "save-markdown" : "save-project",
+      name.slice(0, name.length - extension.length) + t("-草稿") + extension,
     );
     if (!output) return;
     await desktop().invoke("copyDraft", file, output, makeSnapshot(undefined, { draft: true }));
@@ -1532,7 +1535,7 @@ export const Workspace = forwardRef<
   }
   function updateContent(path: string, content: string, pagination?: DocumentPages) {
     const current = buffersRef.current[path];
-    if (current && current.content !== content)
+    if (current && (!current.encoding || current.encoding === "UTF-8") && current.content !== content)
       putBuffer({ ...current, content, pagination });
   }
   function applyOutline(move: (entries: MdkEntry[]) => MdkEntry[]) {
@@ -1552,6 +1555,16 @@ export const Workspace = forwardRef<
     } catch (error) {
       notify(String(error).replace(/^Error: /, ""), true);
     }
+  }
+  async function importMarkdown() {
+    if (!projectRef.current || !(await flush())) return;
+    const result = await desktop().invoke("importMarkdown", file, projectRef.current.revision);
+    if (!result) return;
+    setProject(result.project);
+    setQuery("");
+    const first = result.entries[0];
+    await loadFile(first.path, result.project, "preview", activeId, first.id);
+    notify(t("已导入 {0} 篇 Markdown 文稿。", result.entries.length));
   }
   async function addEntry(parent?: MdkEntry) {
     if (parent && parent.position.split(".").length >= MAX_OUTLINE_DEPTH)
@@ -1592,9 +1605,10 @@ export const Workspace = forwardRef<
     await refreshBuffers(loaded);
     await loadFile(added.path, loaded);
   }
-  async function splitEntry() {
-    if (!project || !activeEntry || !buffer) return;
-    const parts = splitMarkdownByHeading(buffer.content);
+  async function splitEntry(entry: MdkEntry) {
+    const content = buffersRef.current[entry.path]?.content ??
+      (await desktop().invoke("readText", file, entry.path)).content;
+    const parts = splitMarkdownByHeading(content);
     if (parts.length < 2)
       throw new Error(t("至少需要两个同级的最浅层标题才能拆分。"));
     if (
@@ -1609,10 +1623,10 @@ export const Workspace = forwardRef<
       !(await flush())
     )
       return;
-    const loaded = await desktop().invoke("splitEntry", file, activeEntry.id);
+    const loaded = await desktop().invoke("splitEntry", file, entry.id);
     setProject(loaded);
     await refreshBuffers(loaded);
-    await loadFile(buffer.path, loaded);
+    await loadFile(entry.path, loaded);
     notify(t("已拆分为 {0} 篇文稿。", parts.length));
   }
   async function treeAction(
@@ -1621,6 +1635,7 @@ export const Workspace = forwardRef<
     entry?: MdkEntry,
   ) {
     if (!project) return;
+    if (action === "split-by-heading" && entry) return splitEntry(entry);
     if (action === "group") {
       if (!(await flush())) return;
       const title = await ask({
@@ -1874,15 +1889,7 @@ export const Workspace = forwardRef<
       // The editor handles visual actions after ProseMirror has read the
       // latest native selection. Workspace actions remain in capture phase.
       if (!action || isVisualShortcut(action)) return;
-      if (isExtensionShortcut(action)) {
-        // ProseMirror reads the current DOM selection before invoking its keymap.
-        const source = target?.closest(".monaco-source");
-        const groupId = source?.closest<HTMLElement>("[data-editor-group]")?.dataset.editorGroup;
-        if (!groupId || !groupEditors.current[groupId]?.extensionShortcut(action.id, event.repeat)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
+      if (isExtensionShortcut(action)) return;
       const state = shortcutActions.current;
       if (!event.repeat) {
         if (action.id === "save") void state.saveDocument();
@@ -1964,7 +1971,8 @@ export const Workspace = forwardRef<
       className={`editor-workspace ${project?.mode === "00" ? "mode-default" : ""} ${busy ? "is-busy" : ""} ${!deliveryOpen && tab === "reader" && supportsReadingMode(project) && reading.style.hideSidebars ? "reader-hide-sidebars" : ""}`}
     >
       {project && Object.values(buffers)
-        .filter(buffer => (buffer.path === "mimetype" || /\.(?:json|toml)$/i.test(buffer.path)) &&
+        .filter(buffer => (!buffer.encoding || buffer.encoding === "UTF-8") &&
+          (buffer.path === "mimetype" || /\.(?:json|toml)$/i.test(buffer.path)) &&
           (buffer.content !== buffer.saved || groups.some(group => group.path === buffer.path && group.tab === "source")))
         .map(buffer => (
           <SourceIssueMessage
@@ -1990,7 +1998,7 @@ export const Workspace = forwardRef<
               onValueChange={(value) => void execute(() => setMode(value))}
             >
               <option value="00">
-                {standalone ? t("单 Markdown 文件") : t("00 通用")}
+                {project?.format === "text" ? t("独立文本文件") : standalone ? t("单 Markdown 文件") : t("00 通用")}
               </option>
               <option value="01">{t("01 书籍")}</option>
               <option value="02">{t("02 漫画")}</option>
@@ -2073,6 +2081,15 @@ export const Workspace = forwardRef<
                     </button>
                     <button
                       className="icon-button"
+                      aria-label={t("导入 Markdown")}
+                      title={t("导入 Markdown")}
+                      disabled={busy || !project || standalone || project.readonly}
+                      onClick={() => void execute(importMarkdown)}
+                    >
+                      <FileUp size={16} />
+                    </button>
+                    <button
+                      className="icon-button"
                       aria-label={t("新建分组")}
                       title={t("新建分组")}
                       disabled={
@@ -2134,6 +2151,8 @@ export const Workspace = forwardRef<
               busy={busy}
               readOnly={standalone || project?.readonly}
               showResources={!!project && !standalone}
+              splitByHeading={project?.mode === "01" &&
+                (project.projectId !== undefined || settings.mode.book.split_by_heading)}
               resourceProject={file}
               fileSelection={fileSelection}
               onFileSelection={setFileSelection}
@@ -2149,6 +2168,7 @@ export const Workspace = forwardRef<
           />
           <HeadingOutline
             headings={headings}
+            v2={v2}
             findMatches={findOutline?.matching}
             findActive={findOutline?.active}
             active={activeHeading}
@@ -2302,7 +2322,7 @@ export const Workspace = forwardRef<
               <span className="save-label">{t("保存")}</span>
               {saveKey && <kbd>{saveKey}</kbd>}
             </button>
-            <button
+            {project?.format !== "text" && <button
               ref={deliveryButton}
               className={`button small ${deliveryOpen ? "" : "primary"}`}
               aria-expanded={deliveryOpen}
@@ -2311,7 +2331,7 @@ export const Workspace = forwardRef<
             >
               {deliveryOpen ? <ArrowLeft size={14} /> : <Send size={14} />}
               {deliveryOpen ? t("返回文稿") : t("校验与导出")}
-            </button>
+            </button>}
           </div>
         </div>
         {diskChange && (
@@ -2356,7 +2376,7 @@ export const Workspace = forwardRef<
             )}
           </div>
         )}
-        {(deliveryOpen || publicationDirty || publicationBusy) && project && (
+        {(deliveryOpen || publicationDirty || publicationBusy) && project && project.format !== "text" && (
           <Delivery
             key={file}
             hidden={!deliveryOpen}
@@ -2443,7 +2463,13 @@ export const Workspace = forwardRef<
                 notify={notify}
                 execute={execute}
                 saveDocument={saveDocument}
-                openFile={(path, fragment) => selectFile(path, group.id, undefined, fragment)}
+                openFile={(path, fragment) => {
+                  if (!standalone && editorFileKind(project, path) === "text") {
+                    setQuery("");
+                    setTreeView("files");
+                  }
+                  return selectFile(path, group.id, undefined, fragment);
+                }}
                 onFindState={(results, hit) => {
                   setFindStates((previous) => {
                     if (
@@ -2513,7 +2539,6 @@ export const Workspace = forwardRef<
                 }}
                 importResources={() => insertFromPicker(group.id)}
                 pasteImage={(image) => pasteImage(group.id, image)}
-                splitEntry={splitEntry}
                 setSettings={setSettings}
                 setSettingsDirty={setSettingsDirty}
                 patch={(patch) => patchGroup(group.id, patch)}

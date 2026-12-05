@@ -1,6 +1,6 @@
 import type { MdkProject, SaveSnapshot, SourceLocation } from "../../shared/mdk";
 import type { DocumentPosition } from "../../shared/document-position";
-import { isManuscript } from "../../shared/workspace";
+import { isManuscript, isStandaloneFile } from "../../shared/workspace";
 import { canEditVisually } from "./document-size";
 import type { DocumentPages } from "./document-pages";
 
@@ -8,7 +8,7 @@ export type EditorTab = "source" | "write" | "preview" | "reader" | "settings";
 export function supportsReadingMode(project: MdkProject | null) {
   return (
     !!project &&
-    project.format !== "markdown" &&
+    !isStandaloneFile(project) &&
     (project.projectId !== undefined ||
       project.mode === "01" ||
       project.mode === "02")
@@ -17,11 +17,11 @@ export function supportsReadingMode(project: MdkProject | null) {
 export function editorFileKind(project: MdkProject | null, path: string) {
   const file = project?.files.find((item) => item.path === path);
   if (file?.kind === "directory") return;
-  if (file && (/\.svg$/i.test(path) || !file.is_text)) return "media";
+  if (file && !file.is_text) return "media";
   if (file?.is_text) return isManuscript(project, path) ? "markdown" : "text";
   if (
     project &&
-    project.format !== "markdown" &&
+    !isStandaloneFile(project) &&
     ["settings.toml", "publication.toml"].includes(path)
   )
     return "text";
@@ -45,6 +45,7 @@ export interface TextBuffer {
   path: string;
   content: string;
   saved: string;
+  encoding?: string;
   pagination?: DocumentPages;
 }
 export interface EditorGroupState {
@@ -80,7 +81,7 @@ export function textSnapshot(
   buffers: TextBuffer[],
 ): Pick<SaveSnapshot, "text" | "texts"> {
   const texts = buffers
-    .filter((b) => b.content !== b.saved)
+    .filter((b) => b.content !== b.saved && (!b.encoding || b.encoding === "UTF-8"))
     .map(({ path, content }) => ({ path, content }));
   return texts.length === 1
     ? { text: texts[0] }

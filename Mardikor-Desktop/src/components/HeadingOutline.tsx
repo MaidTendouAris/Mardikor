@@ -1,5 +1,5 @@
 import { t } from "../../shared/i18n";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -11,7 +11,10 @@ import {
   type MarkdownHeading,
   type SectionSide,
 } from "../../shared/markdown";
+import type { HeadingPart } from "../../shared/mdk-anchors";
 import { EditorMenu } from "./EditorMenu";
+import { renderOutlineMath } from "../services/preview";
+import { usePreviewMath } from "../services/preview-math";
 
 type SectionMove = (
   from: MarkdownHeading,
@@ -20,8 +23,26 @@ type SectionMove = (
 ) => boolean;
 const headingDragType = "application/x-mardikor-outline-heading";
 
+const FormulaHeadingLabel = memo(function FormulaHeadingLabel({
+  parts,
+  v2,
+}: { parts: HeadingPart[]; v2: boolean }) {
+  return (
+    <span className="heading-outline-label">
+      {parts.map(({ kind, value }, index) => kind === "math" ? (
+        <span
+          className="heading-outline-formula"
+          key={index}
+          dangerouslySetInnerHTML={{ __html: renderOutlineMath(value, v2) }}
+        />
+      ) : value)}
+    </span>
+  );
+});
+
 export function HeadingOutline({
   headings,
+  v2,
   active,
   onSelect,
   enabled,
@@ -33,6 +54,7 @@ export function HeadingOutline({
   moved,
 }: {
   headings: MarkdownHeading[];
+  v2: boolean;
   active: number;
   onSelect: (heading: MarkdownHeading) => void;
   enabled: boolean;
@@ -44,6 +66,7 @@ export function HeadingOutline({
   moved?: { index: number };
 }) {
   const [collapsed, setCollapsed] = useState(false);
+  const mathReady = usePreviewMath(!collapsed && headings.some((heading) => heading.label));
   const list = useRef<HTMLDivElement>(null);
   const drag = useRef<{ move: SectionMove; heading: MarkdownHeading } | null>(
     null,
@@ -289,6 +312,7 @@ export function HeadingOutline({
                     event.dataTransfer.setData(headingDragType, "move");
                     event.dataTransfer.effectAllowed = "move";
                   }}
+                  aria-label={heading.label ? "H" + heading.level + " " + heading.title : undefined}
                   title={heading.title}
                   data-heading-line={heading.line}
                   data-find-match={
@@ -299,7 +323,9 @@ export function HeadingOutline({
                   }
                 >
                   <span className="heading-level">H{heading.level}</span>
-                  <span>{heading.title || t("无标题")}</span>
+                  {mathReady && heading.label
+                    ? <FormulaHeadingLabel parts={heading.label} v2={v2} />
+                    : <span className="heading-outline-label">{heading.title || t("无标题")}</span>}
                 </button>
                 {movable && (
                   <button

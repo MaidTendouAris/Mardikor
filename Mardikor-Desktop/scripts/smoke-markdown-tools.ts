@@ -373,6 +373,10 @@ try {
   await page.keyboard.press("Enter");
   await expect(editedCode).toHaveClass(/language-python/);
   expect(await editedCode.textContent()).toBe(originalCode);
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect
+    .poll(() => mdk.readMdkTextFile(file, "markdown/001.md").content)
+    .toContain("````python");
   await page.getByRole("tab", { name: "源码", exact: true }).click();
   let content = mdk.readMdkTextFile(file, "markdown/001.md").content;
   expect(content).toMatch(/###### (?:\[)?\*\*文字\*\*/);
@@ -387,31 +391,12 @@ try {
   await expect(page.locator(".monaco-source .view-lines")).toContainText(
     "源码文字",
   );
+  await page.keyboard.press("Shift+F10");
+  await expect(page.getByRole("menuitem", { name: /Markdown 加粗|插入 Markdown 语法/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await page.keyboard.press("Control+End");
   await page.keyboard.press("Shift+Home");
-  await page.keyboard.press("Shift+F10");
-  await page.getByRole("menuitem", { name: /Markdown 加粗/ }).click();
-  await expect(page.locator(".monaco-source .view-lines")).toContainText(
-    "**源码文字**",
-  );
-  await page.getByRole("textbox", { name: "源码编辑器", exact: true }).focus();
-  await expect(
-    page.getByRole("menuitem", { name: /Markdown 加粗/ }),
-  ).toBeHidden();
-  await page.keyboard.press("Shift+F10");
-  await page
-    .getByRole("menuitem", { name: "插入 Markdown 语法…", exact: true })
-    .click();
-  const syntax = page.getByRole("dialog", {
-    name: "插入 Markdown 语法",
-    exact: true,
-  });
-  await selectOption(
-    page,
-    syntax.getByLabel("Markdown 语法", { exact: true }),
-    "rule",
-  );
-  await syntax.getByRole("button", { name: "插入", exact: true }).click();
+  await page.keyboard.insertText("**源码文字**\n\n---\n");
   await page.getByRole("tab", { name: "编辑", exact: true }).click();
   await expect(page.locator(".document-body")).toHaveAttribute(
     "aria-readonly",

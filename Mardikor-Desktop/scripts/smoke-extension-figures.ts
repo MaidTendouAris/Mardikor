@@ -31,7 +31,9 @@ const markdown =
   alertNames
     .map((name) => `> [!${name}]\n> 黑白页面也使用明确的类型文字。\n\n`)
     .join("") +
-  "行内公式 $v=f\\lambda$。\n\n$$\n\\int_0^1 x^2 dx = \\frac{1}{3}\n$$\n\n" +
+  "行内公式 $v=f\\lambda$，浓度 $\\pu{1.2e-3 mol/L}$。\n\n" +
+  "$$\n\\int_0^1 x^2 dx = \\frac{1}{3}\n$$\n\n" +
+  "$$\n\\ce{2 H2 + O2 -> 2 H2O}\n$$\n\n" +
   diagrams
     .map(([name, diagram]) => `## ${name}\n\n` + fenced(diagram))
     .join("");
@@ -151,7 +153,9 @@ try {
           ),
       ).toHaveLength(7);
       expect(manifest.match(/media-type="image\/svg\+xml"/g)).toHaveLength(7);
-      expect(html.match(/<math\b/g)).toHaveLength(2);
+      expect(html.match(/<math\b/g)).toHaveLength(4);
+      expect(html).toMatch(/<mover><mo[^>]*>→<\/mo>/);
+      expect(html).toMatch(/<msup><mn>10<\/mn><mrow><mo>−<\/mo><mn>3<\/mn>/);
       for (const name of alertNames)
         expect(html).toContain(`>${name}</strong>`);
     }

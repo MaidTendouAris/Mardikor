@@ -1,7 +1,7 @@
 import type { MdkProject } from "../../shared/mdk";
 import type { MarkdownHeading } from "../../shared/markdown";
 import { comparePosition } from "../../shared/outline";
-import { isManuscript } from "../../shared/workspace";
+import { isManuscript, isStandaloneFile } from "../../shared/workspace";
 
 export type FindScope = "document" | "branch" | "project";
 export interface FindAnchor {
@@ -31,7 +31,7 @@ export function searchPaths(
   );
   const paths = new Set(files.map((file) => file.path));
   const current = paths.has(anchor.path) ? [anchor.path] : [];
-  if (scope === "document" || project.format === "markdown") return current;
+  if (scope === "document" || isStandaloneFile(project)) return current;
   const entries = project.contents.entries
     .filter((entry) => paths.has(entry.path))
     .sort((a, b) => comparePosition(a.position, b.position));

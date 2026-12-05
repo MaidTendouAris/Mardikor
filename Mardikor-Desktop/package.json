@@ -1,6 +1,6 @@
 {
   "name": "mardikor",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "A portable creative workspace for MDK projects.",
   "author": "Mardikor",
   "private": true,
@@ -70,6 +70,7 @@
     "@vscode/markdown-it-katex": "1.1.2",
     "@xmldom/xmldom": "0.9.12",
     "adm-zip": "^0.6.1",
+    "chardet": "2.2.0",
     "electron-updater": "6.8.12",
     "jsonc-parser": "^3.3.1",
     "katex": "0.16.47",

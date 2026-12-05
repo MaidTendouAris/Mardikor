@@ -177,6 +177,7 @@ const markRule: RuleInline = (state, silent) => {
       if (!silent) {
         const token = state.push("mdk_mark", "", 0);
         token.content = src.slice(pos + 2, i);
+        token.meta = { start: pos, raw: src.slice(pos, i + 2) };
         token.children = [];
         state.md.inline.parse(
           token.content,
@@ -329,7 +330,7 @@ function autolinks(parser: MarkdownIt) {
       if (!silent) {
         const open = state.push("link_open", "a", 1);
         open.attrSet("href", parser.normalizeLink(link.url));
-        open.meta = { literalAutolink: true };
+        open.meta = { literalAutolink: true, start: state.pos, raw: state.src.slice(state.pos, link.end) };
         state.push("text", "", 0).content = link.label;
         state.push("link_close", "a", -1);
       }

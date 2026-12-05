@@ -36,9 +36,10 @@ import type { InsertionSource } from "./insertion-assets";
 import { AppState } from "./state";
 import { t, appLocale, resolveAppLocale, setAppLocale } from "../shared/i18n";
 import { containsControl, validatePath } from "../shared/schema";
+import { isTableLayoutUpdate } from "../shared/table-layout";
 import { isDocumentPosition, type DocumentPosition } from "../shared/document-position";
 import { insertionFormats, isPackagedResourceDrag } from "../shared/resources";
-import { isMarkdownFile, isSupportedDocument, numberedManuscriptName } from "../shared/workspace";
+import { isMarkdownFile, isMdkFile, isSupportedDocument, numberedManuscriptName } from "../shared/workspace";
 import * as markdownFile from "./markdown-file";
 import { watchProjectFile } from "./project-watch";
 import { openPdfPreviewWindow, pdfPreviewScheme } from "./pdf-preview-window";
@@ -422,6 +423,22 @@ function createHandlers(context: DocumentWindow): MdkCommands {
     reorderEntries: mdk.reorderMdkEntries,
     splitEntry: mdk.splitMdkEntry,
     importResource: mdk.importMdkResource,
+    importMarkdown: async (file, revision) => {
+      const source = path.resolve(file);
+      if (context.activeProject !== source || !/^[a-f0-9]{64}$/.test(revision))
+        throw new mdk.MdkRevisionError();
+      const result = await dialog.showOpenDialog(context.window, {
+        title: t("导入 Markdown"),
+        properties: ["openFile", "multiSelections"],
+        filters: [{ name: t("Markdown 文件"), extensions: ["md", "markdown"] }],
+      });
+      if (result.canceled || !result.filePaths.length || context.window.isDestroyed()) return null;
+      if (context.activeProject !== source) throw new mdk.MdkRevisionError();
+      if (windowAccess(context, source)) return mdk.importMdkMarkdown(file, result.filePaths, revision);
+      return runArchiveTask<ReturnType<typeof mdk.importMdkMarkdown>>(
+        context, "importMarkdown", [file, result.filePaths, revision],
+      );
+    },
     createResourceFolder: mdk.createMdkResourceFolder,
     renameResource: mdk.renameMdkResource,
     deleteResource: mdk.deleteMdkResource,
@@ -646,6 +663,7 @@ const counts: Record<keyof MdkCommands, [number, number]> = {
   reorderEntries: [2, 2],
   splitEntry: [2, 2],
   importResource: [3, 3],
+  importMarkdown: [2, 2],
   createResourceFolder: [4, 4],
   renameResource: [4, 4],
   deleteResource: [3, 3],
@@ -1064,7 +1082,7 @@ function registerIpc() {
     if (!activeProject || typeof entry !== "string")
       throw new Error(t("当前文件无效。"));
     const target =
-      isMarkdownFile(activeProject) &&
+      !isMdkFile(activeProject) &&
       entry &&
       entry !== path.basename(activeProject)
         ? markdownFile.resolveLocalMarkdownPath(activeProject, entry)
@@ -1218,6 +1236,7 @@ function registerIpc() {
         "splitEntry",
         "importResource",
         "insertResources",
+        "importMarkdown",
         "saveText",
         "addPublicationPreset",
         "updateSettings",
@@ -1231,7 +1250,7 @@ function registerIpc() {
       const backgroundSave = command === "saveSnapshot";
       const threaded =
         context.pendingAccess?.file !== source &&
-        (backgroundSave || (archiveTasks.has(command) && !isMarkdownFile(source) &&
+        (backgroundSave || (archiveTasks.has(command) && (command === "pack" || isMdkFile(source)) &&
           !windowAccess(context, source) &&
           (command === "pack" || command === "saveMdkPublication" || largeArchive(source) ||
             (command === "importResource" && largeArchive(args[1] as string)))));
@@ -1263,7 +1282,7 @@ function registerIpc() {
       const handler =
         command !== "checkPackDirectory" &&
         command !== "pack" &&
-        isMarkdownFile(source)
+        !isMdkFile(source)
           ? standaloneHandlers[command]
           : handlers[command];
       if (!handler)
@@ -1295,8 +1314,8 @@ function registerIpc() {
         if (!context.access) access?.key.fill(0);
         state.remember(
           args[0],
-          isMarkdownFile(source)
-            ? "markdown"
+          !isMdkFile(source)
+            ? isMarkdownFile(source) ? "markdown" : "text"
             : (result as { mode: string }).mode,
         );
         watchActiveProject(context, source);
@@ -1330,6 +1349,7 @@ function registerIpc() {
           "open-project",
           "save-project",
           "save-markdown",
+          "save-text",
           "save-pdf",
           "save-epub",
           "save-mdke",
@@ -1349,15 +1369,16 @@ function registerIpc() {
                 extensions: [kind === "save-pdf" ? "pdf" : "epub"],
               },
             ]
-          : kind === "save-markdown"
+          : kind === "save-text"
+            ? [{ name: t("所有文件"), extensions: ["*"] }]
+            : kind === "save-markdown"
             ? [{ name: t("Markdown 文件"), extensions: ["md"] }]
             : kind === "open-project" || kind === "open-file"
               ? [
-                  { name: kind === "open-file" ? t("支持的文件") : "Mardikor / Markdown",
-                    extensions: kind === "open-file"
-                      ? ["mdk", "mdke", "md", ...standaloneMediaExtensions]
-                      : ["mdk", "mdke", "md"] },
-                  ...(kind === "open-file" ? [{ name: t("图片和视频"), extensions: standaloneMediaExtensions }] : []),
+                  ...(kind === "open-file" ? [
+                    { name: t("所有文件"), extensions: ["*"] },
+                    { name: t("图片和视频"), extensions: standaloneMediaExtensions },
+                  ] : [{ name: "Mardikor / Markdown", extensions: ["mdk", "mdke", "md"] }]),
                   { name: t("MDKE 分发包"), extensions: ["mdke"] },
                   { name: t("MDK 工程"), extensions: ["mdk"] },
                   { name: t("Markdown 文件"), extensions: ["md"] },
@@ -1365,7 +1386,7 @@ function registerIpc() {
               : [{ name: t("Mardikor 工程"), extensions: ["mdk"] }];
       let selected: string | undefined;
       if (
-        ["save-project", "save-markdown", "save-pdf", "save-epub", "save-mdke"].includes(
+        ["save-project", "save-markdown", "save-text", "save-pdf", "save-epub", "save-mdke"].includes(
           kind,
         )
       ) {
@@ -1407,6 +1428,15 @@ function registerIpc() {
     for (const file of recent)
       context.approvedFiles.add(path.resolve(file.path));
     return recent;
+  });
+  ipcMain.handle("app:table-layouts", (event, file, change) => {
+    const context = verifySender(event);
+    if (typeof file !== "string" || context.activeProject !== path.resolve(file)) return {};
+    if (change !== undefined) {
+      if (!isTableLayoutUpdate(change)) return {};
+      validatePath(change.document);
+    }
+    return state.tableLayouts(context.activeProject, change);
   });
   ipcMain.handle("app:document-position", (event, file) => {
     const context = verifySender(event);
@@ -1501,7 +1531,7 @@ function openStandaloneMedia(file: string, kind: ReturnType<typeof standaloneMed
 
 function openExternalFile(file: string) {
   const kind = standaloneMediaKind(file);
-  if (!kind && !isSupportedDocument(file)) return false;
+  if (!kind && !isSupportedDocument(file) && !markdownFile.canOpenSourceFile(file)) return false;
   const full = path.resolve(file);
   if (!acceptingFiles) pendingFiles.push(full);
   else if (!kind) createWindow(full);

@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { fallbackFontFile, isFontFile, systemFontName } from "../shared/fonts";
-import katex from "katex";
+import katex from "../shared/katex";
 import math from "@vscode/markdown-it-katex";
 import Token from "markdown-it/lib/token.mjs";
 import { locateMarkdownIssues } from "./markdown-diagnostics";

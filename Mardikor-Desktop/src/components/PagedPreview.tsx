@@ -1,4 +1,4 @@
-import { enhanceDiagrams } from "../services/preview-diagrams";
+import { enhancePreviewContent } from "../services/preview-content";
 import { t } from "../../shared/i18n";
 import { CurrentMessage } from "./MessageCenter";
 import { usePreviewPlayback } from "./usePreviewPlayback";
@@ -227,7 +227,7 @@ function PreviewSlice({
   );
   const html = output?.html ?? "";
   const markup = useMemo(() => ({ __html: html }), [html]);
-  useEffect(() => element.current ? enhanceDiagrams(element.current) : undefined, [html]);
+  useEffect(() => element.current ? enhancePreviewContent(element.current) : undefined, [html]);
   const playback = usePreviewPlayback(element, playbackFile, args[5], html);
 
   return output?.error ? (

@@ -19,6 +19,7 @@ Mardikor 是本地 Markdown 与 MDK 编辑器。桌面端可以编辑单个 Mark
 | 查阅内容 | 文档 |
 | --- | --- |
 | 格式与示例 | [MDK v2 规范](docs/MDK%20Format%20Specification%20v2.md) · [设置字段参考](docs/MDK%20v2%20Settings%20Reference.md) · [可打包的示例工程](docs/examples/v2/README.md) |
+| Markdown 语法与呈现 | [桌面端渲染规范](<docs/Markdown Rendering Specification v1.md>) · [MDK v2 扩展语法](<docs/MDK v2 Markdown Syntax Extensions v1.md>) |
 | 访问保护与压缩分发 | [MDKP / MDKE 封装规范](docs/MDK%20Protection%20and%20MDKE%20Specification%20v1.md) |
 | 旧格式与迁移 | [MDK v1 规范](docs/MDK%20Format%20Specification%20v1.md) · [迁移记录](docs/MIGRATION.md) |
 

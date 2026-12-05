@@ -48,29 +48,12 @@ try {
   await expect(page.locator(".mdk-mermaid-figure img")).toBeVisible();
   await expect(page.locator("math")).toBeVisible();
   await page.getByRole("tab", { name: "源码", exact: true }).click();
-  const sourceTools = page
-    .locator(".source-toolbar")
-    .getByRole("region", { name: "Markdown 扩展", exact: true })
-    .getByRole("button", { name: "查看和启用扩展", exact: true });
-  await expect(sourceTools).toBeVisible();
-  await sourceTools.click();
-  await expect(
-    page.getByRole("dialog", { name: "Markdown 扩展声明", exact: true }),
-  ).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(sourceTools).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".source-toolbar")).toHaveCount(0);
   const source = page.getByRole("textbox", { name: "源码编辑器", exact: true });
   await source.focus();
-  await page.keyboard.press("Control+End");
   await page.keyboard.press("Shift+F10");
-  await page.getByRole("menuitem", { name: "审阅批注", exact: true }).click({ delay: 130 });
-  await page.getByRole("textbox", { name: "添加审阅批注", exact: true }).fill("源码右键批注");
-  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
-  const sourceLines = page.locator(".monaco-source .view-lines");
-  await expect(sourceLines).toContainText("{>>源码右键批注<<}");
-  await source.focus();
-  await page.keyboard.press("Control+z");
-  await expect(sourceLines).not.toContainText("源码右键批注");
+  await expect(page.getByRole("menuitem", { name: "审阅批注", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await page.getByRole("tab", { name: "编辑", exact: true }).click();
   const ribbon = page.getByRole("toolbar", { name: "正文格式", exact: true });
   const extensionArea = ribbon.getByRole("region", { name: "Markdown 扩展", exact: true });
@@ -132,6 +115,14 @@ try {
   await expect(body.locator(".mdk-review-comment")).toContainText(
     "是否注明基准面",
   );
+  const mdkComment = body.locator(".mdk-review-comment").filter({ hasText: "是否注明基准面" });
+  await mdkComment.click();
+  const commentForm = body.getByRole("form", { name: "编辑审阅批注" });
+  await commentForm.getByLabel("批注内容").fill("分页中的批注");
+  await commentForm.getByRole("button", { name: "确定" }).click();
+  await expect(body.locator(".mdk-review-comment").filter({ hasText: "分页中的批注" })).toBeVisible();
+  await page.keyboard.press("Control+z");
+  await expect(mdkComment).toBeVisible();
   const paragraph = body.getByText("添加批注的 é 文本 📝", { exact: true });
   await paragraph.click();
   await page.keyboard.press("Home");
@@ -245,9 +236,13 @@ try {
 }
 
 const markdownFile = path.join(run, "standalone-review.md");
+const visualReview = "可直接编辑{==重点==}{>>重复意见<<}，建议{~~三天~>五天~~}，{++新增++}和{--旧稿--}，==永久标记==。";
+const complexReview = "**加粗文字**后有{>>复杂批注<<}和代码 `{++字面++}`。";
 const standaloneSource =
   sample +
-  "\r\n\r\n:::warning\r\n旧提示容器。\r\n:::\r\n\r\n独立文稿可编辑段落";
+  "\r\n\r\n:::warning\r\n旧提示容器。\r\n:::\r\n\r\n" +
+  [visualReview, visualReview, complexReview, "> [!NOTE]\r\n> 原提示正文",
+    "[^visual]: 原脚注正文", "测试术语\r\n: 原释义", "独立文稿可编辑段落"].join("\r\n\r\n");
 await fs.writeFile(markdownFile, standaloneSource, "utf8");
 async function launchStandalone() {
   const app = await electron.launch({
@@ -270,11 +265,75 @@ new AppState(path.join(run, "standalone-profile")).preferences({
   directorySyncThreshold: 200,
 });
 const standalone = await launchStandalone();
-const standaloneEdited = standaloneSource + "已改";
+const standaloneEdited = standaloneSource
+  .replace(
+    visualReview + "\r\n\r\n" + visualReview,
+    visualReview + "\r\n\r\n" + ("前缀" + visualReview
+      .replace("{>>重复意见<<}", "{>>第二条已改<<}")
+      .replace("{~~三天~>五天~~}", "{~~三天~>六天~~}")
+      .replace("==永久标记==", "==核对单位==")),
+  )
+  .replace("{>>复杂批注<<}", "{>>可就地修改<<}")
+  .replace("> [!NOTE]\r\n> 原提示正文", "> [!WARNING]\r\n> 新提示正文")
+  .replace("[^visual]: 原脚注正文", "[^visual]: 新脚注正文")
+  .replace(": 原释义", ": 新释义") + "已改";
 try {
   await standalone.page
     .getByRole("tab", { name: "编辑", exact: true })
     .evaluate((button: HTMLButtonElement) => button.click());
+  const visualBody = standalone.page.locator(".document-body");
+  const reviewParagraphs = visualBody.locator("p").filter({
+    has: standalone.page.locator(".rich-extension-inline .mdk-review-comment", { hasText: "重复意见" }),
+  });
+  await expect(reviewParagraphs).toHaveCount(2);
+  const secondReview = reviewParagraphs.nth(1);
+  await secondReview.click({ position: { x: 11, y: 8 } });
+  await standalone.page.keyboard.press("Home");
+  await standalone.page.keyboard.insertText("前缀");
+  await expect(secondReview).toContainText("前缀可直接编辑");
+  async function editVisual(
+    trigger: ReturnType<typeof visualBody.getByRole>,
+    title: string,
+    field: string,
+    value: string,
+  ) {
+    await trigger.click();
+    const form = visualBody.getByRole("form", { name: title });
+    await form.getByLabel(field, { exact: true }).fill(value);
+    await form.getByRole("button", { name: "确定", exact: true }).click();
+    await expect(form).toHaveCount(0);
+  }
+  await editVisual(secondReview.getByRole("button", { name: "编辑审阅批注" }),
+    "编辑审阅批注", "批注内容", "第二条已改");
+  const editedParagraph = visualBody.locator("p").filter({
+    has: standalone.page.locator(".mdk-review-comment", { hasText: "第二条已改" }),
+  });
+  await expect(editedParagraph).toHaveCount(1);
+  await editVisual(editedParagraph.getByRole("button", { name: "编辑替换建议" }),
+    "编辑替换建议", "建议文字", "六天");
+  for (const [title, action] of [["编辑修订增补", "接受"], ["编辑修订删除", "拒绝"], ["编辑替换建议", "接受"], ["编辑审阅高亮", "移除审阅高亮"]] as const) {
+    const trigger = editedParagraph.getByRole("button", { name: title, exact: true });
+    await trigger.click();
+    await visualBody.getByRole("form", { name: title }).getByRole("button", { name: action, exact: true }).click();
+    await expect(trigger).toHaveCount(0);
+    await standalone.page.keyboard.press("Control+z");
+    await expect(trigger).toBeVisible();
+  }
+  await editVisual(editedParagraph.getByRole("button", { name: "编辑永久高亮" }),
+    "编辑永久高亮", "正文文字", "核对单位");
+  await editVisual(visualBody.locator(".mdk-review-comment").filter({ hasText: "复杂批注" }),
+    "编辑审阅批注", "批注内容", "可就地修改");
+  const alertBlock = visualBody.locator(".rich-extension-block").filter({ hasText: "原提示正文" });
+  await alertBlock.getByRole("button", { name: "编辑提示块" }).click();
+  const alertForm = visualBody.getByRole("form", { name: "编辑提示块" });
+  await alertForm.getByLabel("提示类型").selectOption("WARNING");
+  await alertForm.getByLabel("提示内容").fill("新提示正文");
+  await alertForm.getByRole("button", { name: "确定" }).click();
+  await expect(visualBody.locator(".mdk-alert.mdk-warning")).toContainText("新提示正文");
+  await editVisual(visualBody.locator(".rich-extension-block").filter({ hasText: "原脚注正文" })
+    .getByRole("button", { name: "编辑脚注内容" }), "编辑脚注内容", "脚注内容", "新脚注正文");
+  await editVisual(visualBody.locator(".rich-extension-block").filter({ hasText: "原释义" })
+    .getByRole("button", { name: "编辑定义" }), "编辑定义", "释义", "新释义");
   const other = standalone.page
     .locator(".document-body")
     .getByText("独立文稿可编辑段落", { exact: true });
@@ -305,9 +364,11 @@ try {
     .getByRole("tab", { name: "预览", exact: true })
     .click();
   await expect(
-    standaloneReopened.page.locator(".mdk-review-comment"),
-  ).toContainText("是否注明基准面");
-  await expect(standaloneReopened.page.locator(".mdk-warning")).toContainText(
+    standaloneReopened.page.locator(".mdk-review-comment").filter({ hasText: "是否注明基准面" }),
+  ).toBeVisible();
+  await expect(standaloneReopened.page.locator(".mdk-review-comment").filter({ hasText: "第二条已改" })).toBeVisible();
+  await expect(standaloneReopened.page.locator(".mdk-review-replacement").filter({ hasText: "六天" })).toBeVisible();
+  await expect(standaloneReopened.page.locator(".mdk-warning").filter({ hasText: "旧提示容器" })).toContainText(
     "旧提示容器",
   );
   await expect(
@@ -316,7 +377,7 @@ try {
   await expect(standaloneReopened.page.locator("math")).toBeVisible();
   expect(await fs.readFile(markdownFile, "utf8")).toBe(standaloneEdited);
   console.log(
-    "standalone Markdown preserves CRLF, review source and legacy containers across edit, save and reopen",
+    "inline review and highlight, structured extension fields, repeated comments, undo, and exact CRLF across save and reopen",
   );
 } finally {
   await standaloneReopened.app.close();

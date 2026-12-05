@@ -5,6 +5,7 @@ import { serialize, deserialize } from "node:v8";
 import { openRecovery, sealRecovery, type EnvelopeKey } from "./envelope";
 import type { SaveSnapshot } from "../shared/mdk";
 import { defaultResumePromptSeconds, maxResumePromptSeconds, type Preferences, type RecentProject } from "../shared/desktop";
+import { isTableLayoutUpdate, type TableLayouts, type TableLayoutUpdate } from "../shared/table-layout";
 import { isDocumentPosition, type DocumentPosition } from "../shared/document-position";
 import {
   appThemes,
@@ -63,6 +64,7 @@ export class AppState {
     windowSize?: WindowSize;
   };
   private recoveryTargets = new Map<string, string>();
+  private tableWidths = new Map<string, [string, TableLayoutUpdate]>();
   private positions = new Map<string, DocumentPosition>();
   private recoveryClaims = new Map<string, string>();
   constructor(directory: string) {
@@ -78,6 +80,14 @@ export class AppState {
         for (const pair of saved.positions) {
           if (Array.isArray(pair) && typeof pair[0] === "string" && isDocumentPosition(pair[1]))
             this.positions.set(pair[0], pair[1]);
+        }
+      }
+      if (Array.isArray(saved.tableWidths)) {
+        for (const pair of saved.tableWidths.slice(-2048)) {
+          if (Array.isArray(pair) && typeof pair[0] === "string" && isTableLayoutUpdate(pair[1])) {
+            const [project, change] = pair;
+            this.tableWidths.set(JSON.stringify([project, change.document, change.table]), [project, change]);
+          }
         }
       }
       this.value.reading = normalizeReadingPreferences(saved.reading);
@@ -146,6 +156,25 @@ export class AppState {
   }
   recent() {
     return this.value.recent;
+  }
+  tableLayouts(file: string, change?: TableLayoutUpdate): TableLayouts {
+    const absolute = path.resolve(file);
+    const project = process.platform === "win32" ? absolute.toLowerCase() : absolute;
+    if (change) {
+      const key = JSON.stringify([project, change.document, change.table]);
+      this.tableWidths.delete(key);
+      this.tableWidths.set(key, [project, change]);
+      const oldest = this.tableWidths.keys().next().value;
+      if (this.tableWidths.size > 2048 && oldest !== undefined) this.tableWidths.delete(oldest);
+      this.save();
+      return {};
+    }
+    const layouts: TableLayouts = Object.create(null);
+    for (const [owner, entry] of this.tableWidths.values()) {
+      if (owner !== project) continue;
+      (layouts[entry.document] ??= Object.create(null))[entry.table] = entry.widths;
+    }
+    return layouts;
   }
   documentPosition(file: string, position?: DocumentPosition) {
     const absolute = path.resolve(file);
@@ -400,7 +429,7 @@ export class AppState {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const temp = `${this.file}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temp, JSON.stringify({ ...this.value, positions: [...this.positions] }, null, 2), {
+      fs.writeFileSync(temp, JSON.stringify({ ...this.value, positions: [...this.positions], tableWidths: [...this.tableWidths.values()] }, null, 2), {
         flag: "wx",
       });
       fs.renameSync(temp, this.file);

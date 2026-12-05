@@ -1,12 +1,15 @@
-import { Node, type Editor } from "@tiptap/core";
+import { Node, type Editor, type JSONContent } from "@tiptap/core";
+import { t } from "../../shared/i18n";
+import { attachExtensionControl, attachReviewControls, permanentHighlightDraft, structuredExtensionDraft } from "./rich-extension-controls";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type Token from "markdown-it/lib/token.mjs";
 import { createMdkMarkdownParser } from "../../shared/markdown-parser";
 import type { MarkdownExtensionEnv } from "../../shared/markdown-extensions";
-import { enablePreviewMath, mayContainMath, renderPreview } from "./preview";
+import { mayContainMath, renderPreview } from "./preview";
+import { loadPreviewMath } from "./preview-math";
 import type { MdkSettings } from "../../shared/mdk";
 import { markdownFeatures } from "../../shared/markdown-features";
-import { enhanceDiagrams } from "./preview-diagrams";
+import { enhancePreviewContent } from "./preview-content";
 
 const parser = createMdkMarkdownParser(false);
 const placeholder = "\ue000MDK-SOURCE:";
@@ -14,7 +17,41 @@ const extended = (token: Token): boolean =>
   token.type.startsWith("mdk_") ||
   token.type.startsWith("math_") ||
   token.type === "dl_open" ||
+  !!token.meta?.literalAutolink ||
   !!token.children?.some(extended);
+
+const inlineKinds = new Set(["mdk_review", "mdk_mark", "math_inline", "mdk_note_ref"]);
+
+function editableParagraph(source: string, root: Token, inline: Token | undefined): JSONContent[] | undefined {
+  // Only promote paragraphs whose inline spelling we can reproduce exactly.
+  // Complex Markdown stays in a lossless rendered block with contextual controls.
+  if (root.type !== "paragraph_open" || source !== inline?.content || /[\r\n]/.test(source)) return;
+  const children = inline.children ?? [];
+  const content: JSONContent[] = [];
+  let offset = 0;
+  let extension = false;
+  for (let i = 0; i < children.length; i++) {
+    const token = children[i];
+    if (token.type === "text") {
+      if (/[\\`*_[\]~&<>]/.test(token.content) || !source.startsWith(token.content, offset)) return;
+      if (token.content) content.push({ type: "text", text: token.content });
+      offset += token.content.length;
+      continue;
+    }
+    const literal = token.type === "link_open" && token.meta?.literalAutolink;
+    if (!literal && !inlineKinds.has(token.type)) return;
+    const raw: unknown = token.meta?.raw;
+    if (typeof raw !== "string" || token.meta.start !== offset || !source.startsWith(raw, offset)) return;
+    if (literal) {
+      if (children[i + 1]?.type !== "text" || children[i + 2]?.type !== "link_close") return;
+      i += 2;
+    }
+    content.push({ type: "mdkInlineExtension", attrs: { source: raw, kind: token.type } });
+    extension = true;
+    offset += raw.length;
+  }
+  if (extension && offset === source.length) return content;
+}
 
 export function markdownSourceBlocks(source: string, features: readonly string[] | undefined) {
   const tokens = parser.parse(source.replace(/^\ufeff/, ""), {
@@ -46,23 +83,25 @@ export function richExtensionSource(
   for (const end of source.matchAll(/\r\n|\r|\n/g))
     lines.push(end.index + end[0].length);
   let root: Token | undefined;
-  const protectedRoots = new Set<Token>();
+  const protectedRoots = new Map<Token, Token>();
   for (const token of tokens) {
     if (token.level === 0 && token.map) root = token;
-    if (root && extended(token)) protectedRoots.add(root);
+    if (root && extended(token)) protectedRoots.set(root, token);
   }
-  const spans = [...protectedRoots].map(({ map }) => ({
-    from: lines[map![0]],
-    to: lines[map![1]] ?? source.length,
+  const spans = [...protectedRoots].map(([root, inline]) => ({
+    root,
+    inline: inline?.type === "inline" ? inline : undefined,
+    from: lines[root.map![0]],
+    to: lines[root.map![1]] ?? source.length,
   }));
   let result = source;
-  for (const { from, to } of spans.reverse()) {
+  for (const { root, inline, from, to } of spans.reverse()) {
     const raw = source.slice(from, to);
     const body = raw.replace(/(?:\r\n|\r|\n)$/, "");
     result =
       result.slice(0, from) +
       placeholder +
-      encodeURIComponent(body) +
+      encodeURIComponent(JSON.stringify({ source: body, kind: root.type, content: editableParagraph(body, root, inline) })) +
       "\n" +
       raw.slice(body.length) +
       result.slice(to);
@@ -77,19 +116,25 @@ export function richFootnoteNumbers(source: string, features: readonly string[] 
   return env.parsedFootnoteNumbers ?? {};
 }
 
-export function richSourceBlock(
+export function richSourceExtensions(
   settings: () => MdkSettings,
-  edit: (source: string) => void,
+  features: () => readonly string[] | undefined,
+  edit: (position: number, source: string) => void,
+  replace: (position: number, source: string, value: string) => boolean,
   resolveResource: (source: string) => Promise<string>,
   noteNumbers: () => Record<string, number>,
   openFootnote: (label: string) => void,
 ) {
-  return Node.create({
+  const attributes = () => ({
+    source: { default: "", rendered: false },
+    kind: { default: "", rendered: false },
+  });
+  const block = Node.create({
     name: "mdkSourceBlock",
     group: "block",
     atom: true,
     selectable: true,
-    addAttributes: () => ({ source: { default: "", rendered: false } }),
+    addAttributes: attributes,
     renderHTML: ({ node }) => [
       "div",
       { "data-mdk-source-block": "" },
@@ -110,94 +155,128 @@ export function richSourceBlock(
           return {
             type: "mdkSourceBlock",
             raw,
-            text: decodeURIComponent(raw.trimEnd().slice(placeholder.length)),
+            data: JSON.parse(decodeURIComponent(raw.trimEnd().slice(placeholder.length))),
           };
         } catch {
           return;
         }
       },
     },
-    parseMarkdown: (token) => ({
-      type: "mdkSourceBlock",
-      attrs: { source: token.text },
-    }),
+    parseMarkdown: (token) => token.data.content
+      ? { type: "paragraph", content: token.data.content }
+      : { type: "mdkSourceBlock", attrs: { source: token.data.source, kind: token.data.kind } },
     renderMarkdown: (node) => node.attrs?.source ?? "",
-    addNodeView() {
-      return ({ node, editor }) => {
-        const dom = document.createElement("div");
-        dom.className = "rich-extension-block";
-        dom.contentEditable = "false";
-        const preview = document.createElement("div");
-        const source = String(node.attrs.source);
-        let live = true;
-        let stop = () => {};
-        const updatePreview = () => {
-          stop();
-          const current = settings();
-          preview.innerHTML = renderPreview(
-            source,
-            current,
-            "",
-            undefined,
-            "",
-            undefined,
-            !current.v2,
-            undefined,
-            { headingOffset: 0, priorHeadingLevels: [], visualFootnotes: noteNumbers() },
-          );
-          for (const image of preview.querySelectorAll<HTMLImageElement>(
-            "img[data-mdk-ref]",
-          ))
-            void resolveResource(image.dataset.mdkRef ?? "")
-              .then((value) => {
-                if (live && value) image.src = value;
-              })
-              .catch(() => {
-                /* The original alternative text remains visible. */
-              });
-          stop = enhanceDiagrams(preview);
-        };
-        if (source.includes("[^")) dom.addEventListener("mdk-footnotes-change", updatePreview);
-        dom.addEventListener("click", (event) => {
-          const link = (event.target as HTMLElement).closest<HTMLElement>("[data-rich-note-link]");
-          const label = link?.dataset.richNoteLink;
-          if (!label) return;
-          const target = editor.view.dom.querySelector<HTMLElement>(`[data-rich-note="${CSS.escape(label)}"]`);
-          if (target) {
-            target.focus();
-            target.scrollIntoView({ block: "center" });
-          } else openFootnote(label);
-        });
-        updatePreview();
-        if (mayContainMath(source))
-          void Promise.all([
-            import("@vscode/markdown-it-katex"),
-            import("katex"),
-          ]).then(([math, katex]) => {
-            if (!live) return;
-            enablePreviewMath(math.default, katex.default);
-            updatePreview();
-          });
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "button small";
-        button.textContent = "编辑扩展原文";
-        button.title = "保留 Markdown 原文的扩展块";
-        button.addEventListener("click", () => {
-          if (editor.isEditable) edit(source);
-        });
-        dom.append(preview, button);
-        return {
-          dom,
-          ignoreMutation: () => true,
-          destroy: () => {
-            live = false;
-            stop();
-          },
-        };
-      };
-    },
+    addNodeView() { return ({ node, editor, getPos }) => view(node, editor, getPos, false); },
   });
+  const inline = Node.create({
+    name: "mdkInlineExtension",
+    group: "inline",
+    inline: true,
+    atom: true,
+    selectable: true,
+    addAttributes: attributes,
+    renderHTML: ({ node }) => ["span", { "data-mdk-inline-extension": "" }, node.attrs.source],
+    renderMarkdown: (node) => node.attrs?.source ?? "",
+    addNodeView() { return ({ node, editor, getPos }) => view(node, editor, getPos, true); },
+  });
+
+  function view(node: ProseMirrorNode, editor: Editor, getPos: () => number | undefined, inline: boolean) {
+    const dom = document.createElement(inline ? "span" : "div");
+    dom.className = inline ? "rich-extension-inline" : "rich-extension-block";
+    dom.contentEditable = "false";
+    const preview = document.createElement(inline ? "span" : "div");
+    const controls = document.createElement(inline ? "span" : "div");
+    controls.className = "rich-extension-controls";
+    const { source, kind } = node.attrs as { source: string; kind: string };
+    const editable = () => editor.isEditable;
+    const apply = (value: string) => {
+      const position = getPos();
+      return position !== undefined && editable() && replace(position, source, value);
+    };
+    const editSource = () => {
+      const position = getPos();
+      if (position !== undefined && editable()) edit(position, source);
+    };
+    let live = true;
+    let stop = () => {};
+    const updatePreview = () => {
+      stop();
+      const current = settings();
+      preview.innerHTML = renderPreview(
+        source,
+        current,
+        "",
+        undefined,
+        "",
+        undefined,
+        !current.v2,
+        undefined,
+        { headingOffset: 0, priorHeadingLevels: [], visualFootnotes: noteNumbers() },
+      );
+      if (inline && preview.firstElementChild?.tagName === "P")
+        preview.replaceChildren(...preview.firstElementChild.childNodes);
+      attachReviewControls(preview, source, features(), controls, editable, apply);
+      const mark = kind === "mdk_mark" && preview.querySelector<HTMLElement>(".mdk-permanent-mark");
+      if (mark) attachExtensionControl(mark, controls, permanentHighlightDraft(source, (candidate) =>
+        parser.parseInline(candidate, { markdownFeatures: features() })[0].children?.some(
+          (token) => token.type === "mdk_mark" && token.meta.raw === candidate,
+        ) ?? false), editable, apply);
+      if (kind === "math_inline") {
+        preview.title = t("编辑 TeX 原文");
+        preview.onclick = editSource;
+      }
+      for (const image of preview.querySelectorAll<HTMLImageElement>(
+        "img[data-mdk-ref]",
+      ))
+        void resolveResource(image.dataset.mdkRef ?? "")
+          .then((value) => {
+            if (live && value) image.src = value;
+          })
+          .catch(() => {
+            /* The original alternative text remains visible. */
+          });
+      stop = enhancePreviewContent(preview);
+    };
+    if (source.includes("[^")) dom.addEventListener("mdk-footnotes-change", updatePreview);
+    dom.addEventListener("click", (event) => {
+      const link = (event.target as HTMLElement).closest<HTMLElement>("[data-rich-note-link]");
+      const label = link?.dataset.richNoteLink;
+      if (!label) return;
+      const target = editor.view.dom.querySelector<HTMLElement>(`[data-rich-note="${CSS.escape(label)}"]`);
+      if (target) {
+        target.focus();
+        target.scrollIntoView({ block: "center" });
+      } else openFootnote(label);
+    });
+    updatePreview();
+    if (mayContainMath(source))
+      void loadPreviewMath().then((ready) => {
+        if (live && ready) updatePreview();
+      });
+    dom.append(preview, controls);
+    if (!inline) {
+      const draft = structuredExtensionDraft(source, kind);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button small rich-extension-source";
+      button.textContent = t(draft?.title ?? (kind === "math_block" ? "编辑 TeX 原文"
+        : kind === "mdk_mermaid" ? "编辑 Mermaid 原文" : "编辑 Markdown"));
+      if (draft) attachExtensionControl(button, controls, draft, editable, apply);
+      else button.onclick = editSource;
+      dom.append(button);
+    }
+    return {
+      dom,
+      stopEvent: (event: Event) => event.target instanceof Element &&
+        !!event.target.closest(".rich-extension-edit, .rich-extension-trigger, .rich-extension-source, .rich-footnote-ref"),
+      ignoreMutation: () => true,
+      destroy() {
+        live = false;
+        stop();
+      },
+    };
+  }
+  return [block, inline];
 }
 
 function serialized(

@@ -22,6 +22,7 @@ const publicationSources = [
   "shared/fonts.ts",
   "shared/publication-v2.ts",
   "shared/settings-v2.ts",
+  "shared/katex.ts",
   "shared/markdown-parser.ts",
   "shared/markdown-extensions.ts",
   "shared/markdown-features.ts",

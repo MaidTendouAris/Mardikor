@@ -76,7 +76,7 @@ import {
 import type { PreviewArgs } from "../services/preview-page";
 import { followPreviewLink } from "../services/document-links";
 import { resolveReference } from "../../shared/references";
-import { isManuscript } from "../../shared/workspace";
+import { isManuscript, isStandaloneFile } from "../../shared/workspace";
 import {
   requiresSourceMode,
   type MarkdownHeading,
@@ -105,7 +105,8 @@ import { ExtensionToolbar, type ExtensionToolbarHandle } from "./ExtensionToolba
 import { parse } from "smol-toml";
 import { inspectManifest } from "../../shared/mdk-v2";
 import { allMarkdownFeatures, markdownFeatures, supportsMarkdownFeature } from "../../shared/markdown-features";
-import { enhanceDiagrams } from "../services/preview-diagrams";
+import { watchTableLayouts } from "../services/table-layout";
+import { enhancePreviewContent } from "../services/preview-content";
 import { usePreviewPlayback } from "./usePreviewPlayback";
 import { markdownTask } from "../services/markdown-tasks";
 import { reservedSectionNumbers } from "../../shared/heading-numbering";
@@ -130,7 +131,7 @@ import type { Ask, Notify } from "../App";
 import type { ReadingChange, ReadingPreferences } from "../../shared/reading";
 import type { ResolvedAppTheme } from "../../shared/desktop";
 import {
-  browserFormatKeys, extensionShortcuts, shortcutFromEvent, shortcutKey, visualShortcuts, type ExtensionShortcutId,
+  browserFormatKeys, extensionShortcuts, shortcutFromEvent, shortcutKey, visualShortcuts,
   type ShortcutOverrides,
 } from "../../shared/shortcuts";
 import type { RichToolbarHandle } from "./RichToolbar";
@@ -145,7 +146,6 @@ const SourceEditor = lazy(async () => {
 const noMarkdownFeatures: readonly string[] = [];
 
 export interface EditorGroupHandle {
-  extensionShortcut: (id: ExtensionShortcutId, repeat: boolean) => boolean;
   find: (target?: Element | null) => boolean;
   scrollTo: (ratio: number) => void;
   jumpHeading: (heading: MarkdownHeading) => void;
@@ -196,7 +196,6 @@ interface Props {
   updateSectionContent: (content: string, pagination?: DocumentPages) => void;
   importResources: () => Promise<void>;
   pasteImage: (image: File) => Promise<void>;
-  splitEntry: () => Promise<void>;
   setSettings: (settings: MdkSettings) => void;
   setSettingsDirty: (dirty: boolean) => void;
   patch: (patch: Partial<EditorGroupState>) => void;
@@ -249,7 +248,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       updateSectionContent,
       importResources,
       pasteImage,
-      splitEntry,
       setSettings,
       setSettingsDirty,
       patch,
@@ -269,12 +267,14 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     } = group;
     const isMarkdown = !!buffer && isManuscript(project, buffer.path);
     const fileKind = editorFileKind(project, activePath);
-    const readOnly = !!project?.readonly || !!project?.files.find((item) => item.path === activePath)?.readonly;
+    const sourceEncoding = buffer?.encoding ?? project?.encoding;
+    const legacyEncoding = !!sourceEncoding && sourceEncoding !== "UTF-8";
+    const readOnly = legacyEncoding || !!project?.readonly || !!project?.files.find((item) => item.path === activePath)?.readonly;
     const markdown = isMarkdown ? buffer.content : "";
     const latestMarkdown = useRef(markdown);
     latestMarkdown.current = markdown;
     const visualAvailable = isMarkdown && canEditVisually(markdown);
-    const standalone = project?.format === "markdown";
+    const standalone = isStandaloneFile(project);
     const interpretedFeatures = settings.markdownFeatures ?? (standalone ? allMarkdownFeatures : noMarkdownFeatures);
     const [detected, setDetected] = useState<{ source: string; features: string[] }>();
     const [noteTarget, setNoteTarget] = useState<{ path: string; label: string }>();
@@ -342,6 +342,11 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       [headings],
     );
     const host = useRef<HTMLElement>(null);
+    useEffect(() => {
+      if (!host.current || !file) return;
+      return watchTableLayouts(host.current, activePath, (change) =>
+        window.mardikor?.tableLayouts(file, change) ?? Promise.resolve({}));
+    }, [file, activePath]);
     const previewRef = useRef<HTMLElement>(null);
     const pagedPreview = useRef<PagedPreviewHandle>(null);
     const reader = useRef<DocumentReaderHandle>(null);
@@ -485,7 +490,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       onScroll(ratio);
     }
     const codeBuffer = buffer;
-    const contentDirty = !!buffer && buffer.content !== buffer.saved;
     const large = isMarkdown && isLargeDocument(markdown);
     const activeEntry =
       project?.contents.entries.find((entry) => entry.id === group.entryId) ??
@@ -548,20 +552,24 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     const currentMedia: EditorMediaTarget | undefined = fileKind === "media" && (currentMediaKind || !standalone)
       ? { kind: currentMediaKind ?? "attachment", path: activePath, reference: activePath }
       : undefined;
+    const isTextAttachment = (media: EditorMediaTarget) => !!media.path &&
+      media.kind === "attachment" && editorFileKind(project, media.path) === "text";
     async function viewMedia(media: EditorMediaTarget) {
       if (media.path === null) {
         notify(t("媒体查看器仅支持工程内或 Markdown 目录内的本地资源。"), true);
         return;
       }
       try {
-        await desktop().openMedia(file, media.path, media.kind);
+        if (isTextAttachment(media)) await openFile(media.path);
+        else await desktop().openMedia(file, media.path, media.kind);
       } catch (error) {
         notify(desktopErrorMessage(error), true);
       }
     }
     function openPreviewTarget(target: string, fragment?: string) {
-      if (standalone || target === CONTENTS_MARKDOWN_PATH ||
-        (isManuscript(project, target) && project?.files.some(({ path }) => path === target)) ||
+      const kind = editorFileKind(project, target);
+      if (standalone || kind === "markdown" || kind === "text" ||
+        target === CONTENTS_MARKDOWN_PATH ||
         project?.contents.documents?.some(({ path }) => path === target) ||
         project?.contents.entries.some(({ path }) => path === target)) {
         void openFile(target, fragment);
@@ -606,7 +614,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         const href = anchor?.dataset.mdkLink ?? anchor?.getAttribute("href");
         if (media) {
           items.push(
-            { id: "view-media", label: previewMediaLabel(media.kind), run: () => void viewMedia(media) },
+            { id: "view-media", label: isTextAttachment(media) ? t("打开链接") : previewMediaLabel(media.kind), run: () => void viewMedia(media) },
             {
               id: "copy-reference",
               label: media.inlineImage ? t("复制图片地址") : t("复制链接地址"),
@@ -955,7 +963,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       () => ({ __html: previewHtml }),
       [previewHtml],
     );
-    useEffect(() => previewRef.current ? enhanceDiagrams(previewRef.current) : undefined, [previewHtml, tab, splitPreview, unsupported]);
+    useEffect(() => previewRef.current ? enhancePreviewContent(previewRef.current) : undefined, [previewHtml, tab, splitPreview, unsupported]);
     const inlinePlayback = usePreviewPlayback(
       previewRef,
       (tab === "source" && splitPreview) || (tab === "write" && unsupported) ? file : undefined,
@@ -1233,7 +1241,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
-        extensionShortcut: (id, repeat) => tab === "source" && (extensionToolbar.current?.run(id, repeat) ?? false),
         find: openFind,
         scrollTo,
         jumpHeading(heading) {
@@ -1402,12 +1409,22 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         interpretedFeatures, from, to, part);
       if (selection) return { start: start + selection.start, end: start + selection.end };
     }
-    const extensionTools = isMarkdown && (tab === "source" || tab === "write") && <ExtensionToolbar
+    function extensionStart(position: number, source: string) {
+      const point = extensionSelection({ from: position, to: position });
+      if (!point || !markdown.startsWith(source, point.start))
+        throw new Error(t("扩展内容的位置已改变，请重新打开编辑控件。"));
+      return point.start;
+    }
+    function replaceExtensionAt(start: number, source: string, value: string) {
+      applyExtensionSource(markdown, markdown.slice(0, start) + value +
+        markdown.slice(start + source.length));
+    }
+    const extensionTools = isMarkdown && tab === "write" && <ExtensionToolbar
       key={activePath} ref={extensionToolbar} shortcutOverrides={shortcutOverrides} source={markdown} file={file} path={activePath} enabled={interpretedFeatures} required={declarations?.required ?? []}
       manuscripts={project?.files.filter(({ path, kind }) => kind !== "directory" && path.startsWith("markdown/") && path.endsWith(".md")).map(({ path }) => path) ?? []}
       unknown={[...(declarations?.required ?? []), ...(declarations?.optional ?? [])].filter((token) => !supportsMarkdownFeature(token) && token !== "mdk.settings-full@1")}
       standalone={standalone} readOnly={readOnly || editingBlocked}
-      variant={tab === "source" ? "source" : unsupported ? "fallback" : "ribbon"}
+      variant={unsupported ? "fallback" : "ribbon"}
       ask={ask} notify={notify}
       selection={extensionSelection}
       apply={async (expected, next, feature) => {
@@ -1439,12 +1456,24 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           content={text}
           settings={settings}
           standalone={standalone}
-          editExtension={(source) => void (async () => {
-            const start = markdown.indexOf(source);
-            if (start < 0 || markdown.indexOf(source, start + 1) >= 0) throw new Error("该片段有多个相同位置，请在源码编辑器中编辑。");
-            const next = await ask({ title: "编辑扩展原文", initial: source, input: true, multiline: true });
-            if (next !== null) applyExtensionSource(markdown, markdown.slice(0, start) + next.replace(/\r\n?|\n/g, source.match(/\r\n|\r|\n/)?.[0] ?? "\n") + markdown.slice(start + source.length));
+          editExtension={(position, source) => void (async () => {
+            const start = extensionStart(position, source);
+            const next = await ask({ title: t("编辑 Markdown"), initial: source, input: true, multiline: true });
+            if (next !== null) {
+              const eol = source.match(/\r\n|\r|\n/)?.[0] ?? markdown.match(/\r\n|\r|\n/)?.[0] ?? "\n";
+              replaceExtensionAt(start, source, next.replace(/\r\n|\r|\n/g, eol));
+            }
           })().catch((error) => notify(String(error), true))}
+          replaceExtension={(position, source, value) => {
+            try {
+              replaceExtensionAt(extensionStart(position, source), source, value);
+              richEditor?.commands.focus();
+              return true;
+            } catch (error) {
+              notify(String(error), true);
+              return false;
+            }
+          }}
           chapterPosition={
             project?.mode === "01" && settings.mode.book.chapter_numbering
               ? activeEntry?.position
@@ -1662,7 +1691,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           <div className="document-view-actions">
             {project &&
               tab !== "settings" &&
-              (isMarkdown || project.format !== "markdown") && (
+              (isMarkdown || !standalone) && (
                 <button
                   type="button"
                   className="icon-button"
@@ -1810,37 +1839,9 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                   }
                   data-document-path={buffer?.path}
                 >
-                  <div className="source-toolbar">
-                    <span>{codeBuffer.path}</span>
-                    <span>
-                      {project?.encoding ?? "UTF-8"} ·{" "}
-                      {codeBuffer.content.includes("\r\n") ? "CRLF" : "LF"}
-                    </span>
-                    {isMarkdown &&
-                      project?.mode === "01" &&
-                      (project?.projectId !== undefined ||
-                        settings.mode.book.split_by_heading) &&
-                      activeEntry && (
-                        <button
-                          className="button small"
-                          disabled={busy}
-                          onClick={() => void execute(splitEntry)}
-                        >
-                          {t("按标题拆分")}
-                        </button>
-                      )}
-                    <button
-                      className="button small"
-                      disabled={busy || !contentDirty}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => void saveDocument()}
-                    >
-                      {t("保存源码")}
-                    </button>
-                    {tab === "source" && extensionTools}
-                  </div>
-                  {tab === "source" && active && project?.encoding === "GB18030" && (
-                    <CurrentMessage level="warning" source={codeBuffer.path} text={t("修改后保存时将转为 UTF-8。")} />
+                  {tab === "source" && active && legacyEncoding && (
+                    <CurrentMessage level="warning" source={codeBuffer.path}
+                      text={t("检测到编码：{0}。当前文件为只读。请在第三方编辑器中编辑，或转为 UTF-8 后重试。", sourceEncoding)} />
                   )}
                   {tab === "source" && active && ["contents.toml", "mimetype"].includes(codeBuffer.path) && (
                     <CurrentMessage level={directoryDirty && codeBuffer.path === "contents.toml" ? "warning" : "info"}
@@ -1856,9 +1857,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                     }
                   >
                     <SourceEditor
-                      onReviewComment={tab === "source" && isMarkdown
-                        ? () => extensionToolbar.current?.run("extension-comment", false)
-                        : undefined}
                       theme={theme}
                       ref={sourceEditor}
                       modelPool={modelPool}
@@ -1894,7 +1892,6 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                       }
                       path={codeBuffer.path}
                       value={codeBuffer.content}
-                      files={project?.files ?? []}
                       zoom={group.zoom}
                       largeDocument={large}
                       mdkV2Mode={project?.projectId ? project.mode : undefined}

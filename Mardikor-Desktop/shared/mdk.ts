@@ -125,8 +125,8 @@ export interface ProjectFile {
 
 export interface MdkProject {
   protected?: boolean;
-  format?: "mdk" | "markdown";
-  encoding?: "UTF-8" | "GB18030";
+  format?: "mdk" | "markdown" | "text";
+  encoding?: string;
   revision: string;
   projectId?: string;
   features?: { required: string[]; optional: string[] };
@@ -192,6 +192,7 @@ export interface EntryContent {
 export interface TextFileContent {
   path: string;
   content: string;
+  encoding?: string;
 }
 
 export interface EntryPositionUpdate {

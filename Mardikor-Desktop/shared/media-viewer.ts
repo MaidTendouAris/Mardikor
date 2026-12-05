@@ -78,6 +78,7 @@ export function previewMediaMime(path: string) {
 }
 
 export function standaloneMediaKind(file: string) {
+  if (/\.svg$/i.test(file)) return;
   const kind = previewMediaKind(previewMediaMime(file));
   return kind === "image" || kind === "video" ? kind : undefined;
 }

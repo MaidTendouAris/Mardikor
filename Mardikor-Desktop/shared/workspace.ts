@@ -2,7 +2,10 @@ import type { MdkProject } from "./mdk";
 import { t } from "./i18n";
 
 export const isMarkdownFile = (file: string) => /\.md$/i.test(file);
+export const isMdkFile = (file: string) => /\.(mdk|mdke)$/i.test(file);
 export const isSupportedDocument = (file: string) => /\.(mdk|mdke|md)$/i.test(file);
+export const isStandaloneFile = (project: Pick<MdkProject, "format"> | null) =>
+  project?.format === "markdown" || project?.format === "text";
 export function isManuscript(project: Pick<MdkProject, "format"> | null, file: string) {
   return (
     isMarkdownFile(file) &&

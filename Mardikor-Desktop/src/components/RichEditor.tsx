@@ -1,5 +1,5 @@
 import { allMarkdownFeatures, markdownFeatures } from "../../shared/markdown-features";
-import { preserveRichSource, richExtensionSource, richFootnoteNumbers, richSourceBlock } from "../services/rich-extension-source";
+import { preserveRichSource, richExtensionSource, richFootnoteNumbers, richSourceExtensions } from "../services/rich-extension-source";
 import { t } from "../../shared/i18n";
 import { keyboardComposing } from "../../shared/shortcuts";
 import {
@@ -93,6 +93,7 @@ export function RichEditor({
   sectionRef,
   standalone,
   editExtension,
+  replaceExtension,
   openFootnote,
 }: {
   content: string;
@@ -110,7 +111,8 @@ export function RichEditor({
   onShortcut: (event: KeyboardEvent) => boolean;
   sectionRef: Ref<RichSectionHandle>;
   standalone?: boolean;
-  editExtension: (source: string) => void;
+  editExtension: (position: number, source: string) => void;
+  replaceExtension: (position: number, source: string, value: string) => boolean;
   openFootnote: (label: string) => void;
   pageWindow?: {
     pages: RichPage[];
@@ -132,8 +134,8 @@ export function RichEditor({
     [documentView.content, documentView.pagination, features],
   );
   const noteKey = JSON.stringify(footnotes);
-  const tools = useRef({ settings, features, editExtension, footnotes, openFootnote });
-  tools.current = { settings, features, editExtension, footnotes, openFootnote };
+  const tools = useRef({ settings, features, editExtension, replaceExtension, footnotes, openFootnote });
+  tools.current = { settings, features, editExtension, replaceExtension, footnotes, openFootnote };
   const parseContent = (source: string) => richExtensionSource(source, tools.current.features).replace(/^\ufeff/, "");
   const changeRef = useRef(onChange);
   const shortcut = useRef(onShortcut);
@@ -172,9 +174,11 @@ export function RichEditor({
   const [extensions] = useState(() => [
     ...editorExtensions((src) => resolveRef.current(src), !!pageWindow, true,
       () => !!tools.current.features?.includes(markdownFeatures.headings)),
-    richSourceBlock(
+    ...richSourceExtensions(
       () => tools.current.settings,
-      (source) => tools.current.editExtension(source),
+      () => tools.current.features,
+      (position, source) => tools.current.editExtension(position, source),
+      (position, source, value) => tools.current.replaceExtension(position, source, value),
       (source) => resolveRef.current(source),
       () => tools.current.footnotes,
       (label) => tools.current.openFootnote(label),
@@ -375,7 +379,7 @@ export function RichEditor({
     // Shared buffers update sibling groups; local typing preserves the selection.
   }, [editor, revision, content, featureKey]);
   useLayoutEffect(() => {
-    editor?.view.dom.querySelectorAll(".rich-extension-block").forEach((node) =>
+    editor?.view.dom.querySelectorAll(".rich-extension-block, .rich-extension-inline").forEach((node) =>
       node.dispatchEvent(new Event("mdk-footnotes-change")),
     );
   }, [editor, noteKey]);

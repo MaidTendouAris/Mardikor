@@ -1,4 +1,4 @@
-import katex from "katex";
+import katex from "../shared/katex";
 import legacyMath from "@vscode/markdown-it-katex";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -270,6 +270,26 @@ test("10 automatic and explicit heading IDs coexist, with all conflict locations
   );
 });
 
+test("outline math has a separate display label and preserves heading destinations", () => {
+  const reaction = String.raw`\ce{CaCO3 -> CaO + CO2}`;
+  const source = "## 反应 $" + reaction + "$ {#reaction}\n## `$E=mc^2$`";
+  const [formula, literal] = markdownHeadings(source, true, all);
+  assert.equal(formula.title, "反应 " + reaction);
+  assert.equal(formula.anchor, "h-反应-cecaco3-cao-co2");
+  assert.equal(formula.authorId, "reaction");
+  assert.deepEqual(formula.label, [
+    { kind: "text", value: "反应 " },
+    { kind: "math", value: reaction },
+  ]);
+  assert.equal(literal.label, undefined);
+  assert.equal(markdownHeadings(source, true, [feature.headings])[0].label, undefined);
+  for (const standalone of [false, true]) {
+    const [heading] = markdownHeadings("## [反应][ref] $" + reaction + "$\n\n[ref]: /reaction", false, undefined, standalone);
+    assert.equal(heading.label?.filter(({ kind }) => kind === "text").map(({ value }) => value).join(""), "反应 ");
+    assert.deepEqual(heading.label?.filter(({ kind }) => kind === "math"), [{ kind: "math", value: reaction }]);
+  }
+});
+
 test("11 definition lists keep multiple definitions, continuation blocks, and attachment checks", () => {
   const source =
     "潮位\n: 第一释义。\n: 第二释义。\n\n    [原始记录](../resources/other/missing.bin)\n\n普通话：不触发。";
@@ -490,7 +510,8 @@ test("renaming a unique explicit ID updates local and cross-manuscript links in 
 test("standalone legacy formula tokens coexist with review and alert extensions", () => {
   enablePreviewMath(legacyMath, katex);
   const source =
-    "# 安装 {#setup}\n\n$y=x^2$ {>>审阅<<}\n\n:::warning\n旧提示\n:::\n\n> [!TIP]\n> 新提示";
+    "# 安装 {#setup}\n\n$y=x^2$ {>>审阅<<}\n\n:::warning\n旧提示\n:::\n\n> [!TIP]\n> 新提示\n\n" +
+    "浓度 $\\pu{1.2e-3 mol/L}$\n\n$$\n\\ce{2 H2 + O2 -> 2 H2O}\n$$";
   const html = renderPreview(
     source,
     undefined,
@@ -501,6 +522,8 @@ test("standalone legacy formula tokens coexist with review and alert extensions"
     true,
   );
   assert.match(html, /<math/);
+  assert.match(html, /<mover><mo[^>]*>→<\/mo>/);
+  assert.match(html, /<msup><mn>10<\/mn><mrow><mo>−<\/mo><mn>3<\/mn>/);
   assert.match(html, /mdk-review-comment/);
   assert.match(html, /旧提示/);
   assert.match(html, /mdk-alert mdk-tip/);

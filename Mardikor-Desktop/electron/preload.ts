@@ -220,6 +220,7 @@ const api: DesktopApi = {
   },
   window: (action) => ipcRenderer.invoke("app:window", action),
   setDirty: (dirty) => ipcRenderer.send("app:dirty", dirty),
+  tableLayouts: (file, change) => ipcRenderer.invoke("app:table-layouts", file, change),
   documentPosition: (file) => ipcRenderer.invoke("app:document-position", file),
   trackDocumentPosition: (file, position) => ipcRenderer.send("app:track-document-position", file, position),
   openExternal: (url) => ipcRenderer.invoke("app:open-url", url),

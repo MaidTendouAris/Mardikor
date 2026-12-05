@@ -6,7 +6,7 @@ import path from "node:path";
 import { archiveIndexSnapshot } from "./archive";
 import { withAccess, type AccessSession } from "./access-session";
 import { initEnvelopeCrypto } from "./envelope";
-import { isMarkdownFile } from "../shared/workspace";
+import { isMdkFile } from "../shared/workspace";
 
 const methods = {
   open: mdk.openMdkProject,
@@ -14,6 +14,7 @@ const methods = {
   saveSnapshot: mdk.saveMdkSnapshot,
   copyDraft: mdk.copyMdkDraft,
   importResource: mdk.importMdkResource,
+  importMarkdown: mdk.importMdkMarkdown,
   packFont: (file: string, name: string, bytes: Uint8Array, revision: string, license?: Uint8Array) =>
     mdk.packMdkFont(file, name, Buffer.from(bytes), revision, license && Buffer.from(license)),
   saveMdkPublication: mdk.saveMdkPublication,
@@ -70,7 +71,7 @@ setAppLocale(locale);
 async function run() {
   try {
     if (access) await initEnvelopeCrypto();
-    const execute = task === "saveSnapshot" && isMarkdownFile(args[0] as string)
+    const execute = task === "saveSnapshot" && !isMdkFile(args[0] as string)
       ? (await import("./markdown-file")).saveMarkdownSnapshot
       : methods[task];
     const result = withAccess(access, () => withArchiveOperation(

@@ -221,6 +221,22 @@ export const editorExtensions = (
         ["table", mergeAttributes(this.options.HTMLAttributes, HTMLAttributes), ["tbody", 0]],
       ];
     },
+    addNodeView() {
+      return ({ HTMLAttributes }) => {
+        const dom = document.createElement("div");
+        dom.className = "mdk-table-container";
+        const table = dom.appendChild(document.createElement("table"));
+        for (const [attribute, value] of Object.entries(mergeAttributes(this.options.HTMLAttributes, HTMLAttributes)))
+          if (value != null) table.setAttribute(attribute, String(value));
+        const contentDOM = table.createTBody();
+        return {
+          dom,
+          contentDOM,
+          ignoreMutation: (mutation) => mutation.type !== "selection" && !contentDOM.contains(mutation.target),
+          stopEvent: (event) => event.target instanceof Element && !!event.target.closest(".table-column-handles"),
+        };
+      };
+    },
   }).configure({ View: null, resizable: false, allowTableNodeSelection: true }),
   TableCell.extend({ content: "paragraph" }),
   TableHeader.extend({ content: "paragraph" }),

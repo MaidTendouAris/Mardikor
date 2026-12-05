@@ -175,6 +175,7 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
 }
 export type TreeAction =
   | "open-side"
+  | "split-by-heading"
   | "child"
   | "group"
   | "index"
@@ -201,6 +202,7 @@ export const ProjectTree = memo(function ProjectTree({
   busy,
   readOnly = false,
   showResources = false,
+  splitByHeading = false,
   resourceProject,
   fileSelection,
   onFileSelection,
@@ -220,6 +222,7 @@ export const ProjectTree = memo(function ProjectTree({
   busy: boolean;
   readOnly?: boolean;
   showResources?: boolean;
+  splitByHeading?: boolean;
   resourceProject?: string;
   fileSelection?: ReadonlySet<string>;
   onFileSelection?: (selection: Set<string>) => void;
@@ -444,6 +447,8 @@ export const ProjectTree = memo(function ProjectTree({
                   ["child", t("新建子文稿")],
                   ["group", t("新建分组")],
                   ["rename", t("重命名")],
+                  ...(splitByHeading && menu.item.path
+                    ? [["split-by-heading", t("按标题拆分")]] : []),
                   ["up", t("上移")],
                   ["down", t("下移")],
                   ["indent", t("增加层级")],

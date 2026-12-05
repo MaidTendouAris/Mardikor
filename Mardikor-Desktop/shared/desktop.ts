@@ -1,7 +1,9 @@
+import type { TableLayouts, TableLayoutUpdate } from "./table-layout";
 import type { ReviewChoice } from "./markdown-features";
 import type {
   EntryContent,
   EntryPositionUpdate,
+  MdkEntry,
   MdkProject,
   MdkSettings,
   MdkSummary,
@@ -74,6 +76,7 @@ export interface MdkCommands {
   renameEntry: (path: string, id: string, filename: string) => MdkProject;
   reorderEntries: (path: string, updates: EntryPositionUpdate[]) => MdkProject;
   splitEntry: (path: string, id: string) => MdkProject;
+  importMarkdown: (file: string, revision: string) => Promise<{ project: MdkProject; entries: MdkEntry[] } | null>;
   importResource: (
     path: string,
     source: string,
@@ -179,6 +182,7 @@ export type DialogKind =
   | "open-project"
   | "save-project"
   | "save-markdown"
+  | "save-text"
   | "save-pdf"
   | "save-epub"
   | "save-mdke"
@@ -220,6 +224,7 @@ export interface DesktopApi {
   ): Promise<Awaited<ReturnType<MdkCommands[K]>>>;
   dialog(kind: DialogKind, defaultPath?: string): Promise<string | null>;
   recent(): Promise<RecentProject[]>;
+  tableLayouts(file: string, change?: TableLayoutUpdate): Promise<TableLayouts>;
   documentPosition(file: string): Promise<DocumentPosition | undefined>;
   trackDocumentPosition(file: string, position: DocumentPosition): void;
   startup(): Promise<WindowStartup>;

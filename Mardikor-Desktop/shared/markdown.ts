@@ -2,17 +2,19 @@ import {
   createMarkdownParser,
   createMdkMarkdownParser,
 } from "./markdown-parser";
-import { markdownFeatures } from "./markdown-features";
-import { explicitHeadingId, headingText, v2HeadingAnchors } from "./mdk-anchors";
+import { allMarkdownFeatures, markdownFeatures } from "./markdown-features";
+import { explicitHeadingId, headingParts, headingText, v2HeadingAnchors, type HeadingPart } from "./mdk-anchors";
 
 const parser = createMarkdownParser();
 const standaloneParser = createMarkdownParser(true, false, true);
 const mdkParser = createMdkMarkdownParser(false);
+const legacyMathFeatures = [markdownFeatures.math];
 export interface MarkdownHeading {
   index: number;
   level: number;
   depth: number;
   title: string;
+  label?: HeadingPart[];
   line: number;
   anchor?: string;
   authorId?: string;
@@ -30,7 +32,13 @@ export function markdownHeadings(
   features?: readonly string[],
   standalone = false,
 ): MarkdownHeading[] {
-  const tokens = (v2 ? mdkParser : standalone ? standaloneParser : parser).parse(source, { markdownFeatures: features }),
+  const env: { markdownFeatures?: readonly string[]; references?: Record<string, unknown> } = {
+    markdownFeatures: features,
+  };
+  const displayFeatures = standalone && !v2
+    ? [...(features ?? allMarkdownFeatures), markdownFeatures.math]
+    : legacyMathFeatures;
+  const tokens = (v2 ? mdkParser : standalone ? standaloneParser : parser).parse(source, env),
     anchors = v2 || standalone ? v2HeadingAnchors(tokens) : undefined,
     headings: MarkdownHeading[] = [],
     stack: number[] = [],
@@ -48,17 +56,25 @@ export function markdownHeadings(
     if (token.type !== "heading_open" || !token.map) continue;
     const level = Number(token.tag.slice(1));
     while (stack.length && stack.at(-1)! >= level) stack.pop();
+    const inline = tokens[i + 1];
+    const label = inline?.content.includes("$")
+      ? headingParts(v2 ? inline.children ?? [] : mdkParser.parseInline(inline.content, {
+          markdownFeatures: displayFeatures,
+          references: env.references,
+        })[0]?.children ?? [])
+      : undefined;
     const heading: MarkdownHeading = {
       index: headings.length,
       level,
       depth: stack.length,
       title: v2 || standalone
-        ? headingText(tokens[i + 1]?.children ?? [])
+        ? headingText(inline?.children ?? [])
         : parser.renderer.renderInlineAsText(
-            tokens[i + 1]?.children ?? [],
+            inline?.children ?? [],
             parser.options,
             {},
           ),
+      ...(label?.some(({ kind }) => kind === "math") ? { label } : {}),
       line: token.map[0] + 1,
       ...(anchors ? { anchor: anchors.get(i), authorId: explicitHeadingId(token) } : {}),
     };

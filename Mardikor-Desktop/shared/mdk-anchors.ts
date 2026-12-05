@@ -7,17 +7,21 @@ export function normalizeUnicode151(text: string) {
   return text.replace(assignedUnicode151, (run) => run.normalize("NFC"));
 }
 
+export type HeadingPart = { kind: "text" | "math"; value: string };
+
+export function headingParts(tokens: Token[]): HeadingPart[] {
+  return tokens.flatMap<HeadingPart>((token) => {
+    if (token.type === "mdk_review" && ["deletion", "comment"].includes(token.meta.kind)) return [];
+    if (["mdk_review", "mdk_mark", "image"].includes(token.type)) return headingParts(token.children ?? []);
+    if (token.type === "math_inline") return [{ kind: "math", value: token.content }];
+    if (["text", "code_inline", "html_inline", "mdk_review_invalid"].includes(token.type))
+      return [{ kind: "text", value: token.content }];
+    return ["softbreak", "hardbreak"].includes(token.type) ? [{ kind: "text", value: " " }] : [];
+  });
+}
+
 export function headingText(tokens: Token[]): string {
-  return tokens
-    .map((token) => {
-      if (token.type === "mdk_review" && ["deletion", "comment"].includes(token.meta.kind)) return "";
-      if (token.type === "mdk_review" || token.type === "mdk_mark") return headingText(token.children ?? []);
-      if (["text", "code_inline", "html_inline", "math_inline", "mdk_review_invalid"].includes(token.type))
-        return token.content;
-      if (token.type === "image") return headingText(token.children ?? []);
-      return ["softbreak", "hardbreak"].includes(token.type) ? " " : "";
-    })
-    .join("");
+  return headingParts(tokens).map(({ value }) => value).join("");
 }
 
 export function legacyHeadingAnchor() {

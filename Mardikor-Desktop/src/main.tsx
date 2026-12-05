@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
 import { t, resolveAppLocale, setAppLocale } from "../shared/i18n";
+import "katex/dist/katex.min.css";
 import "./styles/base.css";
 
 class ErrorBoundary extends React.Component<

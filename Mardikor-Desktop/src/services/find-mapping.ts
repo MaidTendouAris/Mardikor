@@ -184,7 +184,7 @@ function linksIn(source: string): LinkSpan[] {
 }
 
 const auxiliary =
-  ".container-label,.footnote-backref,.footnote-ref,.rich-page-boundary,[data-find-generated],[aria-hidden=true],annotation";
+  ".container-label,.footnote-backref,.footnote-ref,.rich-page-boundary,[data-find-generated],[aria-hidden=true]:not(.katex-html),.katex-mathml,annotation";
 function textNodes(root: HTMLElement) {
   const document = root.ownerDocument;
   const walker = document.createTreeWalker(
