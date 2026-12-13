@@ -3,7 +3,7 @@ import { detectMediaType } from "./media";
 import { t } from "../shared/i18n";
 
 const binaryName = /\.(?:pdf|zip|mdk|mdke|epub|7z|rar|gz|png|jpe?g|webp|gif|bmp|mp[34]|aac|m4a|ogg|flac|wav|webm|ttf|otf|woff2?|exe|dll|so)$/i;
-const textName = /\.(?:txt|text|md|markdown|html?|xhtml|xml|svg|csv|tsv|jsonc?|ya?ml|toml|ini|cfg|conf|log|sql|[cm]?js|jsx|[cm]?ts|tsx|css|scss|py|srt|vtt|lrc)$/i;
+const textName = /\.(?:txt|text|mdx?|markdown|html?|xhtml|xml|svg|csv|tsv|jsonc?|ya?ml|toml|ini|cfg|conf|log|sql|[cm]?js|jsx|[cm]?ts|tsx|css|scss|py|srt|vtt|lrc)$/i;
 // oxlint-disable-next-line eslint/no-control-regex -- Binary control bytes do not belong in a source document.
 const controls = /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

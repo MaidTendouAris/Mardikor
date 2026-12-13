@@ -8,18 +8,28 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { AudioLines, Ellipsis, LoaderCircle, Play, Video } from "lucide-react";
+import { flushSync } from "react-dom";
+import {
+  Activity, AudioLines, Captions, Copy, Ellipsis, ExternalLink, Image, LoaderCircle,
+  MicVocal, Palette, Play, Repeat, SlidersHorizontal, Video,
+} from "lucide-react";
 import { t } from "../../shared/i18n";
 import {
   defaultMediaVolume,
+  formatPlaybackTime,
+  type MediaViewerApi,
   type PlaybackKind,
   type VideoFrame,
   type VideoFrameAction,
 } from "../../shared/media-viewer";
+import { seekTime, type PlaybackSnapshot } from "../../shared/playback";
+import { useDesktopPlayback } from "./useDesktopPlayback";
+import { useMediaPalette } from "./useMediaPalette";
+import { useRepeatRange } from "./useRepeatRange";
 import { desktop, desktopErrorMessage } from "../services/desktop";
 import { notify } from "../services/messages";
 import { CurrentMessage } from "./MessageCenter";
-import { EditorMenu } from "./EditorMenu";
+import { EditorMenu, type EditorMenuItem } from "./EditorMenu";
 import { MediaPlaybackBar } from "./MediaPlaybackBar";
 import { MediaLyrics } from "./MediaLyrics";
 import { MediaTrackPanel, useMediaTracks, type MediaTrackTools } from "./MediaTracks";
@@ -65,13 +75,13 @@ export function MediaPlayer({
       inline
       acquire={() => desktop().preparePlayback(file, path, kind)}
       release={(url) => desktop().releasePlayback(url)}
-      openWindow={() => desktop().openMedia(file, path, kind)}
+      openWindow={(state) => desktop().openMedia(file, path, kind, state)}
       onVideoFrame={(action, frame, source) => desktop().videoFrame(source, action, frame)}
-      trackTools={kind === "video" ? {
+      trackTools={{
         tracks: (source) => desktop().playbackTracks(source),
         subtitle: (source, index) => desktop().playbackSubtitle(source, index),
         audioTrack: (source, index, current) => desktop().playbackAudioTrack(source, index, current),
-      } : undefined}
+      }}
     />
   );
 }
@@ -85,6 +95,10 @@ export function MediaPlayback({
   acquire,
   release,
   openWindow,
+  viewer,
+  initialPlayback,
+  restricted,
+  fileActions = [],
   onVideoFrame,
   onMetadata,
   onFailure,
@@ -99,7 +113,11 @@ export function MediaPlayback({
   inline?: boolean;
   acquire?: () => Promise<string>;
   release?: (url: string) => Promise<void>;
-  openWindow?: () => Promise<void>;
+  openWindow?: (state?: PlaybackSnapshot) => Promise<void>;
+  viewer?: MediaViewerApi;
+  initialPlayback?: PlaybackSnapshot;
+  restricted?: boolean;
+  fileActions?: EditorMenuItem[];
   onVideoFrame?: (action: VideoFrameAction, frame: VideoFrame, source: string) => Promise<void>;
   onMetadata?: (element: HTMLMediaElement) => void;
   onFailure?: () => void;
@@ -110,7 +128,8 @@ export function MediaPlayback({
   const surface = useRef<HTMLSpanElement>(null);
   const player = useRef<HTMLMediaElement | null>(null);
   const [element, setElement] = useState<HTMLMediaElement | null>(null);
-  const [coverReady, setCoverReady] = useState(false);
+  const [cover, setCover] = useState<HTMLImageElement | null>(null);
+  const [gray, setGray] = useState(!!initialPlayback?.gray);
   const attach = useCallback((media: HTMLMediaElement | null) => {
     if (media) media.volume = defaultMediaVolume;
     player.current = media;
@@ -128,6 +147,15 @@ export function MediaPlayback({
   const [fullscreen, setFullscreen] = useState(false);
   const [visible, setVisible] = useState(false);
   const [boost, setBoost] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const hint = useCallback((text: string) => {
+    clearTimeout(feedbackTimer.current);
+    setFeedback(text);
+    feedbackTimer.current = setTimeout(() => setFeedback(""), 1200);
+  }, []);
+  const repeat = useRepeatRange(element, hint);
+  const [buffering, setBuffering] = useState(false);
   const [menu, setMenu] = useState<{
     x: number;
     y: number;
@@ -150,12 +178,13 @@ export function MediaPlayback({
     undefined,
   );
   const video = kind === "video";
+  const palette = useMediaPalette(surface, failed ? null : element instanceof HTMLVideoElement ? element : cover, gray);
+  const coverUrl = artwork ?? (inline && !video && ready && lease.current ? lease.current + "/cover" : undefined);
+  const coverImage = coverUrl && (
+    <img src={coverUrl} crossOrigin="anonymous" alt={t("音频封面")} hidden={!cover}
+      draggable={false} onLoad={(event) => setCover(event.currentTarget)} onError={() => setCover(null)} />
+  );
   const extension = fileName.match(/\.([a-z0-9]{1,8})$/i)?.[1];
-  const trackTitle = label === fileName && extension ? label.slice(0, -extension.length - 1) || label : label;
-  const trackInfo = <span className="media-track-info">
-    <strong title={label}>{trackTitle}</strong>
-    <small>{fileName !== label ? fileName : extension?.toUpperCase() ?? t("音频")}</small>
-  </span>;
   const filter =
     colors === defaultColors
       ? ""
@@ -226,14 +255,36 @@ export function MediaPlayback({
   }
 
   const lyricsEnabled = !video && !inline;
+  const trackPanel = video ? "tracks" : "lyrics";
   const tracks = useMediaTracks({
     player: element, label, tools: trackTools, prepare: prepareSource,
     original: () => lease.current ?? src, swap: swapSource, lyricsEnabled,
     videoEnabled: video, inspectVideo: video && ready,
   });
+  const tags = lyricsEnabled ? tracks.info : undefined;
+  const trackTitle = tags?.title ?? (label === fileName && extension ? label.slice(0, -extension.length - 1) || label : label);
+  const artist = [tags?.artist, tags?.album].filter(Boolean).join(" · ");
+  const trackInfo = <span className="media-track-info">
+    <strong title={trackTitle}>{trackTitle}</strong>
+    <small title={artist || fileName}>{artist || (fileName !== label ? fileName : extension?.toUpperCase() ?? t("音频"))}</small>
+  </span>;
+  useDesktopPlayback(element, viewer, initialPlayback, repeat.setRange, setGray);
+  useEffect(() => {
+    if (!viewer || !navigator.mediaSession || restricted) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: trackTitle, artist: tags?.artist, album: tags?.album,
+    });
+    return () => { navigator.mediaSession.metadata = null; };
+  }, [viewer, restricted, trackTitle, tags]);
 
   function openTrackPanel(next: "tracks" | "lyrics") {
     setPanel(next);
+    void tracks.load();
+  }
+  function showStatistics() {
+    if (panel === "statistics") return closePanel();
+    setPanel("statistics");
+    if (element?.preload === "none") element.preload = "metadata";
     void tracks.load();
   }
 
@@ -251,8 +302,8 @@ export function MediaPlayback({
     return () => observer.disconnect();
   }, [inline, video, element, prepareSource]);
 
-  function reveal(event: PointerEvent<HTMLSpanElement>) {
-    if (event.pointerType !== "mouse") return;
+  function reveal(event?: PointerEvent<HTMLSpanElement>) {
+    if (event && event.pointerType !== "mouse" && event.type !== "pointerdown") return;
     setVisible(true);
     clearTimeout(hideTimer.current);
     hideTimer.current = setTimeout(() => setVisible(false), controlsDelay);
@@ -272,12 +323,10 @@ export function MediaPlayback({
       if (hold.paused) media.pause();
       if (update) setBoost(false);
     } else if (seek && Number.isFinite(media.duration)) {
-      media.currentTime = Math.min(
-        media.duration,
-        Math.max(0, media.currentTime + (hold.key === "ArrowLeft" ? -5 : 5)),
-      );
+      media.currentTime = seekTime(media.currentTime + (hold.key === "ArrowLeft" ? -5 : 5), media.duration);
+      hint(formatPlaybackTime(media.currentTime));
     }
-  }, []);
+  }, [hint]);
 
   useEffect(() => {
     const media = player.current;
@@ -295,6 +344,7 @@ export function MediaPlayback({
       window.removeEventListener("blur", onBlur);
       stopHold(false, false);
       clearTimeout(hideTimer.current);
+      clearTimeout(feedbackTimer.current);
       clearTimeout(clickTimer.current);
       swapLifetime.current?.abort();
       media?.pause();
@@ -305,6 +355,28 @@ export function MediaPlayback({
       lease.current = undefined;
     };
   }, [inline, stopHold]);
+  useEffect(() => {
+    if (!element) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reset = () => {
+      clearTimeout(timer);
+      setBuffering(false);
+    };
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!element.paused && element.readyState < element.HAVE_FUTURE_DATA) setBuffering(true);
+      }, 350);
+    };
+    const events = ["playing", "canplay", "pause", "ended", "error", "emptied"];
+    element.addEventListener("waiting", wait);
+    for (const name of events) element.addEventListener(name, reset);
+    return () => {
+      clearTimeout(timer);
+      element.removeEventListener("waiting", wait);
+      for (const name of events) element.removeEventListener(name, reset);
+    };
+  }, [element]);
   function fail() {
     setFailed(true);
     onFailure?.();
@@ -362,6 +434,35 @@ export function MediaPlayback({
     void request.catch((error) => notify(desktopErrorMessage(error), "error", label));
   }
 
+  async function popOut() {
+    const media = player.current;
+    if (!openWindow || !media || swapLifetime.current || busy.current) return;
+    stopHold(false);
+    const playing = !media.paused && !media.ended;
+    const state = {
+      time: media.ended ? 0 : media.currentTime,
+      volume: media.volume, muted: media.muted, playing, loop: media.loop, speed: media.playbackRate,
+      range: repeat.range,
+      gray,
+    };
+    if (playing) media.pause();
+    try {
+      const untouched = !playing && !state.time && !state.muted && !state.loop && !state.range && !gray &&
+        state.speed === 1 && state.volume === defaultMediaVolume;
+      await openWindow(untouched ? undefined : state);
+    } catch (error) {
+      if (playing && player.current === media) void media.play().catch(() => {});
+      notify(desktopErrorMessage(error), "error", label);
+    }
+  }
+
+  function skip(seconds: number) {
+    const media = player.current;
+    if (!media || !Number.isFinite(media.duration)) return;
+    media.currentTime = seekTime(media.currentTime + seconds, media.duration);
+    hint(formatPlaybackTime(media.currentTime));
+  }
+
   function keyDown(event: KeyboardEvent<HTMLSpanElement>) {
     if (
       event.defaultPrevented ||
@@ -372,35 +473,60 @@ export function MediaPlayback({
     )
       return;
     const target = event.target as HTMLElement;
-    if (event.key === "Escape" && (panel || fullscreen)) {
+    if (event.key === "Escape" && (panel || fullscreen || repeat.range)) {
       event.preventDefault();
       event.stopPropagation();
       if (panel) closePanel();
       else if (fullscreen && document.fullscreenElement)
         void document.exitFullscreen().catch(() => {});
+      else {
+        repeat.clear();
+        hint(t("已取消复读"));
+      }
       return;
     }
     if (
       target.closest(
-        "input,select,textarea,[contenteditable=true],[role=listbox],.media-player-inspector,.editor-context-menu",
+        "input,select,textarea,[contenteditable=true],[role=listbox],.editor-context-menu",
       )
+      || (target.closest(".media-player-inspector") && panel !== "statistics")
     )
       return;
     const media = player.current;
     if (!media) return;
     const key = event.key;
+    if (key === "Tab" && video && !event.shiftKey && !visible && target === surface.current) {
+      // Make the controls focusable before Chromium chooses the next tab stop.
+      flushSync(() => reveal());
+      return;
+    }
     if (key === "ContextMenu" || (key === "F10" && event.shiftKey)) {
       const box = surface.current!.getBoundingClientRect();
       openMenu(box.left + box.width / 2, box.top + box.height / 2, true);
+    } else if (key.toLowerCase() === "i" && !failed) {
+      if (!event.repeat) showStatistics();
     } else if (key.toLowerCase() === "f") {
       if (!event.repeat) toggleFullscreen();
-    } else if (key === " " && !target.closest("button")) {
+    } else if ((key === " " && !target.closest("button")) || key.toLowerCase() === "k") {
       if (!event.repeat) void toggle();
+    } else if (key.toLowerCase() === "m") {
+      if (!event.repeat) {
+        media.muted = !media.muted;
+        hint(media.muted ? t("静音") : `${Math.round(media.volume * 100)}%`);
+      }
+    } else if (key.toLowerCase() === "j" || key.toLowerCase() === "l") {
+      skip(key.toLowerCase() === "j" ? -10 : 10);
+    } else if (/^[0-9]$/.test(key) && Number.isFinite(media.duration)) {
+      media.currentTime = media.duration * Number(key) / 10;
+      hint(formatPlaybackTime(media.currentTime));
+    } else if (key.toLowerCase() === "b" && ready) {
+      if (!event.repeat) repeat.mark();
     } else if (key === "ArrowUp" || key === "ArrowDown") {
-      const volume = media.muted ? 0 : Math.round(media.volume * 100);
+      const volume = Math.round(media.volume * 100);
       media.volume =
         Math.max(0, Math.min(100, volume + (key === "ArrowUp" ? 5 : -5))) / 100;
       media.muted = false;
+      hint(`${Math.round(media.volume * 100)}%`);
     } else if (key === "ArrowLeft" || key === "ArrowRight") {
       if (
         !event.repeat &&
@@ -467,12 +593,15 @@ export function MediaPlayback({
     }
   }
   const items = [
+    { id: "repeat-range", icon: <Repeat size={16} />, label: repeat.label, shortcut: "B", disabled: !ready, run: repeat.mark },
     ...(video ? [{
       id: "tracks",
+      icon: <Captions size={16} />,
       label: t("字幕与音轨"),
       run: () => openTrackPanel("tracks"),
     }] : lyricsEnabled ? [{
       id: "lyrics",
+      icon: <MicVocal size={16} />,
       label: t("歌词"),
       run: () => openTrackPanel("lyrics"),
     }] : []),
@@ -480,6 +609,7 @@ export function MediaPlayback({
       ? [
           {
             id: "color",
+            icon: <SlidersHorizontal size={16} />,
             label: t("视频色彩调整"),
             run: () => setPanel("color"),
           },
@@ -487,17 +617,29 @@ export function MediaPlayback({
       : []),
     {
       id: "audio",
+      icon: <AudioLines size={16} />,
       label: video ? t("视频音效调节") : t("音频音效调节"),
       run: () => setPanel("audio"),
     },
     {
       id: "statistics",
+      icon: <Activity size={16} />,
+      shortcut: "I",
+      disabled: failed,
+      separator: true,
       label: video ? t("视频统计信息") : t("音频统计信息"),
-      run: () => setPanel("statistics"),
+      run: showStatistics,
+    },
+    {
+      id: "palette",
+      icon: <Palette size={16} />,
+      label: gray ? t("跟随内容取色") : t("使用灰色配色"),
+      run: () => setGray(!gray),
     },
     ...(video && onVideoFrame ? [
       {
         id: "copy-frame",
+        icon: <Copy size={16} />,
         label: t("复制当前视频帧"),
         disabled: !frameReady || failed,
         separator: true,
@@ -505,6 +647,7 @@ export function MediaPlayback({
       },
       {
         id: "view-frame",
+        icon: <Image size={16} />,
         label: t("查看当前视频帧"),
         disabled: !frameReady || failed,
         run: () => void videoFrame("view"),
@@ -514,16 +657,15 @@ export function MediaPlayback({
       ? [
           {
             id: "window",
+            icon: <ExternalLink size={16} />,
             label: t("打开新窗口播放"),
+            disabled: loading || tracks.switchingAudio,
             separator: true,
-            run: () => {
-              void openWindow().catch((error) =>
-                notify(desktopErrorMessage(error), "error", label),
-              );
-            },
+            run: () => void popOut(),
           },
         ]
       : []),
+    ...fileActions,
   ];
   const mediaProps = {
     ref: attach,
@@ -542,18 +684,23 @@ export function MediaPlayback({
     <span
       ref={surface}
       className={`media-player${inline ? " preview-player" : ""}`}
+      style={palette}
       role="group"
       aria-label={label}
       tabIndex={0}
       data-kind={kind}
+      data-color-mode={gray ? "gray" : "auto"}
       data-failed={failed || undefined}
-      data-loading={loading || undefined}
+      data-loading={loading || buffering || undefined}
       data-controls-visible={visible}
       data-boost={boost || undefined}
       onPointerEnter={reveal}
       onPointerMove={reveal}
       onPointerDown={reveal}
-      onPointerLeave={releaseHover}
+      onPointerLeave={(event) => { if (event.pointerType === "mouse") releaseHover(); }}
+      onFocus={(event) => {
+        if (event.target.closest(".media-playback-overlay") && event.target.matches(":focus-visible")) reveal();
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) stopHold(false);
       }}
@@ -611,29 +758,27 @@ export function MediaPlayback({
             />
             {!frameReady && <span className="media-video-caption" aria-hidden="true"><Video size={16} /><span>{label}</span></span>}
             {!failed && <span className="media-video-play" aria-hidden="true">
-              {loading ? <LoaderCircle size={26} /> : <Play size={30} fill="currentColor" />}
+              {loading || buffering ? <LoaderCircle size={26} /> : <Play size={28} fill="currentColor" />}
             </span>}
           </>
         ) : (
           <>
             <audio {...mediaProps} hidden />
             {lyricsEnabled
-              ? <span className="media-music">
+              ? <span className="media-music" data-lyrics={tracks.lyricsVisible && !!tracks.lyrics.length}>
+                {cover && !gray && <img className="media-ambient-cover" crossOrigin="anonymous" src={coverUrl} alt="" aria-hidden="true" />}
                 <span className="media-music-album">
-                  <span className="media-music-cover">
+                  <span className="media-music-cover" data-artwork={!!cover}>
                     <span aria-hidden="true" className="media-record" />
-                    {artwork && <img src={artwork} alt={t("音频封面")} hidden={!coverReady}
-                      draggable={false} onLoad={() => setCoverReady(true)} onError={() => setCoverReady(false)} />}
+                    {coverImage}
                   </span>
                   {trackInfo}
                 </span>
-                {tracks.lyricsVisible && (tracks.lyrics.length
-                  ? <MediaLyrics lines={tracks.lyrics} player={element} size={tracks.lyricsSize} />
-                  : <span className="media-lyrics-empty">{tracks.loading
-                    ? t("正在读取媒体轨道…") : t("没有可显示的歌词。")}</span>)}
+                {tracks.lyricsVisible && tracks.lyrics.length > 0 &&
+                  <MediaLyrics lines={tracks.lyrics} player={element} size={tracks.lyricsSize} />}
               </span>
               : <span className="media-audio-art" aria-hidden="true">
-              <span className="media-record" />
+              {cover ? <img src={coverUrl} crossOrigin="anonymous" alt="" /> : <span className="media-record" />}
               {trackInfo}
             </span>}
           </>
@@ -641,10 +786,11 @@ export function MediaPlayback({
       </span>
       <span className="media-playback-overlay">
         {!video && inline && <span className="media-track" aria-hidden="true">
-          <span className="media-audio-thumb"><span className="media-record" /></span>
+          <span className="media-audio-thumb">{!cover && <span className="media-record" />}{coverImage}</span>
           {trackInfo}
         </span>}
         <MediaPlaybackBar
+          popupStyle={fullscreen ? undefined : palette}
           loading={loading}
           player={element}
           ready={ready && !failed}
@@ -653,8 +799,24 @@ export function MediaPlayback({
           fullscreen={fullscreen}
           onTogglePlayback={() => void toggle()}
           onToggleFullscreen={toggleFullscreen}
+          onSkip={skip}
+          repeat={repeat}
         >
-          {children}
+          {(video || lyricsEnabled) && (
+            <button type="button" className="icon-button media-track-tool"
+              title={video ? t("字幕与音轨") : t("歌词")}
+              aria-label={video ? t("字幕与音轨") : t("歌词")}
+              aria-pressed={panel === trackPanel}
+              onClick={() => panel === trackPanel ? closePanel() : openTrackPanel(trackPanel)}>
+              {video ? <Captions size={19} /> : <MicVocal size={17} />}
+            </button>
+          )}
+          {openWindow && <button type="button" className="icon-button media-pop-out"
+            title={t("打开新窗口播放")} aria-label={t("打开新窗口播放")}
+            disabled={loading || tracks.switchingAudio} onClick={() => void popOut()}>
+            <ExternalLink size={16} />
+          </button>}
+          {children && <span className="media-file-tools">{children}</span>}
           <button
             type="button"
             className="icon-button"
@@ -669,6 +831,9 @@ export function MediaPlayback({
           </button>
         </MediaPlaybackBar>
       </span>
+      {!boost && (feedback || buffering) && <span className="media-speed-indicator" role="status">
+        {buffering ? t("正在缓冲…") : feedback}
+      </span>}
       {boost && (
         <span className="media-speed-indicator" role="status">
           <AudioLines size={14} aria-hidden="true" />{t("2 倍速播放")}
@@ -683,6 +848,7 @@ export function MediaPlayback({
         <MediaPlayerSettings
           panel={panel}
           player={element}
+          info={tracks.info}
           video={video}
           colors={colors}
           effects={effects}
@@ -694,6 +860,7 @@ export function MediaPlayback({
       {menu && (
         <EditorMenu
           {...menu}
+          style={fullscreen ? undefined : palette}
           container={
             fullscreen ? (document.fullscreenElement ?? undefined) : undefined
           }

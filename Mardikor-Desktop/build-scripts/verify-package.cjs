@@ -18,6 +18,7 @@ exports.default = async (context) => {
     "LICENSE",
     "assets/icon.png",
     "dist-electron/main.cjs",
+    "dist-electron/mdx-frame.js",
     "dist-electron/preload.cjs",
     "dist-electron/media-preload.cjs",
     "dist-electron/archive-worker.cjs",

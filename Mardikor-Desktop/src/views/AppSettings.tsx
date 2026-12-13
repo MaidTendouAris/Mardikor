@@ -25,6 +25,7 @@ import { Select } from "../components/Select";
 import { UpdateControls } from "../components/AppUpdate";
 import { repositoryUrl, type UpdateStatus } from "../../shared/updates";
 import { renderPreview } from "../services/preview";
+import { MdxSettings } from "./MdxSettings";
 import { ShortcutSettings } from "./ShortcutSettings";
 
 const cliGuideHtml = renderPreview(
@@ -40,25 +41,47 @@ export interface AppSettingsDraft {
 export function AppSettings({
   value,
   draftState,
+  windowsPrelaunch,
+  windowsLoginStart,
   onDraftChange,
   onChange,
   notify,
   update,
+  showUpdate,
+  onShowUpdate,
 }: {
   value: Preferences;
   draftState: AppSettingsDraft;
+  windowsPrelaunch: boolean;
+  windowsLoginStart: boolean;
   onDraftChange: Dispatch<SetStateAction<AppSettingsDraft>>;
   onChange: (value: Preferences) => void;
   notify: Notify;
   update: UpdateStatus | null;
+  showUpdate: boolean;
+  onShowUpdate: () => void;
 }) {
   const { preferences: pending, language: draftLanguage } = draftState;
   const draft = pending ?? value;
   const setDraft = (preferences: Preferences) => onDraftChange((current) => ({ ...current, preferences }));
   const language = draftLanguage ?? value.language ?? "system";
   const [busy, setBusy] = useState(false);
+  const [showSandbox, setShowSandbox] = useState(false);
+  const sandboxButton = useRef<HTMLButtonElement>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const shortcutsButton = useRef<HTMLButtonElement>(null);
+  const updateSection = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!showUpdate) return;
+    if (showSandbox) { setShowSandbox(false); return; }
+    if (showShortcuts) {
+      setShowShortcuts(false);
+      return;
+    }
+    updateSection.current?.scrollIntoView({ block: "start" });
+    updateSection.current?.focus({ preventScroll: true });
+    onShowUpdate();
+  }, [showUpdate, showSandbox, showShortcuts, onShowUpdate]);
   const returningFromShortcuts = useRef(false);
   useLayoutEffect(() => {
     if (!showShortcuts && returningFromShortcuts.current) {
@@ -67,7 +90,7 @@ export function AppSettings({
     }
   }, [showShortcuts]);
   const changed = language !== (value.language ?? "system") || Object.entries(draft).some(
-    ([key, field]) => key !== "shortcuts" && key !== "language" && field !== value[key as keyof Preferences],
+    ([key, field]) => key !== "mdxSandbox" && key !== "shortcuts" && key !== "language" && field !== value[key as keyof Preferences],
   );
   async function save() {
     setBusy(true);
@@ -77,6 +100,7 @@ export function AppSettings({
         await desktop().preferences({
           ...draft,
           shortcuts: value.shortcuts,
+          mdxSandbox: value.mdxSandbox,
           language,
         }),
       );
@@ -95,6 +119,21 @@ export function AppSettings({
       setBusy(false);
     }
   }
+  if (showSandbox)
+    return (
+      <MdxSettings
+        value={value.mdxSandbox}
+        onBack={() => {
+          setShowSandbox(false);
+          requestAnimationFrame(() => sandboxButton.current?.focus());
+        }}
+        onSave={async mdxSandbox => {
+          onChange(await desktop().preferences({ ...value, mdxSandbox }));
+          notify(t("应用设置已保存。"));
+        }}
+        notify={notify}
+      />
+    );
   if (showShortcuts)
     return (
       <ShortcutSettings
@@ -211,6 +250,15 @@ export function AppSettings({
             }}
           />
         </label>
+        <div className="setting-row">
+          <span>
+            <strong>{t("MDX 沙箱配置")}</strong>
+            <small>{t("设置默认预览模式、组件渲染与离线运行上限。")}</small>
+          </span>
+          <button type="button" className="button small" ref={sandboxButton} onClick={() => setShowSandbox(true)}>
+            {t("MDX 沙箱配置")} <ChevronRight size={15} />
+          </button>
+        </div>
         <div className="setting-row">
           <span>
             <strong>{t("键盘快捷键")}</strong>
@@ -345,7 +393,41 @@ export function AppSettings({
           />
         </label>
       </section>
-      <div className="settings-card update-settings">
+      {windowsPrelaunch && (
+        <section className="settings-card" aria-labelledby="windows-startup-heading">
+          <div className="settings-card-heading">
+            <h2 id="windows-startup-heading">{t("启动")}</h2>
+          </div>
+          <label className="setting-row">
+            <span>
+              <strong>{t("后台预启动")}</strong>
+              <small>{t("在托盘待命，加快打开文档和媒体。")}</small>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t("后台预启动")}
+              checked={draft.backgroundPrelaunch === true}
+              onChange={(event) => setDraft({ ...draft, backgroundPrelaunch: event.target.checked })}
+            />
+          </label>
+          <label className="setting-row">
+            <span>
+              <strong>{t("登录 Windows 时启动")}</strong>
+              <small>{t(windowsLoginStart ? "登录时仅显示托盘图标。" : "仅安装版可用。")}</small>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t("登录 Windows 时启动")}
+              checked={draft.startAtLogin === true}
+              disabled={!windowsLoginStart}
+              onChange={(event) => setDraft({ ...draft, startAtLogin: event.target.checked })}
+            />
+          </label>
+        </section>
+      )}
+      <div className="settings-card update-settings" ref={updateSection} tabIndex={-1}>
         <div className="settings-card-heading">
           <h2>{t("应用更新")}</h2>
         </div>
@@ -354,7 +436,7 @@ export function AppSettings({
             <strong>{t("每日自动检查更新")}</strong>
             <small>
               {t(
-                "每 24 小时检查一次 GitHub Releases。仅检查版本；下载与安装均需手动操作。更改后点击“保存偏好”生效。",
+                "每 24 小时检查一次 GitHub Releases，结果记录在消息中心。下载与安装由你手动启动。更改后点击“保存偏好”生效。",
               )}
             </small>
           </span>

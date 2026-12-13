@@ -5,6 +5,7 @@ import type {
   EntryPositionUpdate,
   MdkEntry,
   MdkProject,
+  ProjectDeletionReferences,
   MdkSettings,
   MdkSummary,
   ResourceFile,
@@ -31,6 +32,8 @@ import type {
 } from "./publication";
 
 export interface MdkCommands {
+  selectMdxRoot:(file:string)=>Promise<MdkProject|null>;
+  convertMdx:(path:string,options:import("./mdk").MdxConversion,output?:string)=>{report:string[];fingerprint:string;pending?:string[]};
   publicationInfo: (path: string) => Promise<PublicationInfo>;
   packFont: (path: string, revision: string) => Promise<{ path: string; revision: string } | null>;
   readFont: (path: string, internalPath: string) => string;
@@ -50,8 +53,9 @@ export interface MdkCommands {
     format: PublicationFormat,
     presetId?: string,
     reviewChoice?: ReviewChoice,
+    draft?:SaveSnapshot,
   ) => Promise<PublicationPlan>;
-  previewPdf: (path: string, fingerprint: string, presetId?: string, reviewChoice?: ReviewChoice) => Promise<void>;
+  previewPdf: (path: string, fingerprint: string, presetId?: string, reviewChoice?: ReviewChoice,draft?:SaveSnapshot) => Promise<void>;
   exportPublication: (
     path: string,
     output: string,
@@ -59,6 +63,7 @@ export interface MdkCommands {
     fingerprint: string,
     presetId?: string,
     reviewChoice?: ReviewChoice,
+    draft?:SaveSnapshot,
   ) => Promise<PublicationResult>;
   create: (path: string, mode: string) => MdkProject;
   addPublicationPreset: (
@@ -69,9 +74,11 @@ export interface MdkCommands {
   open: (path: string) => MdkProject;
   readEntry: (path: string, id: string) => EntryContent;
   saveEntry: (path: string, id: string, markdown: string) => EntryContent;
-  addEntry: (path: string, filename: string, afterId?: string) => MdkProject;
+  addEntry: (path: string, filename: string, afterId?: string, acknowledgedRevision?:string, action?: "include" | "move") => MdkProject;
   addGroup: (path: string, title: string, parentId?: string) => MdkProject;
   indexFile: (path: string, internalPath: string) => MdkProject;
+  inspectDeletion: (file: string, paths: string[], revision: string) => ProjectDeletionReferences;
+  deleteProjectFiles: (file: string, paths: string[], revision: string) => MdkProject;
   deleteEntry: (path: string, id: string) => MdkProject;
   renameEntry: (path: string, id: string, filename: string) => MdkProject;
   reorderEntries: (path: string, updates: EntryPositionUpdate[]) => MdkProject;
@@ -116,6 +123,8 @@ export interface MdkCommands {
     source: string | PackagedResourceDrag,
     insertion: ResourceInsertion,
   ) => ResourceInsertionResult | Promise<ResourceInsertionResult>;
+  readMdxModule: (file:string,name:string)=>string;
+  listMdxFragments: (file:string,name:string)=>string[];
   readText: (path: string, internalPath: string) => TextFileContent;
   readDocuments: (
     path: string,
@@ -132,12 +141,14 @@ export interface MdkCommands {
     output: string,
     confirmedRevision?: string,
     selection?: DeliverySelection,
+    draft?:SaveSnapshot,
   ) => MdkSummary;
-  exportPlan: (path: string, selection?: DeliverySelection) => ExportPlan;
+  exportPlan: (path: string, selection?: DeliverySelection,draft?:SaveSnapshot) => ExportPlan;
   saveSnapshot: (path: string, snapshot: SaveSnapshot) => MdkProject;
+  inspectMdxCopy: (file: string, output: string, name: string, content: string) => string[];
   copyDraft: (path: string, output: string, snapshot: SaveSnapshot) => void;
   readingUnits: (path: string) => ReadingUnit[];
-  validate: (path: string) => ValidationReport;
+  validate: (path: string,draft?:SaveSnapshot) => ValidationReport;
   readMode: (path: string) => string;
   readResource: (path: string, internalPath: string) => string;
   setMode: (path: string, mode: string) => MdkProject;
@@ -152,6 +163,12 @@ export interface RecentProject {
   mode: string;
   updatedAt: string;
 }
+export interface DocumentTarget {
+  path: string;
+  fragment?: string;
+  line?: number;
+  column?: number;
+}
 export const appThemes = ["light", "dark", "warm", "system"] as const;
 export type AppTheme = (typeof appThemes)[number];
 export type ResolvedAppTheme = Exclude<AppTheme, "system">;
@@ -161,8 +178,11 @@ export interface Preferences {
   autosaveInterval: number;
   directorySyncThreshold: number;
   resumePromptSeconds?: number;
+  mdxSandbox?: import("./mdx-runtime").SandboxSettings;
   externalOpenView?: "preview" | "source" | "write";
   autoCheckUpdates?: boolean;
+  backgroundPrelaunch?: boolean;
+  startAtLogin?: boolean;
   followOutline?: boolean;
   appTheme?: AppTheme;
   pageLength?: number;
@@ -182,6 +202,7 @@ export type DialogKind =
   | "open-project"
   | "save-project"
   | "save-markdown"
+  | "save-mdx"
   | "save-text"
   | "save-pdf"
   | "save-epub"
@@ -193,6 +214,9 @@ export type EditAction =
 export interface WindowStartup {
   locale: AppLocale;
   hasDocument: boolean;
+  prewarming: boolean;
+  windowsPrelaunch: boolean;
+  windowsLoginStart: boolean;
 }
 
 export interface DesktopApi {
@@ -228,6 +252,7 @@ export interface DesktopApi {
   documentPosition(file: string): Promise<DocumentPosition | undefined>;
   trackDocumentPosition(file: string, position: DocumentPosition): void;
   startup(): Promise<WindowStartup>;
+  prewarmReady(): void;
   systemFonts(): Promise<import("./fonts").SystemFont[]>;
   preferences(value?: Preferences): Promise<Preferences>;
   readingPreferences(
@@ -243,16 +268,17 @@ export interface DesktopApi {
     action: "minimize" | "maximize" | "close" | "isMaximized",
   ): Promise<boolean>;
   onOpenProject(
-    callback: (path: string, fragment?: string) => void,
+    callback: (path: string, fragment?: string, target?: DocumentTarget) => void,
   ): () => void;
   setDirty(dirty: boolean): void;
   onWindowMaximized(callback: (maximized: boolean) => void): () => void;
   onSaveBeforeClose(callback: () => Promise<boolean>): () => void;
   openExternal(url: string): Promise<void>;
+  openDocumentWindow(target: DocumentTarget): Promise<void>;
   openMarkdownLink(href: string): Promise<void>;
   chooseMarkdownReference(): Promise<{ href: string; name: string } | null>;
   openLocalMedia(file: string): Promise<void>;
-  openMedia(project: string, path: string, kind: import("./media-viewer").AttachmentViewerKind): Promise<void>;
+  openMedia(project: string, path: string, kind: import("./media-viewer").AttachmentViewerKind, playback?: import("./playback").PlaybackSnapshot): Promise<void>;
   preparePlayback(project: string, path: string, kind: import("./media-viewer").PlaybackKind): Promise<string>;
   releasePlayback(url: string): Promise<void>;
   playbackTracks(url: string): Promise<import("./media-viewer").MediaTrackList>;

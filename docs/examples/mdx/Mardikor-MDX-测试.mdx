@@ -1,0 +1,129 @@
+---
+title: 白沙湾交接班 · Mardikor MDX 综合测试
+description: 用同一组模拟潮位检验静态预览、动态内容占位和出版预检。
+author: [白沙湾观测组, 资料复核组]
+tags: [mdx, javascript, desktop]
+station: BS-04
+---
+
+import Tabs from '@theme/Tabs'
+import TabItem from '@theme/TabItem'
+import Handbook from './静态对照.mdx'
+
+# 白沙湾交接班 · MDX 综合测试
+
+**当前开发版预期显示「部分预览 · 16」。** 这份主稿含有可执行的 JavaScript。静态预览中，标签和折叠区可操作，计算式保留源码，翻页按钮不应生成。所有读数均为模拟数据。
+
+逐项核对时，应有 **5 处模块导入或导出、8 处表达式、3 处 JSX 或动态属性**。其中 3 处表达式藏在默认未选中的「自动计算」页。出现语法错误、缺失文件或无法读取图片时，请检查样例目录是否完整。
+
+[检查隐藏分支](#h-交班方式) · [查看真正的 JS](#h-动态读数) · [跳到静态手册](#h-静态巡检) · [检查文末](#h-交班回执)
+
+| 用哪份文稿 | 先做什么 | 通过条件 |
+| :--- | :--- | :--- |
+| 当前主稿 | 点顶部诊断，再对照源码行 | 只提示不支持的动态内容，静态正文一直显示到文末 |
+| 同目录的 `静态对照.mdx` | 单独打开，切换标签并尝试导出 PDF | 没有部分预览提示，所有分支都进入成品 |
+| 两份文稿共用的 `parts/_复核.mdx` | 从手册内点击片段路径 | 定位到同一份源码，两个引用位置使用独立的控件 |
+
+## 交班方式
+
+初次打开时应选中「纸质记录」。**先别切换**，检查顶部诊断是否已经包含下方「自动计算」里的表达式。切换后，两个标签都应能正常返回。
+
+<Tabs defaultValue="paper">
+<TabItem value="paper" label="纸质记录">
+
+**PAPER-04**　06、08、10、12 时的水位依次为 84、126、162、108 cm。平均值是 **120 cm**，极差是 **78 cm**。
+
+</TabItem>
+<TabItem value="auto" label="自动计算">
+
+**AUTO-04**　此行保留，行中的计算应显示为源码。平均值 {mean(samples)} cm，极差 {Math.max(...samples) - Math.min(...samples)} cm。
+
+<details>
+<summary>展开查看第二层诊断</summary>
+
+即使这里尚未展开，也应检查这一处独立的块表达式。
+
+{samples.map((cm, i) => <span key={i}>{times[i]} · {cm} cm{ i === samples.length - 1 ? '' : ' / ' }</span>)}
+
+</details>
+
+</TabItem>
+</Tabs>
+
+## 动态读数
+
+下面的导入、导出、表达式和组件调用都直接写在 MDX 正文中。静态预览应在各自位置展示源码。若以后在支持 React、主题标签组件、MDX 片段导入、YAML 文件头及 GFM 的环境中运行，可对照下表。
+
+| 运行项 | 执行时应看到的结果 |
+| --- | --- |
+| 数组、函数、模板字符串 | 四次采样，均值 120 cm，极差 78 cm |
+| 查找、空值合并、条件选择 | 峰值时刻为 10:00，缺测项显示「未记录」 |
+| 列表渲染 | 「自动计算」的折叠区内有四组时间和读数，顺序与纸质记录一致 |
+| 组件状态与事件 | 初始为 06:00 · 84 cm。按「下一条」依次切到 08:00、10:00、12:00，第四次回到 06:00。「复位」随时回到首条 |
+
+### 模块与函数
+
+import { useState } from 'react'
+
+export const times = ['06:00', '08:00', '10:00', '12:00']
+
+export const samples = [84, 126, 162, 108]
+
+export function mean(values) {
+  return values.reduce((sum, cm) => sum + cm, 0) / values.length
+}
+
+### 行内表达式与块表达式
+
+共 {samples.length} 次采样，峰值时刻为 **{times[samples.indexOf(Math.max(...samples))]}**，第五次读数为 {samples[4] ?? '未记录'}。
+
+{(() => {
+  const range = Math.max(...samples) - Math.min(...samples)
+  return `均值 ${mean(samples)} cm，极差 ${range} cm`
+})()}
+
+复核标记为 {samples.every(Number.isFinite) ? '四项齐全' : '需要补测'}。**JS-AFTER** 这几个字应接在表达式后面。
+
+### 自定义组件与点击事件
+
+export function TideDial({ values, labels }) {
+  const [index, setIndex] = useState(0)
+  return (
+    <div aria-label="潮位翻页器">
+      <output aria-live="polite">{labels[index]} · {values[index]} cm</output>
+      <button type="button" onClick={() => setIndex(i => (i + 1) % values.length)}>下一条</button>
+      <button type="button" onClick={() => setIndex(0)}>复位</button>
+    </div>
+  )
+}
+
+<TideDial values={samples} {...{ labels: times }} />
+
+### 原生 JSX 与动态属性
+
+行内仪表 <meter min={0} max={200} value={mean(samples)}>120 cm</meter> 的两侧文字应完整，预览中不应出现真正的仪表。
+
+<details open={mean(samples) >= 120}>
+<summary>动态折叠区</summary>
+
+执行时应默认展开并显示 **LIVE-120**。当前应将整个折叠区保留为源码占位。
+
+</details>
+
+**JS-END**　到这里为止，主稿里的动态测试结束。下面的静态内容应照常工作。
+
+## 静态巡检
+
+下方手册通过相对路径导入。主稿顶部只显示主稿的 YAML。要单测无诊断的预览或出版，请直接打开同目录的 `静态对照.mdx`，保留 `parts` 和 `assets` 目录。
+
+<Handbook />
+
+## 交班回执
+
+**END-BS04**　能看到这行，说明预览走过了动态代码、嵌套片段和末尾的代码围栏。
+
+1. 仅切换标签或展开折叠区，文稿不应出现未保存标记。
+2. 对主稿尝试完整 PDF、原生打包或完整兼容转换，预检应指出动态内容。保留源码的草稿仍可保存。
+3. 单独选择「保留源码占位」测试有损转换。若生成副本，核对损失清单、段落分隔、片段链接和本行。若提示「无法安全更新…资源引用」，记为转换失败。两种情况下原稿里的 JS 都应保持原样。
+
+[返回交班方式](#h-交班方式)

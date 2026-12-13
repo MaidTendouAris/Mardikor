@@ -90,7 +90,7 @@ function pdfDimensionErrors(options: Options) {
 
 export function MdkPublicationExport({
   file,
-  flush,
+  flush,getDraft,protectedSource,
   notify,
   onConfigured,
   progressLabels,
@@ -302,7 +302,7 @@ export function MdkPublicationExport({
           throw new Error(error);
         }
       }
-      if (flushDocument && !(await flush())) return false;
+      if (flushDocument && (!getDraft || action==="save") && !(await flush())) return false;
       if (submitted.length || metadataChanged) {
         const latest = await readInfo();
         if (
@@ -373,7 +373,7 @@ export function MdkPublicationExport({
         return true;
       }
       setProgress(progressLabels.prepare);
-      const presetArgs = [id || undefined, reviewChoice] as const;
+      const presetArgs = [id || undefined, reviewChoice,getDraft?.()] as const;
       const result = await desktop().invoke(
         "planPublication",
         file,
@@ -398,6 +398,7 @@ export function MdkPublicationExport({
         "." +
         format;
       setProgress(t("请选择导出位置。"));
+      if(protectedSource&&!await ask({title:t("导出未加密的出版物？"),description:t("PDF 和 EPUB 不受原工程的访问口令保护。"),confirm:t("导出")}))return false;
       const output = await desktop().dialog(
         format === "pdf" ? "save-pdf" : "save-epub",
         name,

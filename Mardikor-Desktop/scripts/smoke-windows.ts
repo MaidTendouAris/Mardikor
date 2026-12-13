@@ -20,7 +20,9 @@ await fs.mkdir(notes);
 const a = path.join(notes, "第一份.md"),
   b = path.join(run, "第二份.mdk"),
   c = path.join(run, "第三份 文稿.md"),
+  mdx = path.join(run, "交互 示例 #1.mdx"),
   attachment = path.join(run, "说明 #1.txt");
+await fs.writeFile(mdx, "# 关联测试\n\n<details>\n<summary>MDX 文件</summary>\n\n正文\n\n</details>");
 await fs.writeFile(attachment, "默认应用打开的附件");
 await fs.writeFile(path.join(run, "blocked.cmd"), "@rem Link fixture");
 await fs.writeFile(
@@ -127,6 +129,20 @@ try {
   await expect(
     book.getByRole("tab", { name: "预览", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
+  // Explorer supplies the entire path as a single, quoted argument to a second process.
+  await promisify(execFile)(binary, [...launchArgs, mdx], {
+    cwd: process.cwd(),
+    env,
+    windowsHide: true,
+    timeout: 30000,
+  });
+  const associated = await documentPage(path.basename(mdx));
+  await expect(associated.locator(".mdx-content h1")).toHaveText("关联测试");
+  await expect(associated.locator(".document-view-actions .mdx-mode")).toHaveText("安全静态预览");
+  await expect(associated.locator("iframe.mdx-runtime")).toHaveCount(0);
+  await close(associated);
+  await expect.poll(() => app.windows().length).toBe(2);
+  console.log("MDX file association dispatch with spaces, Unicode and # passed.");
   await append(first, "第一窗口未保存内容");
   await append(book, "第二窗口独立内容");
 

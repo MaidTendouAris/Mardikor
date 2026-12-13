@@ -73,8 +73,8 @@ export function useSourceFind(
           if (missing.length) {
             const api = desktop();
             const saved =
-              project?.format === "markdown"
-                ? [await api.invoke("readText", file, missing[0])]
+              project?.format === "markdown" || project?.format === "mdx"
+                ? await Promise.all(missing.map(name=>api.invoke("readText",file,name)))
                 : await api.invoke("readDocuments", file, missing);
             signal.throwIfAborted();
             for (const { path, content } of saved) cache.set(path, content);

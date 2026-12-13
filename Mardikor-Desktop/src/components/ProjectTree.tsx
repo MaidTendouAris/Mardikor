@@ -1,6 +1,7 @@
 import { t } from "../../shared/i18n";
 import { MAX_OUTLINE_DEPTH } from "../../shared/mdk-v2";
 import { displayArchivePath } from "../../shared/schema";
+import { canDeleteProjectPath } from "../../shared/workspace";
 import {
   createContext,
   memo,
@@ -145,7 +146,7 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
         ) : (
           <Folder size={15} />
         )
-      ) : /\.md$/i.test(data.path ?? "") ? (
+      ) : /\.mdx?$/i.test(data.path ?? "") ? (
         <DocumentIcon mode="markdown" size={16} />
       ) : data.entry || /\.(toml|json)$/i.test(data.path ?? "") ? (
         <FileCode2 size={15} />
@@ -181,6 +182,8 @@ export type TreeAction =
   | "index"
   | "rename"
   | "delete"
+  | "delete-file"
+  | "delete-document"
   | "up"
   | "down"
   | "indent"
@@ -201,12 +204,14 @@ export const ProjectTree = memo(function ProjectTree({
   findPath,
   busy,
   readOnly = false,
+  mdxEnabled=false,
   showResources = false,
   splitByHeading = false,
   resourceProject,
   fileSelection,
   onFileSelection,
   onExtractSelection,
+  onDeleteSelection,
   onOpen,
   onMove,
   onAction,
@@ -221,12 +226,14 @@ export const ProjectTree = memo(function ProjectTree({
   findPath?: string;
   busy: boolean;
   readOnly?: boolean;
+  mdxEnabled?:boolean;
   showResources?: boolean;
   splitByHeading?: boolean;
   resourceProject?: string;
   fileSelection?: ReadonlySet<string>;
   onFileSelection?: (selection: Set<string>) => void;
   onExtractSelection?: (paths: string[]) => void;
+  onDeleteSelection?: (paths: string[]) => void;
   onOpen: (path: string, entryId?: string) => void;
   onMove: (id: string, parent: string | null, before: string | null) => void;
   onAction: (action: TreeAction, path: string, entry?: MdkEntry) => void;
@@ -254,7 +261,7 @@ export const ProjectTree = memo(function ProjectTree({
         id: node.entry?.id ?? "position:" + node.position,
         name: node.entry
           ? (entryDisplayName(node.entry) ??
-            node.entry.path.split("/").pop()!.replace(/\.md$/, ""))
+            node.entry.path.split("/").pop()!.replace(/\.mdx?$/, ""))
           : t("{0}（无文稿）", node.position),
         path: node.entry?.path || undefined,
         entry: node.entry,
@@ -323,6 +330,7 @@ export const ProjectTree = memo(function ProjectTree({
   const selectedPaths = fileSelection
     ? [...fileSelection].filter((id) => selection?.get(id)?.checked)
     : [];
+  const deletableSelection = selectedPaths.filter(canDeleteProjectPath);
   function toggleSelection(item: TreeItem) {
     if (!fileSelection || !selection) return;
     const next = new Set(fileSelection);
@@ -425,7 +433,7 @@ export const ProjectTree = memo(function ProjectTree({
           <div
             className="entry-menu project-context-menu"
             role="menu"
-            style={{ left: menu.x, top: menu.y }}
+            style={{ left: menu.x, top: menu.y, maxHeight: window.innerHeight - menu.y - 8, overflowY: "auto" }}
           >
             {selectedPaths.length &&
             (selection?.get(menu.item.id)?.checked ||
@@ -441,6 +449,15 @@ export const ProjectTree = memo(function ProjectTree({
                 {t("提取所选项（{0}）", selectedPaths.length)}
               </button>
             ) : null}
+            {!!deletableSelection.length &&
+              (selection?.get(menu.item.id)?.checked || selection?.get(menu.item.id)?.mixed) && (
+                <button role="menuitem" className="danger-text" disabled={busy || readOnly} onClick={() => {
+                  setMenu(null);
+                  onDeleteSelection?.(deletableSelection);
+                }}>
+                  {t("删除所选项（{0}）", deletableSelection.length)}
+                </button>
+              )}
             {(view === "outline"
               ? [
                   ...(menu.item.path ? [["open-side", t("在旁侧打开")]] : []),
@@ -453,6 +470,7 @@ export const ProjectTree = memo(function ProjectTree({
                   ["down", t("下移")],
                   ["indent", t("增加层级")],
                   ["outdent", t("减少层级")],
+                  ...(menu.item.path ? [["delete-document", t("删除文稿")]] : []),
                   ["delete", t("删除目录项")],
                 ]
               : [
@@ -467,7 +485,7 @@ export const ProjectTree = memo(function ProjectTree({
                     : []),
                   ...(!menu.item.directory &&
                   menu.item.path?.startsWith("markdown/") &&
-                  menu.item.path.endsWith(".md")
+                  (menu.item.path.endsWith(".md") || (mdxEnabled && menu.item.path.endsWith(".mdx")))
                     ? [
                         [
                           "index",
@@ -495,12 +513,12 @@ export const ProjectTree = memo(function ProjectTree({
                             : t("提取资源文件"),
                         ],
                         ...(!isFixedResourceFolder(menu.item.path)
-                          ? [
-                              ["rename", t("重命名")],
-                              ["delete", t("删除")],
-                            ]
+                          ? [["rename", t("重命名")]]
                           : []),
                       ]
+                    : []),
+                  ...(showResources && menu.item.path && canDeleteProjectPath(menu.item.path)
+                    ? [["delete-file", t("删除")]]
                     : []),
                 ]
             ).map(([action, label]) => (
@@ -515,7 +533,7 @@ export const ProjectTree = memo(function ProjectTree({
                     action !== "extract-file") ||
                   (view === "outline" && !menu.item.entry)
                 }
-                className={action === "delete" ? "danger-text" : ""}
+                className={action.startsWith("delete") ? "danger-text" : ""}
                 onClick={() => {
                   setMenu(null);
                   onAction(

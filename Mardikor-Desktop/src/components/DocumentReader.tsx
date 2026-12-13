@@ -16,6 +16,7 @@ import type { DocumentPosition } from "../../shared/document-position";
 import {
   entryDisplayName,
   type MdkSettings,
+  type SourceLocation,
   type ReadingUnit,
 } from "../../shared/mdk";
 import { reservedSectionNumbers } from "../../shared/heading-numbering";
@@ -25,6 +26,8 @@ import { findPreviewFragment, handlePreviewCodeClick } from "../services/documen
 import type { FindMatches, SearchHit } from "../services/document-find";
 import { findLocations, projectFindHit } from "../services/find-mapping";
 import { useMappedFind, useMappedMatches } from "../services/use-mapped-find";
+import { MdxReader } from "./MdxPreview";
+import type { TextBuffer } from "../services/editor-groups";
 import { markdownTask } from "../services/markdown-tasks";
 import { PageNavigation } from "./PageNavigation";
 import { ReaderSettings, type ReaderSettingsProps } from "./ReaderSettings";
@@ -69,6 +72,8 @@ function readerPreviewArgs(
 }
 
 function ReaderManuscript({
+  interactiveMdx, onMdxOpen, onMdxSource, mdxTarget,
+  buffers,
   unit,
   file,
   namespace,
@@ -80,10 +85,15 @@ function ReaderManuscript({
   findMatches,
   revealFind,
 }: {
+  interactiveMdx?: boolean;
+  onMdxOpen: (path: string, fragment?: string) => void;
+  onMdxSource?: ReaderProps["onMdxSource"];
+  mdxTarget?: { fragment?: string; heading?: { index: number; key: number } };
   unit: ReadingUnit;
   file: string;
   namespace: string;
   numbered: boolean;
+  buffers: Record<string,TextBuffer>;
   projectSettings: MdkSettings;
   reserved?: ReadonlySet<string>;
   ready: () => void;
@@ -97,7 +107,7 @@ function ReaderManuscript({
   const onReady = useRef(ready);
   onReady.current = ready;
   useEffect(() => {
-    if (unit.markdown === null) return;
+    if (unit.markdown === null || unit.path.endsWith(".mdx")) return;
     return markdownTask<string>(
       {
         kind: "preview",
@@ -187,6 +197,11 @@ function ReaderManuscript({
       {unit.markdown === null ? (
         <CurrentMessage level="error" link={t("查看错误详情")} source={unit.path}
           text={t("文稿缺失或无法按 UTF-8 读取：") + unit.path} />
+      ) : unit.path.endsWith(".mdx") ? (
+        <MdxReader interactive={interactiveMdx} onSource={(name, location)=>onMdxSource?.(name, location, unit.path)} {...mdxTarget} findHit={findHit} findMatches={findMatches} onOpen={onMdxOpen} mermaid={projectSettings.markdownFeatures?.includes("mdk.mermaid@1")??false} file={file} path={unit.path} source={unit.markdown} buffers={buffers} ready={()=>{
+          article.current?.setAttribute("data-ready","");
+          onReady.current();
+        }}/>
       ) : output?.error ? (
         <CurrentMessage level="error" link={t("查看错误详情")} source={unit.path} text={output.error} />
       ) : output?.html !== undefined ? (
@@ -200,10 +215,14 @@ function ReaderManuscript({
 }
 
 interface ReaderProps extends ReaderSettingsProps {
+  zoom: number;
   file: string;
   revision: string;
+  interactiveMdx?: boolean;
+  onMdxSource?: (path: string, location?: SourceLocation, origin?: string) => void;
   activePath: string;
   activeEntryId?: string;
+  buffers: Record<string,TextBuffer>;
   projectSettings: MdkSettings;
   heading?: { path: string; index: number; key: number };
   findHit?: SearchHit;
@@ -212,7 +231,7 @@ interface ReaderProps extends ReaderSettingsProps {
   onScroll: (ratio: number) => void;
   resume?: DocumentPosition;
   onPosition: (position: DocumentPosition) => void;
-  openFile: (path: string) => void;
+  openFile: (path: string, fragment?: string) => void;
 }
 
 export interface DocumentReaderHandle {
@@ -225,8 +244,9 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
     {
       file,
       revision,
-      activePath,
+      activePath, interactiveMdx, onMdxSource, zoom,
       activeEntryId,
+      buffers,
       projectSettings,
       heading,
       findHit,
@@ -250,6 +270,7 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
       revision: string;
       error?: string;
     }>();
+    const [mdxTarget, setMdxTarget] = useState<{ unit: string; fragment?: string; heading?: { index: number; key: number } }>();
     const [unitId, setUnitId] = useState("");
     const [additionalUnit, setAdditionalUnit] = useState<ReadingUnit>();
     const [page, setPage] = useState({
@@ -463,12 +484,17 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
       resize.observe(node);
       return () => resize.disconnect();
     }, []);
-    useLayoutEffect(restore, [first, units, style, resume]);
+    useLayoutEffect(restore, [first, units, style, resume, zoom]);
 
     function openUnit(next: number, id?: string, end = false) {
       const unit = units?.[next];
       if (!unit) return;
-      fragment.current = id ? { path: unit.path, id } : undefined;
+      const mdx = unit.path.endsWith(".mdx");
+      const index = id?.match(/^mdk-heading-(\d+)$/)?.[1];
+      setMdxTarget(mdx && id
+        ? { unit: unit.id, ...(index ? { heading: { index: Number(index) - 1, key: Date.now() } } : { fragment: id }) }
+        : undefined);
+      fragment.current = !mdx && id ? { path: unit.path, id } : undefined;
       progress.current = end ? 1 : 0;
       setUnitId(unit.id);
       if (next >= first && next < first + spreadSize) restore();
@@ -554,12 +580,8 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
           .catch((error) => notify(String(error), true));
       else if (target.kind === "local") {
         if (/^\?[^#]/.test(target.suffix)) return;
-        const next =
-          target.path === source
-            ? sourceIndex
-            : (units?.findIndex(({ path }) => path === target.path) ?? -1);
-        if (next >= 0) openUnit(next, target.suffix.split("#")[1]);
-        else openFile(target.path);
+        if (target.path === source && sourceIndex >= 0) openUnit(sourceIndex, target.suffix.split("#")[1]);
+        else openFile(target.path, target.suffix.split("#")[1]);
       }
     }
     const total = units?.length ?? 0;
@@ -634,15 +656,25 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
           ) : (
             <div
               className={`reader-spread ${visible.length > 1 ? "reader-double" : ""}`}
+              style={{zoom: zoom / 100}}
               ref={spread}
             >
               {visible.map((unit) => (
                 <ReaderManuscript
+                  interactiveMdx={interactiveMdx}
+                  mdxTarget={mdxTarget?.unit === unit.id ? mdxTarget : undefined}
+                  onMdxSource={onMdxSource}
+                  onMdxOpen={(target, fragment) => {
+                    const next = target === unit.path ? units!.indexOf(unit) : -1;
+                    if (next >= 0) openUnit(next, fragment);
+                    else openFile(target, fragment);
+                  }}
                   key={loaded.revision + ":" + unit.id}
                   unit={unit}
                   file={file}
                   namespace={namespace + units!.indexOf(unit) + "-"}
                   numbered={!comic && style.numberHeadings}
+                  buffers={buffers}
                   projectSettings={projectSettings}
                   reserved={reserved.get(unit.position)}
                   ready={restore}

@@ -11,6 +11,7 @@ export function sourceIssue(
   path: string,
   text: string,
   mode?: string,
+  mdx = false,
 ): ValidationIssue | undefined {
   if (path !== "mimetype" && !/\.(toml|json)$/i.test(path)) return;
   try {
@@ -34,7 +35,7 @@ export function sourceIssue(
       }
       const raw = parseToml(text);
       if (path === "mdk.toml") inspectManifest(raw);
-      else if (path === "contents.toml") inspectOutline(raw);
+      else if (path === "contents.toml") inspectOutline(raw, mdx);
       else if (path === "settings.toml") {
         const problem = inspectV2Settings(raw, mode).problems[0];
         if (problem)
@@ -46,7 +47,7 @@ export function sourceIssue(
             location: fieldLocation(path, text, problem.field),
           };
       } else {
-        const report = inspectV2Publication(raw, {}, mode);
+        const report = inspectV2Publication(raw, {}, mode,mdx);
         const issue = [
           ...report.issues,
           ...report.presets.flatMap((preset) => preset.issues),

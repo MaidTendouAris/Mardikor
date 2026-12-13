@@ -96,6 +96,7 @@ export function inspectV2Publication(
   raw: Table,
   settings: Table,
   mode: string,
+  mdx=false,
 ) {
   const presets: V2Preset[] = [],
     issues: ValidationIssue[] = [];
@@ -167,7 +168,7 @@ export function inspectV2Publication(
             value.requires.length
         )
           invalid("requires", t("无效的出版能力声明。"));
-        else if (value.requires.length)
+        else if (value.requires.some(token=>!(mode==="00"&&mdx&&token==="mdk.mdx@1")))
           issue(
             preset.issues,
             field + ".requires",

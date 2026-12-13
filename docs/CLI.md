@@ -133,6 +133,14 @@ mardikor validate "小说.mdk" --json
 
 桌面端和 CLI 共用写入锁。进程异常退出后可运行 `mardikor unlock "小说.mdk"`。该命令也识别旧版本只记录 PID 的文件锁。锁记录有效且本机 PID 已退出时才会删除。所有者无法确认时，请先核实所有写入均已结束，再手动清理工程旁的 `<文件名>.mardikor-lock`。
 
+## 通用工程中的 MDX
+
+CLI 与桌面端共享 [MDX 工程规则](<MDX Desktop Integration Proposal.md>)。在 `default` 工程执行 `mardikor add 教程.mdk guide.mdx --if-revision "<修订号>"`，首次创建会同时声明 `features.required = ["mdk.mdx@1"]`，并保留已有能力。如果已有待确认的同后缀附件，先在桌面端确认。批量 `apply` 的 `newEntries[].path` 也可指定 `markdown/guide.mdx`。书籍和漫画工程禁止启用或登记 MDX，不影响普通附件。
+
+- `list`、`read`、`write` 和 `edit` 使用原有文稿身份与修订规则。`references` 列出静态文稿导入、链接和图片。`clean` 只支持 Markdown。
+- `pack` 按目录中的能力声明封装，允许保存未完成的正文。`validate --json` 还检查草稿、未编排片段、隐藏标签和折叠区，基础交付未通过时返回 1。`unpack` 和 `extract` 保留源文件字节。
+- CLI 不执行 JSX、表达式、模块或站点构建。独立 MDX 的打包、兼容副本和出版在桌面端操作。
+
 ## Markdown 扩展与审阅稿
 
 `mardikor list 工程.mdk --json` 返回 `features.required` 和 `features.optional`。`mardikor validate 工程.mdk` 根据这些声明校验具名脚注、标题 ID 和活动链接，普通工程交付检查修订两侧的引用。未知必需能力使工程只读，未知可选能力会在校验中提示并保留数据。

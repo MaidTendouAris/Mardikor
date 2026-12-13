@@ -641,6 +641,53 @@ test("the physical file manager creates UTF-8 files, folders and indexed Markdow
   assert.throws(() => mdk.renameProjectFile(file, "mimetype", "mime.txt"));
 });
 
+test("batch deletion removes manuscript registrations and aliases while reference checks are advisory", () => {
+  const intro = "markdown/intro.md";
+  const child = "markdown/child.md";
+  const remaining = "markdown/remaining.md";
+  const resource = "resources/other/notes.txt";
+  const unused = "markdown/unplaced.md";
+  const file = fixture("deletion.mdk", "00", {
+    "mdk.toml": 'format_version = 2\nproject_id = "fixture"\nmode = "default"\n[features]\noptional = ["mdk.criticmarkup@1"]\n',
+    "contents.toml": stringifyToml({
+      documents: [
+        { id: "intro", path: intro }, { id: "child", path: child },
+        { id: "remaining", path: remaining }, { id: "unused", path: unused },
+      ],
+      nodes: [
+        { id: "top", kind: "document", document: "intro", order: 1n },
+        { id: "child", parent: "top", kind: "document", document: "child", order: 1n },
+        { id: "alias", kind: "document", document: "intro", order: 2n },
+        { id: "remain", kind: "document", document: "remaining", order: 3n },
+      ],
+    }),
+    [intro]: "# Intro\n\n[internal](../" + resource + ")",
+    [child]: "# Child",
+    [remaining]: "[intro](intro.md#h-intro)\n\n{~~[notes](../" + resource + ")~>replace~~}\n\n`[sample](unplaced.md)`",
+    [unused]: "# Unplaced",
+    [resource]: "an attachment",
+    "settings.toml": "schema_version = 2\n",
+  });
+  const { revision } = mdk.openMdkProject(file);
+  const selected = [intro, resource, unused];
+  const original = fs.readFileSync(file);
+  assert.deepEqual(mdk.inspectProjectDeletion(file, selected, revision), {
+    count: 2,
+    references: [{ source: remaining, target: intro }, { source: remaining, target: resource }],
+    unchecked: 0,
+  });
+  for (const protectedPath of ["mimetype", "mdk.toml", "contents.toml", "settings.toml", "publication.toml"]) {
+    assert.throws(() => mdk.deleteProjectFiles(file, [intro, protectedPath], revision), /关键工程文件/);
+  }
+  assert.deepEqual(fs.readFileSync(file), original);
+  const result = mdk.deleteProjectFiles(file, selected, revision);
+  assert.deepEqual(result.contents.entries.map(({ id, position }) => [id, position]), [["child", "1"], ["remain", "2"]]);
+  assert.deepEqual(result.contents.documents?.map(({ path }) => path), [child, remaining]);
+  assert(result.files.every(({ path }) => !selected.includes(path)));
+  assert(mdk.validateMdk(file).issues.some(({ code }) => code === "mdk.content.missing"));
+  assert.throws(() => mdk.deleteProjectFiles(file, [child], revision), /冲突/);
+});
+
 test("mode changes preserve authored settings and reject unknown modes", () => {
   const file = target("full-settings.mdk");
   const project = mdk.createMdkProject(file, "01");

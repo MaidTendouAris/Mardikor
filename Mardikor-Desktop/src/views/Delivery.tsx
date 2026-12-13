@@ -4,7 +4,7 @@ import { Archive, CheckCircle2, ShieldCheck } from "lucide-react";
 import { desktop } from "../services/desktop";
 import type { Ask, Notify } from "../App";
 import type { ValidationIssue, ValidationReport, ExportPlan } from "../../shared/mdk";
-import { isMarkdownFile } from "../../shared/workspace";
+import { isStandaloneManuscript as isMarkdownFile } from "../../shared/workspace";
 import {
   PublicationExport,
   type PublicationHandle,
@@ -30,7 +30,7 @@ export function Delivery({
   hidden,
   file,
   revision,
-  getRevision,
+  getRevision,getDraft,protectedSource,
   flush,
   notify,
   ask,
@@ -46,6 +46,8 @@ export function Delivery({
   hidden: boolean;
   file: string;
   revision: string;
+  protectedSource?:boolean;
+  getDraft?:()=>import("../../shared/mdk").SaveSnapshot;
   getRevision: () => string | undefined;
   flush: () => Promise<boolean>;
   notify: Notify;
@@ -96,6 +98,60 @@ export function Delivery({
   const includedFiles = deliveryFiles.filter((path) => !omittedFiles.has(path));
   const [working, setWorking] = useState(false);
   const busy = working || workspaceBusy;
+  const [metadata, setMetadata] = useState(false);
+  const [reportLines, setReportLines] = useState<string[]>([]);
+  async function convert(format: import("../../shared/mdk").MdxConversion["format"]) {
+    if (!getDraft || busy) return;
+    setWorking(true);
+    setReportLines([]);
+    try {
+      const options = { snapshot: getDraft(), format, metadata, navigation: [] as string[] };
+      let plan = await desktop().invoke("convertMdx", file, options);
+      while (plan.pending?.length) {
+        setReportLines(plan.report);
+        if (
+          !(await ask({
+            title: t("链接指向尚未纳入的本地文稿"),
+            description: plan.pending.join("\n"),
+            confirm: t("纳入工程"),
+          }))
+        )
+          return;
+        options.navigation.push(...plan.pending);
+        plan = await desktop().invoke("convertMdx", file, options);
+      }
+      setReportLines(plan.report);
+      const title =
+        format === "native"
+          ? t("打包为原生 MDX 工程")
+          : format === "lossy"
+            ? t("保留源码占位")
+            : t("导出为 Markdown 兼容工程");
+      if (!(await ask({ title, description: plan.report.join("\n"), confirm: title }))) return;
+      const name =
+        file
+          .split(/[\\/]/)
+          .at(-1)!
+          .replace(/\.(mdk|mdx)$/i, "") +
+        "-" +
+        format +
+        ".mdk";
+      const output = await desktop().dialog("save-project", name);
+      if (!output) return;
+      const result = await desktop().invoke(
+        "convertMdx",
+        file,
+        { ...options, fingerprint: plan.fingerprint },
+        output,
+      );
+      setReportLines([output, ...result.report]);
+      notify(t("工程已导出。"));
+    } catch (error) {
+      notify(String(error), true);
+    } finally {
+      setWorking(false);
+    }
+  }
   async function unpack() {
     setWorking(true);
     try {
@@ -122,14 +178,15 @@ export function Delivery({
   async function perform(action: "validate" | "preflight" | "export") {
     setWorking(true);
     try {
-      if (!(await flush())) return;
+      if (!getDraft && !(await flush())) return;
+      const draft=getDraft?.();
       const checkedRevision = getRevision();
       setCheck(undefined);
       const plan =
         action !== "validate"
-          ? await desktop().invoke("exportPlan", file, selection)
+          ? await desktop().invoke("exportPlan", file, selection,draft)
           : null;
-      const result = plan?.report ?? (await desktop().invoke("validate", file));
+      const result = plan?.report ?? (await desktop().invoke("validate", file,draft));
       setCheck({
         revision: plan?.revision ?? checkedRevision,
         report: result,
@@ -160,7 +217,7 @@ export function Delivery({
             file,
             output,
             plan?.revision ?? "",
-            selection,
+            selection,draft,
           );
           notify(t("工程已导出。"));
         }
@@ -184,6 +241,34 @@ export function Delivery({
           <p title={file}>{file.split(/[\\/]/).pop()}</p>
         </div>
       </div>
+      {getDraft && (
+        <section className="mdx-delivery">
+          <div className="button-row">
+            {standalone && (
+              <>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={metadata}
+                    onChange={(event) => setMetadata(event.target.checked)}
+                  />{" "}
+                  {t("映射文件头作品信息？")}
+                </label>
+                <button className="button" disabled={busy} onClick={() => void convert("native")}>
+                  {t("打包为原生 MDX 工程")}
+                </button>
+              </>
+            )}
+            <button className="button" disabled={busy} onClick={() => void convert("compatible")}>
+              {t("导出为 Markdown 兼容工程")}
+            </button>
+            <button className="button" disabled={busy} onClick={() => void convert("lossy")}>
+              {t("保留源码占位")}
+            </button>
+          </div>
+          {!!reportLines.length && <pre>{reportLines.join("\n")}</pre>}
+        </section>
+      )}
       {!standalone && (
         <div
           className="delivery-sections"
@@ -207,7 +292,7 @@ export function Delivery({
         </div>
       )}
       <div hidden={section !== "publication"}>
-        <PublicationExport
+        <PublicationExport protectedSource={protectedSource} getDraft={getDraft}
           file={file}
           flush={flush}
           notify={notify}

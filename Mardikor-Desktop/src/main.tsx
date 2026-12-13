@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend } from "react-dnd-html5-backend";
 import { t, resolveAppLocale, setAppLocale } from "../shared/i18n";
+import type { WindowStartup } from "../shared/desktop";
 import "katex/dist/katex.min.css";
 import "./styles/base.css";
 
@@ -26,22 +27,31 @@ class ErrorBoundary extends React.Component<
     );
   }
 }
-const { locale, hasDocument } = window.mardikor
-  ? await window.mardikor.startup().catch(() => ({
-      locale: "en" as const,
-      hasDocument: false,
-    }))
-  : { locale: resolveAppLocale("system", navigator.language), hasDocument: false };
+const fallback: WindowStartup = {
+  locale: resolveAppLocale("system", navigator.language),
+  hasDocument: false,
+  prewarming: false,
+  windowsPrelaunch: false,
+  windowsLoginStart: false,
+};
+const startup = await window.mardikor?.startup().catch(() => fallback) ?? fallback;
+const { locale, hasDocument, prewarming, windowsPrelaunch, windowsLoginStart } = startup;
 setAppLocale(locale);
 document.documentElement.lang = locale;
 
 const appModule = import("./App");
-if (hasDocument) void import("./views/Workspace").catch(() => {});
+if (prewarming) {
+  void Promise.all([
+    import("./views/Workspace"),
+    import("./components/RichEditor"),
+    import("./components/SourceEditor"),
+  ]).then(() => window.mardikor?.prewarmReady()).catch(() => {});
+} else if (hasDocument) void import("./views/Workspace").catch(() => {});
 const { default: App } = await appModule;
 createRoot(document.getElementById("app")!).render(
   <ErrorBoundary>
     <DndProvider backend={HTML5Backend}>
-      <App />
+      <App windowsPrelaunch={windowsPrelaunch} windowsLoginStart={windowsLoginStart} />
     </DndProvider>
   </ErrorBoundary>,
 );

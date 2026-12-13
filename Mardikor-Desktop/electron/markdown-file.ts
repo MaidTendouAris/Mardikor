@@ -1,13 +1,16 @@
 import { t } from "../shared/i18n";
 import fs from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { defaultSettings } from "../shared/defaults";
 import { containsControl, validatePath } from "../shared/schema";
 import { createMarkdownParser } from "../shared/markdown-parser";
-import { resolveReference } from "../shared/references";
-import { isMarkdownFile, isMdkFile } from "../shared/workspace";
+import {allowedMdxModule} from "../shared/mdx-runtime";
+import { resolveReference, relativeReference } from "../shared/references";
+import { expandMdx, mdxLimits, parseMdx } from "../shared/mdx";
+import { isStandaloneManuscript as isMarkdownFile, isMdxFile, isMdkFile } from "../shared/workspace";
 import { readSourceBytes, sourceEncodingWarning } from "./source-text";
 import { insertionFormats } from "../shared/resources";
 import { imageMarkdown, markdownDestination } from "../shared/markdown-editing";
@@ -136,9 +139,35 @@ function read(file: string, allowText = false) {
   if (!source) throw new Error(t("无法作为文本打开此文件。"));
   return { ...source, revision: digest(bytes) };
 }
+export interface MdxRoot {
+  file: string;
+  directory: string;
+}
+const grants = new AsyncLocalStorage<MdxRoot | undefined>();
+export const withMdxRoot = <T,>(root: MdxRoot | undefined, run: () => T) => grants.run(root, run);
+export function markdownEntry(file: string) {
+  const root = grants.getStore();
+  if (!root || root.file !== path.resolve(file) || !isMdxFile(file)) return path.basename(file);
+  const name = path.relative(root.directory, root.file).split(path.sep).join("/");
+  validatePath(name);
+  if (resolveLocalMarkdownPath(file, name) !== root.file) throw new Error(t("文件链接无效。"));
+  return name;
+}
+export function grantMdxRoot(file: string, directory: string): MdxRoot {
+  file = path.resolve(file);
+  if (!isMdxFile(file) || !fs.lstatSync(directory).isDirectory()) throw new Error(t("文件链接无效。"));
+  const root = { file, directory: fs.realpathSync(directory) };
+  withMdxRoot(root, () => markdownEntry(file));
+  return root;
+}
 export function resolveLocalMarkdownPath(file: string, relative: string) {
   validatePath(relative);
-  const root = fs.realpathSync(path.dirname(path.resolve(file)));
+  const grant = grants.getStore();
+  const root =
+    grant?.file === path.resolve(file)
+      ? grant.directory
+      : fs.realpathSync(path.dirname(path.resolve(file)));
+  if (fs.realpathSync(root) !== root) throw new Error(t("不支持跨目录链接资源。"));
   const target = path.join(root, ...relative.split("/"));
   let current = root;
   for (const part of relative.split("/")) {
@@ -182,7 +211,7 @@ function write(file: string, content: string, revision?: string) {
 }
 export function openMarkdownFile(file: string): MdkProject {
   const { content, encoding, revision } = read(file, true),
-    name = path.basename(file);
+    name = markdownEntry(file);
   const markdown = isMarkdownFile(file);
   const files: MdkProject["files"] = [
     {
@@ -206,16 +235,11 @@ export function openMarkdownFile(file: string): MdkProject {
         if (
           target.kind === "local" &&
           !seen.has(target.path) &&
-          Object.hasOwn(
-            insertionFormats,
-            path.extname(target.path).slice(1).toLowerCase(),
-          )
+          Object.hasOwn(insertionFormats, path.extname(target.path).slice(1).toLowerCase())
         ) {
           seen.add(target.path);
           try {
-            const info = fs.statSync(
-              resolveLocalMarkdownPath(file, target.path),
-            );
+            const info = fs.statSync(resolveLocalMarkdownPath(file, target.path));
             if (info.isFile())
               files.push({
                 path: target.path,
@@ -234,13 +258,45 @@ export function openMarkdownFile(file: string): MdkProject {
   // The source editor can open files much larger than the preview limit.
   // Resource reads resolve relative paths independently of this optional list.
   if (
-    markdown && content.length <= 2_000_000 &&
+    markdown &&
+    !isMdxFile(file) &&
+    content.length <= 2_000_000 &&
     (content.includes("[") || content.includes("<"))
   )
     visit(parser.parse(content, {}));
   const settings = defaultSettings();
+  const sourceRevisions: Record<string, string> = Object.create(null);
+  const mdx = isMdxFile(file);
+  const preview =
+    mdx && encoding === "UTF-8"
+      ? expandMdx(
+          name,
+          (relative) => {
+            if (relative === name) return content;
+            try {
+              const child = readMarkdownFile(file, relative);
+              if (!seen.has(relative)) {
+                seen.add(relative);
+                sourceRevisions[relative] = child.revision;
+                files.push({
+                  path: relative,
+                  bytes: Buffer.byteLength(child.content),
+                  kind: "markdown",
+                  is_text: true,
+                  readonly: child.encoding !== "UTF-8",
+                });
+              }
+              return child.encoding === "UTF-8" ? child.content : undefined;
+            } catch {
+              return undefined;
+            }
+          },
+          false,
+        )
+      : undefined;
   return {
-    format: markdown ? "markdown" : "text",
+    ...(mdx && { sourceRevisions }),
+    format: mdx ? "mdx" : markdown ? "markdown" : "text",
     encoding,
     mode: "00",
     revision,
@@ -250,54 +306,158 @@ export function openMarkdownFile(file: string): MdkProject {
     },
     settings,
     files,
-    issues: [],
+    issues: preview?.issues.map(item => item.status === "unverified" ? { ...item, severity: "warning" as const } : item) ?? [],
     settings_readonly: true,
     readonly: encoding !== "UTF-8" || (fs.statSync(file).mode & 0o222) === 0,
   };
 }
 export function createMarkdownFile(file: string) {
-  if (!isMarkdownFile(file))
-    throw new Error(t("单 Markdown 工程须使用 .md 扩展名。"));
+  if (!isMarkdownFile(file)) throw new Error(t("单 Markdown 工程须使用 .md 扩展名。"));
   write(file, "");
   return openMarkdownFile(file);
 }
+export function readMdxModule(file:string,name:string) {
+  if(!isMdxFile(file)||!allowedMdxModule(name,false))throw new Error(t("禁止访问该引用：{0}",name));
+  const target=resolveLocalMarkdownPath(file,name);
+  if(fs.realpathSync.native(target)!==target || fs.statSync(target).size>mdxLimits.bytes)
+    throw new Error(t("禁止访问该引用：{0}",name));
+  const item=read(target,true);
+  if(item.encoding!=="UTF-8")throw new Error(sourceEncodingWarning(item.encoding));
+  return item.content;
+}
+export function listMdxFragments(file:string,name:string) {
+  if(!isMdxFile(file)||!name.endsWith(".mdx"))return [];
+  const dir=path.dirname(resolveLocalMarkdownPath(file,name));
+  const prefix=name.slice(0,name.lastIndexOf("/")+1);
+  return fs.readdirSync(dir,{withFileTypes:true}).filter(item=>item.isFile()&&item.name.endsWith(".mdx"))
+    .slice(0,512).map(item=>prefix+item.name).filter(p=>p!==name);
+}
+export function readMdxDependency(file: string, internalPath: string) {
+  if (
+    !isMdxFile(file) ||
+    !/\.(?:mdx?|markdown)$/i.test(internalPath) ||
+    internalPath.startsWith("state/")
+  )
+    throw new Error(t("工程中没有文件：{0}", internalPath));
+  const target = resolveLocalMarkdownPath(file, internalPath);
+  if (
+    !fs.readdirSync(path.dirname(target)).includes(path.basename(target)) ||
+    fs.realpathSync.native(target) !== target
+  )
+    throw new Error(t("工程中没有文件：{0}", internalPath));
+  return { path: internalPath, ...read(target, true) };
+}
+
 export function readMarkdownFile(file: string, internalPath: string) {
-  if (internalPath !== path.basename(file))
-    throw new Error(t("单 Markdown 模式仅编辑当前 .md 文件。"));
+  if (isMdxFile(file) && internalPath.endsWith(".mdx") && internalPath !== markdownEntry(file))
+    return readMdxDependency(file, internalPath);
+  if (internalPath !== markdownEntry(file)) throw new Error(t("单 Markdown 模式仅编辑当前 .md 文件。"));
   return { path: internalPath, ...read(file, true) };
 }
 export function saveMarkdownSnapshot(file: string, snapshot: SaveSnapshot) {
   const current = read(file, true);
   if (!snapshot || snapshot.revision !== current.revision)
     throw new Error(t("磁盘 Markdown 已被其他进程修改，未覆盖文件。"));
-  if (snapshot.settings !== undefined || snapshot.positions !== undefined || snapshot.outline !== undefined)
+  if (
+    snapshot.settings !== undefined ||
+    snapshot.positions !== undefined ||
+    snapshot.outline !== undefined
+  )
     throw new Error(t("单 Markdown 工程没有 TOML 设置或文稿编排。"));
-  const texts = [
-    ...(snapshot.text ? [snapshot.text] : []),
-    ...(snapshot.texts ?? []),
-  ];
-  if (texts.length > 1)
-    throw new Error(t("单 Markdown 工程只能保存当前文件。"));
+  const texts = [...(snapshot.text ? [snapshot.text] : []), ...(snapshot.texts ?? [])];
+  if (isMdxFile(file)) {
+    const entry = markdownEntry(file);
+    const requested = new Set<string>();
+    const changes = texts.map((item) => {
+      if (requested.has(item.path)) throw new Error(t("草稿无效。"));
+      requested.add(item.path);
+      const baseline = readMarkdownFile(file, item.path);
+      if (baseline.encoding !== "UTF-8") throw new Error(sourceEncodingWarning(baseline.encoding));
+      if (
+        (item.path === entry ? current.revision : item.revision) !== baseline.revision &&
+        baseline.content !== item.content
+      )
+        throw new Error(item.path + " · " + t("磁盘 Markdown 已被其他进程修改，未覆盖文件。"));
+      if (
+        typeof item.content !== "string" ||
+        item.content.includes("\0") ||
+        /[\uD800-\uDFFF]/u.test(item.content) ||
+        Buffer.byteLength(item.content) > limit
+      )
+        throw new Error(t("Markdown 内容无效或超过 64 MiB。"));
+      return { ...item, baseline };
+    });
+    // A failed partial save must leave the entry's base revision available for a retry.
+    changes.sort((a, b) => Number(a.path === entry) - Number(b.path === entry));
+    for (const [index, item] of changes.entries()) {
+      try {
+        if (item.content !== item.baseline.content)
+          write(resolveLocalMarkdownPath(file, item.path), item.content, item.baseline.revision);
+      } catch (error) {
+        throw new Error(
+          t(
+            "已保存 {0}，失败 {1}，待保存 {2}",
+            changes
+              .slice(0, index)
+              .map((x) => x.path)
+              .join(", ") || "—",
+            item.path,
+            changes
+              .slice(index + 1)
+              .map((x) => x.path)
+              .join(", ") || "—",
+          ) +
+            " · " +
+            String(error),
+        );
+      }
+    }
+    const loaded = openMarkdownFile(file);
+    for (const item of changes)
+      if (item.path !== entry) loaded.sourceRevisions![item.path] = digest(Buffer.from(item.content));
+    return loaded;
+  }
+  if (texts.length > 1) throw new Error(t("单 Markdown 工程只能保存当前文件。"));
   if (texts.length) {
     if (texts[0].path !== path.basename(file))
       throw new Error(t("不能修改单 Markdown 工程以外的文件。"));
     if (current.encoding !== "UTF-8") throw new Error(sourceEncodingWarning(current.encoding));
-    if (texts[0].content !== current.content)
-      write(file, texts[0].content, current.revision);
+    if (texts[0].content !== current.content) write(file, texts[0].content, current.revision);
   }
   return openMarkdownFile(file);
 }
-export function copyMarkdownDraft(
-  file: string,
-  output: string,
-  snapshot: SaveSnapshot,
-) {
-  const texts = [
-    ...(snapshot.text ? [snapshot.text] : []),
-    ...(snapshot.texts ?? []),
-  ];
+// The destination is approved for writing this file only. Compare paths without
+// probing siblings of the selected output or inheriting the original root grant.
+export function inspectMdxCopy(file: string, output: string, name: string, content: string) {
+  if (!isMdxFile(file) || !isMdxFile(output)) throw new Error(t("草稿无效。"));
+  const source = resolveLocalMarkdownPath(file, name);
+  if (Buffer.byteLength(content) > mdxLimits.bytes) return [t("MDX 展开超过 8 MiB。")];
+  const parsed = parseMdx(name, content);
+  const report = parsed.issues.map((issue) => issue.message);
+  for (const ref of parsed.references) {
+    if (/^[?#]/.test(ref.url)) continue;
+    const before = resolveReference(name, ref.url, ref.media);
+    const after = resolveReference(path.basename(output), ref.url, ref.media);
+    if (after.kind === "external") continue;
+    const label = name + ":" + ref.location.line + " · " + ref.url;
+    if (after.kind === "unsafe") report.push(label + " · " + after.message);
+    else if (before.kind !== "local" || path.dirname(source) !== path.dirname(output)) {
+      report.push(label + " → " + path.join(path.dirname(output), after.path));
+    }
+  }
+  return report;
+}
+
+export function copyMarkdownDraft(file: string, output: string, snapshot: SaveSnapshot) {
+  const texts = [...(snapshot.text ? [snapshot.text] : []), ...(snapshot.texts ?? [])];
+  if (isMdxFile(file)) {
+    if (texts.length !== 1 || !isMdxFile(output)) throw new Error(t("草稿无效。"));
+    readMarkdownFile(file, texts[0].path);
+    write(output, texts[0].content);
+    return;
+  }
   if (
-    (isMarkdownFile(file) ? !isMarkdownFile(output) : isMdkFile(output)) ||
+    (isMarkdownFile(file) ? !isMarkdownFile(output) || isMdxFile(output) : isMdkFile(output)) ||
     texts.length !== 1 ||
     texts[0].path !== path.basename(file)
   )
@@ -307,7 +467,7 @@ export function copyMarkdownDraft(
 export function readMarkdownResourceBytes(file: string, relative: string) {
   const target = resolveLocalMarkdownPath(file, relative),
     info = fs.statSync(target);
-  if (!info.isFile() || info.size > limit)
+  if (!info.isFile() || (isMdxFile(file) && info.nlink !== 1) || info.size > limit)
     throw new Error(t("资源无效或超过 64 MiB。"));
   return fs.readFileSync(target);
 }
@@ -365,7 +525,7 @@ export function insertMarkdownResources(
   if (insertion?.revision !== current.revision)
     throw new Error(t("工程版本已变化，请重新插入。"));
   if (
-    insertion.text?.path !== path.basename(file) ||
+    (isMdxFile(file)?!isMdxFile(insertion.text?.path):insertion.text?.path !== path.basename(file)) ||
     typeof insertion.text?.content !== "string" ||
     typeof insertion.marker !== "string" ||
     !/^[A-Za-z0-9]{24,100}$/.test(insertion.marker) ||
@@ -379,11 +539,16 @@ export function insertMarkdownResources(
     insertion.texts?.length
   )
     throw new Error(t("单 Markdown 工程只能修改当前文件。"));
+  if(isMdxFile(file)){
+    const original=readMarkdownFile(file,insertion.text.path);
+    if(original.encoding!=="UTF-8" || (insertion.text.path!==markdownEntry(file)&&original.revision!==insertion.text.revision))
+      throw new Error(t("工程版本已变化，请重新插入。"));
+  }
   const assets = loadInsertionAssets(sources);
   return publishMarkdownResources(file, assets, (resources) => {
     const markdown = resources
       .map((resource, index) => {
-        const url = resource.path.split("/").map(encodeURIComponent).join("/");
+        const url = isMdxFile(file)?relativeReference(insertion.text.path,resource.path):resource.path.split("/").map(encodeURIComponent).join("/");
         return resource.kind === "image"
           ? imageMarkdown(url, assets[index].name)
           : "[" +
@@ -396,7 +561,7 @@ export function insertMarkdownResources(
     const content = insertion.text.content.replace(insertion.marker, () => markdown);
     const project = saveMarkdownSnapshot(file, {
       revision: current.revision,
-      text: { path: path.basename(file), content },
+      text: { ...insertion.text, content },
     });
     return { project, content, resources };
   });

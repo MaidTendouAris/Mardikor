@@ -274,10 +274,14 @@ try {
   await expect(
     page.locator("[data-source-path='markdown/intro.md']").first(),
   ).toBeVisible();
-  await page.getByRole("link", { name: "山路", exact: true }).first().click();
-  await expect(
-    page.locator("article[data-entry-id='node-road']"),
-  ).toBeVisible();
+  const [roadWindow] = await Promise.all([
+    app.waitForEvent("window"),
+    page.getByRole("link", { name: "山路", exact: true }).first().click(),
+  ]);
+  await expect(roadWindow.locator(".document-title")).toContainText("markdown/road.md");
+  await expect(roadWindow.locator(".preview-body h1").first()).toBeInViewport();
+  await expect(page.locator("article[data-source-path='markdown/intro.md']").first()).toBeVisible();
+  await roadWindow.close();
   await page.getByRole("button", { name: "校验与导出", exact: true }).click();
   const info = await page.evaluate(
     (source) => window.mardikor!.invoke("publicationInfo", source),

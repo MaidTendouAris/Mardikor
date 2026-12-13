@@ -31,9 +31,11 @@ import {
   LockKeyhole,
   ArrowLeft,
   Files,
+  Trash2,
   X,
 } from "lucide-react";
 import { inspectManifest } from "../../shared/mdk-v2";
+import { displayArchivePath } from "../../shared/schema";
 import { allMarkdownFeatures, supportsMarkdownFeature } from "../../shared/markdown-features";
 import { parse, stringify } from "smol-toml";
 import { HeadingOutline } from "../components/HeadingOutline";
@@ -80,7 +82,7 @@ import {
   type SectionSide,
 } from "../../shared/markdown";
 import { defaultSettings } from "../../shared/defaults";
-import { isManuscript, isStandaloneFile, nextManuscriptName } from "../../shared/workspace";
+import { canDeleteProjectPath, isManuscript, isStandaloneFile, nextManuscriptName } from "../../shared/workspace";
 import {
   editorFileKind,
   editorView,
@@ -131,7 +133,7 @@ const emptyEntries: MdkEntry[] = [];
 const emptyFiles: ProjectFile[] = [];
 type ProjectTreeHandlers = Pick<
   ComponentProps<typeof ProjectTree>,
-  "onOpen" | "onMove" | "onAction" | "onExtractSelection"
+  "onOpen" | "onMove" | "onAction" | "onExtractSelection" | "onDeleteSelection"
 >;
 const sourceOnly = requiresSourceMode;
 const [saveShortcut, splitShortcut] = shortcuts;
@@ -149,6 +151,7 @@ export const Workspace = forwardRef<
     initialProject?: MdkProject;
     initialView?: Tab;
     initialFragment?: string;
+    initialTarget?: import("../../shared/desktop").DocumentTarget;
     visible: boolean;
     showEditor: () => void;
     preferences: Preferences;
@@ -168,7 +171,7 @@ export const Workspace = forwardRef<
     file,
     initialProject,
     initialView = "preview",
-    initialFragment,
+    initialFragment, initialTarget,
     visible,
     showEditor,
     preferences,
@@ -219,7 +222,7 @@ export const Workspace = forwardRef<
   const [settingsDirty, setSettingsDirty] = useState(false);
   const directoryDirty = !!directoryDraft;
   const liveDirectorySync = useMemo(() => (project?.files.filter(
-    ({ path, kind }) => kind !== "directory" && path.startsWith("markdown/") && path.endsWith(".md"),
+    ({ path, kind }) => kind !== "directory" && isManuscript(project,path),
   ).length ?? 0) <= preferences.directorySyncThreshold, [project?.files, preferences.directorySyncThreshold]);
   const [operation, setOperation] = useState<"work" | null>(null);
   const busy = operation === "work" || publicationBusy;
@@ -252,6 +255,7 @@ export const Workspace = forwardRef<
   const groupsRef = useRef(groups);
   groupsRef.current = groups;
   const [activeId, setActiveId] = useState(groups[0].id);
+  const [mdxDiagnostics, setMdxDiagnostics] = useState<ValidationIssue[]>();
   const [findStates, setFindStates] = useState<
     Record<
       string,
@@ -434,7 +438,9 @@ export const Workspace = forwardRef<
       : (outlineBuffer?.content ??
         (outlineText?.path === outlinePath ? outlineText.text : ""));
   const v2 = !!project?.projectId;
-  const { headings, fresh: freshOutline } = useMarkdownHeadings(outlinePath, outlineSource, v2, settings.markdownFeatures, standalone);
+  const { headings, fresh: freshOutline } = useMarkdownHeadings(
+    outlinePath, isManuscript(project, outlinePath) ? outlineSource : "", v2, settings.markdownFeatures, standalone,
+  );
   const [sectionReveal, setSectionReveal] = useState<{
     group: string;
     path: string;
@@ -447,7 +453,7 @@ export const Workspace = forwardRef<
   const canMoveSection =
     freshOutline && visible && !deliveryOpen && !busy && !!project &&
     !project.readonly && !project.files.some((item) => item.path === activePath && item.readonly) &&
-    isMarkdown && outlinePath === activePath && (tab === "source" || tab === "write");
+    isMarkdown && editorFileKind(project,activePath)!=="mdx" && outlinePath === activePath && (tab === "source" || tab === "write");
   const contentVersion = contentVersions.current.get(activePath);
   const moveSection = useMemo(() => {
     if (!canMoveSection) return;
@@ -657,7 +663,7 @@ export const Workspace = forwardRef<
       project.readonly ||
       drop.document !== current.path ||
       drop.target !== target.tab ||
-      (drop.resource && (drop.resource.project !== file || target.tab !== "write")) ||
+      (drop.resource && (drop.resource.project !== file || (target.tab !== "write" && !(target.tab==="source" && current.path.endsWith(".mdx"))))) ||
       project.files.some((item) => item.path === current.path && item.readonly) ||
       !isManuscript(project, current.path)
     ) {
@@ -682,7 +688,7 @@ export const Workspace = forwardRef<
           buffersRef.current[current.path]?.content !== current.content)
         throw new Error(t("资源插入位置已变化，请重新插入。"));
       const others = Object.values(buffersRef.current).filter(
-        (b) => b.path !== current.path && b.content !== b.saved,
+        (b) => project.format!=="mdx" && b.path !== current.path && b.content !== b.saved,
       );
       const result = await desktop().invoke(
         "insertResources",
@@ -690,7 +696,7 @@ export const Workspace = forwardRef<
         source,
         {
           revision: projectRef.current!.revision,
-          text: { path: current.path, content: draft.content },
+          text: { path: current.path, content: draft.content, revision:current.revision??project.sourceRevisions?.[current.path] },
           marker,
           ...(others.length
             ? { texts: others.map(({ path, content }) => ({ path, content })) }
@@ -706,12 +712,15 @@ export const Workspace = forwardRef<
         path: current.path,
         content: result.content,
         saved: result.content,
+        revision: result.project.sourceRevisions?.[current.path]??result.project.revision,
       });
       setDirectoryDraft();
       setProject(result.project);
       setSettings(result.project.settings);
       setSettingsDirty(false);
-      await desktop().recovery(file, null);
+      if (project.format !== "mdx" || !Object.values(buffersRef.current).some(
+        b => b.path !== current.path && b.content !== b.saved,
+      )) await desktop().recovery(file, null);
       notify(t("已插入 ") + result.resources.length + t(" 个资源。"));
     });
   }
@@ -772,9 +781,9 @@ export const Workspace = forwardRef<
     if (item?.kind === "directory") return;
     const kind = editorFileKind(loaded, path);
     let current: Buffer | undefined = buffersRef.current[path];
-    if (kind === "markdown" || kind === "text") {
+    if (kind === "markdown" || kind === "mdx" || kind === "text") {
       if (!current || (!reuse && current.content === current.saved)) {
-        const { content, encoding } = item
+        const { content, encoding, revision } = item || kind === "mdx"
           ? await desktop().invoke("readText", file, path)
           : { content: loaded.projectId ? "" : stringify(loaded.settings), encoding: undefined };
         const latest = buffersRef.current[path];
@@ -783,8 +792,8 @@ export const Workspace = forwardRef<
           current = {
             path,
             content,
-            saved: item ? content : "",
-            encoding,
+            saved: item || kind === "mdx" ? content : "",
+            revision, encoding,
             pagination: current?.content === content ? current.pagination : undefined,
           };
           putBuffer(current);
@@ -825,6 +834,8 @@ export const Workspace = forwardRef<
     patchGroup(groupId, (g) => ({
       path,
       entryId,
+      mdxSplit: kind==="mdx" && view==="write" && loaded.format==="mdx",
+      mdxFragment: kind==="mdx"?fragment:undefined,
       keepVisual: undefined,
       tab:
         tab === "write" &&
@@ -870,8 +881,8 @@ export const Workspace = forwardRef<
       if (!loaded.files.some((f) => f.path === path && f.is_text)) continue;
       if (current.content !== current.saved) next[path] = { ...current, path };
       else {
-        const { content, encoding } = await desktop().invoke("readText", file, path);
-        next[path] = { path, content, saved: content, encoding };
+        const { content, encoding,revision } = await desktop().invoke("readText", file, path);
+        next[path] = { path, content, saved: content, encoding,revision };
       }
     }
     buffersRef.current = next;
@@ -903,13 +914,13 @@ export const Workspace = forwardRef<
       const first = loaded.contents.entries
         .filter((entry) => entry.path)
         .sort((a, b) => comparePosition(a.position, b.position))[0];
-      await loadFile(
-        first?.path ?? "contents.toml",
-        loaded,
-        initialView,
-        activeId,
-        first?.id,
-      );
+      const targetPath = initialTarget?.path ?? first?.path ?? "contents.toml";
+      if (initialTarget && !loaded.files.some(f => f.path === targetPath && f.is_text))
+        throw new Error(t("工程中没有文件：{0}", targetPath));
+      await loadFile(targetPath, loaded, initialView, activeId,
+        loaded.contents.entries.find(item => item.path === targetPath)?.id, false, initialFragment);
+      if (live && initialTarget?.line)
+        patchGroup(activeId, {reveal:{path:targetPath, line:initialTarget.line,column:initialTarget.column,key:Date.now()}});
       if (!live) return;
       const draft = await desktop().recovery(file).catch((error: unknown) => {
         if (live) notify(String(error), true);
@@ -981,7 +992,7 @@ export const Workspace = forwardRef<
     return () => {
       live = false;
     };
-  }, [initialProject, initialView, initialFragment]);
+  }, [initialProject, initialView, initialFragment, initialTarget]);
 
   function captureSave() {
     return {
@@ -1044,10 +1055,10 @@ export const Workspace = forwardRef<
           !next[path] &&
           (item?.is_text || (path === "settings.toml" && !item))
         ) {
-          const { content, encoding } = item
+          const { content, encoding,revision } = item
             ? await desktop().invoke("readText", file, path)
             : { content: stringify(loaded.settings), encoding: undefined };
-          next[path] = { path, content, saved: item ? content : "", encoding };
+          next[path] = { path, content, saved: item ? content : "", encoding,revision };
         }
         updated.push({
           ...group,
@@ -1092,14 +1103,44 @@ export const Workspace = forwardRef<
   }, [diskChange, project?.revision, draftReady, dirty, busy]);
 
   async function saveDraftCopy() {
-    const name = basename(file);
+    const name = project?.format === "mdx" && buffer ? basename(buffer.path) : basename(file);
     const extension = /.+(\.[^.]+)$/.exec(name)?.[1] ?? "";
     const output = await desktop().dialog(
-      project?.format === "text" ? "save-text" : standalone ? "save-markdown" : "save-project",
+      project?.format === "mdx"
+        ? "save-mdx"
+        : project?.format === "text"
+          ? "save-text"
+          : standalone
+            ? "save-markdown"
+            : "save-project",
       name.slice(0, name.length - extension.length) + t("-草稿") + extension,
     );
     if (!output) return;
-    await desktop().invoke("copyDraft", file, output, makeSnapshot(undefined, { draft: true }));
+    if (project?.format === "mdx" && buffer) {
+      const changes = await desktop().invoke(
+        "inspectMdxCopy",
+        file,
+        output,
+        buffer.path,
+        buffer.content,
+      );
+      if (
+        !(await ask({
+          title: t("另存 MDX"),
+          description: [t("本次仅复制当前源文件，另存位置可能改变相对引用。"), ...changes].join("\n"),
+          confirm: t("另存 MDX"),
+        }))
+      )
+        return;
+    }
+    await desktop().invoke(
+      "copyDraft",
+      file,
+      output,
+      project?.format === "mdx" && buffer
+        ? { revision: project.revision, text: { path: buffer.path, content: buffer.content } }
+        : makeSnapshot(undefined, { draft: true }),
+    );
     notify(t("已另存草稿副本。"));
   }
   async function compareDisk() {
@@ -1152,7 +1193,7 @@ export const Workspace = forwardRef<
         loaded = await desktop().invoke("saveSnapshot", file, snapshot);
       } catch (error) {
         const invalid = submitted.find(buffer => {
-          const issue = sourceIssue(buffer.path, buffer.content, project.projectId ? project.mode : undefined);
+          const issue = sourceIssue(buffer.path, buffer.content, project.projectId ? project.mode : undefined, project.features?.required.includes("mdk.mdx@1"));
           return issue && String(error).includes(issue.message);
         });
         if (!invalid) throw error;
@@ -1162,7 +1203,7 @@ export const Workspace = forwardRef<
     }
     for (const b of submitted) {
       const current = buffersRef.current[b.path];
-      if (current) putBuffer({ ...current, saved: b.content });
+      if (current) putBuffer({ ...current, saved: b.content, revision: loaded.sourceRevisions?.[b.path] ?? current.revision });
     }
     if (submittedDirectory && directoryRef.current === submittedDirectory)
       setDirectoryDraft();
@@ -1561,49 +1602,81 @@ export const Workspace = forwardRef<
     const result = await desktop().invoke("importMarkdown", file, projectRef.current.revision);
     if (!result) return;
     setProject(result.project);
+    await refreshBuffers(result.project);
     setQuery("");
     const first = result.entries[0];
-    await loadFile(first.path, result.project, "preview", activeId, first.id);
+    const indexed = result.project.contents.entries.some((item) => item.id === first.id);
+    if (!indexed) setTreeView("files");
+    await loadFile(
+      first.path,
+      result.project,
+      indexed ? "preview" : "source",
+      activeId,
+      indexed ? first.id : undefined,
+    );
     notify(t("已导入 {0} 篇 Markdown 文稿。", result.entries.length));
   }
-  async function addEntry(parent?: MdkEntry) {
+  async function addEntry(parent?: MdkEntry, mdx = false) {
     if (parent && parent.position.split(".").length >= MAX_OUTLINE_DEPTH)
       throw new Error(t("目录超过实现支持的 128 层。"));
     if (!project || !(await flush())) return;
     const filename = await ask({
-      title: t("新建文稿"),
+      title: mdx ? t("新建 MDX 文稿") : t("新建文稿"),
       input: true,
-      initial: nextManuscriptName(projectRef.current!.files),
+      initial: nextManuscriptName(projectRef.current!.files) + (mdx ? ".mdx" : ""),
       confirm: t("创建文稿"),
     });
     if (!filename) return;
-    const name = filename.trim().replace(/(?:\.md)+$/i, "").trimEnd();
-    if (!name || name === "." || name === "..")
-      throw new Error(t("文件名为空或包含非法字符。"));
+    const name = filename
+      .trim()
+      .replace(/(?:\.md)+$/i, "")
+      .trimEnd();
+    if (!name || name === "." || name === "..") throw new Error(t("文件名为空或包含非法字符。"));
     const before = new Set(projectRef.current!.contents.entries.map((entry) => entry.id));
+    const current = projectRef.current!;
+    const legacy =
+      (mdx || name.endsWith(".mdx")) &&
+      current.mode === "00" &&
+      !current.features?.required.includes("mdk.mdx@1")
+        ? current.files.filter(
+            (item) =>
+              item.kind !== "directory" &&
+              item.path.startsWith("markdown/") &&
+              item.path.endsWith(".mdx"),
+          )
+        : [];
+    const action =
+      legacy.length &&
+      (await ask({
+        title: t("MDX 附件将作为正文检查"),
+        description: legacy.map((item) => item.path).join("\n"),
+        choices: [
+          { value: "include", label: t("纳入工程") },
+          { value: "move", label: t("移到附件区并更新链接") },
+        ],
+      }));
+    if (legacy.length && !action) return;
     let loaded = await desktop().invoke(
       "addEntry",
       file,
-      name,
+      mdx && !name.endsWith(".mdx") ? name + ".mdx" : name,
       parent?.id ?? activeEntry?.id,
+      ...(action
+        ? ([current.revision, action === "move" ? "move" : "include"] as const)
+        : ([] as const)),
     );
-    const added = loaded.contents.entries.find(
-      (entry) => !before.has(entry.id),
-    )!;
+    const added = loaded.contents.entries.find((entry) => !before.has(entry.id))!;
     if (parent)
       loaded = await desktop().invoke(
         "reorderEntries",
         file,
-        moveOutline(
-          loaded.contents.entries,
-          added.id,
-          parent.position,
-          "inside",
-        ).map(({ id, position }) => ({ id, position })),
+        moveOutline(loaded.contents.entries, added.id, parent.position, "inside").map(
+          ({ id, position }) => ({ id, position }),
+        ),
       );
     setProject(loaded);
     await refreshBuffers(loaded);
-    await loadFile(added.path, loaded);
+    await loadFile(added.path, loaded, "source");
   }
   async function splitEntry(entry: MdkEntry) {
     const content = buffersRef.current[entry.path]?.content ??
@@ -1629,6 +1702,35 @@ export const Workspace = forwardRef<
     await loadFile(entry.path, loaded);
     notify(t("已拆分为 {0} 篇文稿。", parts.length));
   }
+  async function deleteFiles(paths: string[], manuscript = false) {
+    if (!paths.length || !(await flush())) return;
+    const revision = projectRef.current!.revision;
+    const confirmed = await ask({
+      title: t(manuscript ? "删除文稿？" : paths.length === 1 ? "删除文件或目录？" : "删除所选项？"),
+      description: paths.length === 1
+        ? t("将删除 {0}，无法撤销。", displayArchivePath(paths[0]))
+        : t("将删除 {0} 项，无法撤销。", paths.length),
+      confirm: t("删除"),
+      danger: true,
+      checkReferences: async () => {
+        const report = await desktop().invoke("inspectDeletion", file, paths, revision);
+        const summary = report.count
+          ? t("发现 {0} 处正文引用。", report.count)
+          : report.unchecked ? t("引用检查未完成。") : t("未发现正文引用。");
+        const details = report.references.map(({ source, target }) => displayArchivePath(source) + " → " + displayArchivePath(target));
+        if (report.count > details.length) details.push(t("另有 {0} 处引用。", report.count - details.length));
+        if (report.unchecked) details.push(t("{0} 篇文稿未能检查。", report.unchecked));
+        return { summary, details, warning: !!(report.count || report.unchecked) };
+      },
+    });
+    if (!confirmed) return;
+    const loaded = await desktop().invoke("deleteProjectFiles", file, paths, revision);
+    setProject(loaded);
+    setSettings(loaded.settings);
+    await refreshBuffers(loaded);
+    setFileSelection(undefined);
+    notify(t("删除完成。"));
+  }
   async function treeAction(
     action: TreeAction,
     path: string,
@@ -1651,6 +1753,8 @@ export const Workspace = forwardRef<
     }
     if (standalone)
       throw new Error(t("单 Markdown 工程不支持文稿编排或工程文件管理。"));
+    if (action === "delete-document" || action === "delete-file")
+      return deleteFiles([path], action === "delete-document");
     if (action === "extract-resources") return extractResources([path]);
     if (action === "extract-file") return extractResources([path], true);
     if (action === "import-files" || action === "import-folders")
@@ -1729,29 +1833,14 @@ export const Workspace = forwardRef<
       setFileSelection(undefined);
       return;
     }
-    if (action === "delete") {
-      if (
-        !(await ask({
-          title: entry ? t("删除目录项？") : t("删除文件或目录？"),
-          description: entry
-            ? t("移除目录项并提升其子项，正文文件保留。")
-            : path +
-              t(
-                "。删除后无法撤销；子文稿将提升一级。被引用资源删除后会报告缺失，严格交付前须处理。",
-              ),
-          confirm: t("删除"),
-          danger: true,
-        }))
-      )
-        return;
-      const loaded = entry
-        ? await desktop().invoke("deleteEntry", file, entry.id)
-        : await desktop().invoke(
-            "deleteResource",
-            file,
-            path,
-            projectRef.current!.revision,
-          );
+    if (action === "delete" && entry) {
+      if (!(await ask({
+        title: t("删除目录项？"),
+        description: t("正文文件保留，子项提升一级。"),
+        confirm: t("删除"),
+        danger: true,
+      }))) return;
+      const loaded = await desktop().invoke("deleteEntry", file, entry.id);
       setProject(loaded);
       setSettings(loaded.settings);
       await refreshBuffers(loaded);
@@ -1798,6 +1887,34 @@ export const Workspace = forwardRef<
     );
     if (!result) return;
     notify(t("已提取 {0} 个文件至 {1}。", result.count, result.path));
+  }
+  async function disableMdx() {
+    if (!project || !(await flush())) return;
+    const name = "mdk.toml";
+    const current = await desktop().invoke("readText", file, name);
+    const raw = parse(current.content, { integersAsBigInt: true });
+    const info = inspectManifest(raw);
+    raw.features = {
+      ...(raw.features as object),
+      required: info.required.filter((token) => token !== "mdk.mdx@1"),
+    };
+    const updated = await desktop().invoke("saveSnapshot", file, {
+      revision: projectRef.current!.revision,
+      text: { path: name, content: stringify(raw) },
+    });
+    setProject(updated);
+    await refreshBuffers(updated);
+  }
+  async function selectMdxRoot() {
+    if (!(await flush())) return;
+    const loaded = await desktop().invoke("selectMdxRoot", file);
+    if (!loaded) return;
+    const entry = loaded.contents.entries[0];
+    buffersRef.current = {};
+    setBuffers({});
+    setProject(loaded);
+    for (const group of groupsRef.current)
+      await loadFile(entry.path, loaded, group.tab, group.id, entry.id, true);
   }
   async function setMode(mode: string) {
     if (!project || !(await flush())) return;
@@ -1931,7 +2048,9 @@ export const Workspace = forwardRef<
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", stop);
   }
+  const deletableSelection = fileSelection && [...fileSelection].filter(canDeleteProjectPath);
   const currentTreeHandlers: ProjectTreeHandlers = {
+    onDeleteSelection: (paths) => void execute(() => deleteFiles(paths)),
     onExtractSelection: (paths) =>
       void execute(() => extractResources(paths, true)),
     onOpen: (path, entryId) => void selectFile(path, activeId, entryId, undefined, true),
@@ -1959,6 +2078,8 @@ export const Workspace = forwardRef<
     () => ({
       onExtractSelection: (paths) =>
         latestTreeHandlers.current.onExtractSelection?.(paths),
+      onDeleteSelection: (paths) =>
+        latestTreeHandlers.current.onDeleteSelection?.(paths),
       onOpen: (...args) => latestTreeHandlers.current.onOpen(...args),
       onMove: (...args) => latestTreeHandlers.current.onMove(...args),
       onAction: (...args) => latestTreeHandlers.current.onAction(...args),
@@ -1983,7 +2104,18 @@ export const Workspace = forwardRef<
             onOpen={openIssue}
           />
         ))}
-      {project && <IssueMessage issueFiles={issueFiles} onOpen={openIssue} issues={project.issues} readonly={project.readonly} source={t("工程诊断")} />}
+      {project && (
+        <IssueMessage
+          projectDiagnostics
+          mdxDiagnostics={mdxDiagnostics}
+          activePath={mdxDiagnostics ? activePath : undefined}
+          issueFiles={issueFiles}
+          onOpen={openIssue}
+          issues={project.issues}
+          readonly={project.readonly}
+          source={t("工程诊断")}
+        />
+      )}
       <aside className="outline-panel" style={{ width: sidebarWidth }}>
         <div className="project-heading">
           <span className="project-caption">{t("当前工程")}</span>
@@ -1994,15 +2126,17 @@ export const Workspace = forwardRef<
             <Select
               aria-label={t("工程模式")}
               value={project?.mode ?? "00"}
-              disabled={busy || standalone || project?.readonly}
+              disabled={busy || standalone || project?.readonly || project?.features?.required.includes("mdk.mdx@1")}
               onValueChange={(value) => void execute(() => setMode(value))}
             >
               <option value="00">
-                {project?.format === "text" ? t("独立文本文件") : standalone ? t("单 Markdown 文件") : t("00 通用")}
+                {project?.format === "mdx" ? "MDX" : project?.format === "text" ? t("独立文本文件") : standalone ? t("单 Markdown 文件") : t("00 通用")}
               </option>
               <option value="01">{t("01 书籍")}</option>
               <option value="02">{t("02 漫画")}</option>
             </Select>
+            {project?.features?.required.includes("mdk.mdx@1") && !project.files.some(item=>item.path.startsWith("markdown/")&&item.path.endsWith(".mdx")) && <button className="button small" disabled={busy||project.readonly} onClick={()=>void execute(disableMdx)} title={t("关闭 MDX 正文支持")} aria-label={t("关闭 MDX 正文支持")}>MDX ×</button>}
+            {project?.format==="mdx" && <button type="button" className="icon-button" aria-label={t("指定文档根目录")} title={t("指定文档根目录")} disabled={busy} onClick={()=>void execute(selectMdxRoot)}><FolderPlus size={15}/></button>}
           </div>
         </div>
         <div
@@ -2079,6 +2213,8 @@ export const Workspace = forwardRef<
                     >
                       <FilePlus2 size={16} />
                     </button>
+                    {!standalone && project?.mode==="00" && <button className="icon-button" title={t("新建 MDX 文稿")} aria-label={t("新建 MDX 文稿")} disabled={busy||project.readonly}
+                      onClick={()=>void execute(()=>addEntry(undefined,true))}><small>MX</small></button>}
                     <button
                       className="icon-button"
                       aria-label={t("导入 Markdown")}
@@ -2131,11 +2267,20 @@ export const Workspace = forwardRef<
                     >
                       <ListChecks size={16} />
                     </button>
+                    {!!deletableSelection?.length && (
+                      <button className="icon-button"
+                        aria-label={t("删除所选项（{0}）", deletableSelection.length)}
+                        title={t("删除所选项（{0}）", deletableSelection.length)}
+                        disabled={busy || project?.readonly}
+                        onClick={() => treeHandlers.onDeleteSelection?.(deletableSelection)}>
+                        <Trash2 size={16} />
+                      </button>
+                    )}
                   </>
                 )}
               </div>
             </div>
-            <ProjectTree
+            <ProjectTree mdxEnabled={project?.mode==="00" && project.features?.required.includes("mdk.mdx@1")}
               view={treeView}
               entries={project?.contents.entries ?? emptyEntries}
               files={project?.files ?? emptyFiles}
@@ -2278,6 +2423,7 @@ export const Workspace = forwardRef<
             >
               <FolderSearch size={17} />
             </button>
+            {project?.format==="mdx" && <button className="icon-button" disabled={busy||!buffer} title={t("另存 MDX")} aria-label={t("另存 MDX")} onClick={()=>void execute(saveDraftCopy)}><FilePlus2 size={16}/></button>}
             {project && !standalone && (
               <>
                 <button className="icon-button" aria-label={t("访问保护")} title={t("访问保护")} aria-pressed={Boolean(project.protected)} disabled={busy || project.readonly} onClick={() => onManageAccess(Boolean(project.protected))}>
@@ -2383,6 +2529,8 @@ export const Workspace = forwardRef<
             file={file}
             revision={project.revision}
             getRevision={() => projectRef.current?.revision}
+            protectedSource={project.protected}
+            getDraft={project.format==="mdx" || project.features?.required.includes("mdk.mdx@1")?()=>makeSnapshot():undefined}
             flush={() => saveWorkspace()}
             notify={notify}
             ask={ask}
@@ -2423,130 +2571,137 @@ export const Workspace = forwardRef<
               key={group.id}
               style={{ gridColumn: index === 0 ? 1 : 3 }}
             >
-              <EditorGroup
-                ref={(editor) => {
-                  groupEditors.current[group.id] = editor;
-                }}
-                group={group}
-                buffer={buffers[group.path] ?? null}
-                buffers={buffers}
-                project={project}
-                file={file}
-                initialFragment={index === 0 ? initialFragment : undefined}
-                settings={settings}
-                projectFont={projectFont}
-                packProjectFont={packProjectFont}
-                modelPool={modelPool}
-                onScroll={(ratio) => syncScroll(group.id, ratio)}
-                getScrollProgress={() =>
-                  groupsRef.current.length === 2
-                    ? scrollProgress.current
-                    : (fileProgress.current.get(group.path) ?? 0)
-                }
-                active={activeGroup.id === group.id}
-                followOutline={followOutline}
-                theme={theme}
-                pageLength={pageLength}
-                showPageMarkers={preferences.showPageMarkers !== false}
-                allowTableHorizontalScroll={preferences.allowTableHorizontalScroll !== false}
-                reading={reading}
-                changeReading={changeReading}
-                ask={ask}
-                headings={outlinePath === group.path ? headings : undefined}
-                split={groups.length === 2}
-                label={index === 0 ? t("左栏") : t("右栏")}
-                busy={busy}
-                editingBlocked={operation === "work" || publicationBusy}
-                shortcutOverrides={preferences.shortcuts}
-                shortcutsEnabled={shortcutsEnabled && !deliveryOpen}
-                directoryDirty={directoryDirty}
-                notify={notify}
-                execute={execute}
-                saveDocument={saveDocument}
-                openFile={(path, fragment) => {
-                  if (!standalone && editorFileKind(project, path) === "text") {
-                    setQuery("");
-                    setTreeView("files");
+                <EditorGroup
+                  onMdxDiagnostics={activeGroup.id === group.id ? setMdxDiagnostics : undefined}
+                  chooseMdxRoot={project?.format==="mdx"?()=>void execute(selectMdxRoot):undefined}
+                  ref={(editor) => {
+                    groupEditors.current[group.id] = editor;
+                  }}
+                  group={group}
+                  buffer={buffers[group.path] ?? null}
+                  buffers={buffers}
+                  project={project}
+                  file={file}
+                  initialFragment={index === 0 && (!initialTarget || group.path === initialTarget.path) ? initialFragment : undefined}
+                  settings={settings}
+                  projectFont={projectFont}
+                  packProjectFont={packProjectFont}
+                  modelPool={modelPool}
+                  onScroll={(ratio) => syncScroll(group.id, ratio)}
+                  getScrollProgress={() =>
+                    groupsRef.current.length === 2
+                      ? scrollProgress.current
+                      : (fileProgress.current.get(group.path) ?? 0)
                   }
-                  return selectFile(path, group.id, undefined, fragment);
-                }}
-                onFindState={(results, hit) => {
-                  setFindStates((previous) => {
-                    if (
-                      previous[group.id]?.results === results &&
-                      previous[group.id]?.hit === hit
-                    )
-                      return previous;
-                    const next = { ...previous };
-                    if (results || hit) next[group.id] = { results, hit };
-                    else delete next[group.id];
-                    return next;
-                  });
-                }}
-                revealSearch={({ path, content }, view) => {
-                  if (operation === "work") return false;
-                  const current = buffersRef.current[path];
-                  if (current && current.content !== content) return false;
-                  if (!current) putBuffer({ path, content, saved: content });
-                  if (path === group.path) return true;
-                  patchGroup(group.id, {
-                    path,
-                    entryId: undefined,
-                    tab: view,
-                    keepVisual: view === "write",
-                    outlinePath: view === "reader" ? path : undefined,
-                    activeHeading: -1,
-                    reveal: undefined,
-                    heading: undefined,
-                  });
-                  return true;
-                }}
-                changeTab={(tab) => changeTab(tab, group.id)}
-                updateContent={(content) => updateContent(group.path, content)}
-                setExtension={setExtension}
-                updateSectionContent={(content, pagination) => updateContent(group.path, content, pagination)}
-                setPagination={(content, pagination) => {
-                  const current = buffersRef.current[group.path];
-                  if (
-                    current?.content === content &&
-                    current.pagination?.length !== pagination.length
-                  )
-                    putBuffer({ ...current, pagination });
-                }}
-                updatePages={(changes) => {
-                  const current = buffersRef.current[group.path];
-                  if (
-                    !current?.pagination ||
-                    changes.some(
-                      ({ index }) =>
-                        !current.pagination?.pages[index] ||
-                        current.pagination.pages[index].readOnly,
-                    )
-                  )
-                    return;
-                  const next = replacePages(
-                    current.content,
-                    current.pagination,
-                    changes,
-                  );
-                  if (next.content !== current.content)
-                    putBuffer({
-                      ...current,
-                      content: next.content,
-                      pagination: next.pagination,
+                  active={activeGroup.id === group.id}
+                  followOutline={followOutline}
+                  theme={theme}
+                  pageLength={pageLength}
+                  showPageMarkers={preferences.showPageMarkers !== false}
+                  allowTableHorizontalScroll={preferences.allowTableHorizontalScroll !== false}
+                  reading={reading}
+                  changeReading={changeReading}
+                  ask={ask}
+                  headings={outlinePath === group.path ? headings : undefined}
+                  split={groups.length === 2}
+                  label={index === 0 ? t("左栏") : t("右栏")}
+                  busy={busy}
+                  editingBlocked={operation === "work" || publicationBusy}
+                  sandboxSettings={preferences.mdxSandbox}
+                  onZoomWheel={delta => {
+                    if (activeGroup.id !== group.id) setActiveId(group.id);
+                    patchGroup(group.id, g => ({zoom: Math.max(60, Math.min(160, g.zoom - Math.sign(delta) * 10))}));
+                  }}
+                  shortcutOverrides={preferences.shortcuts}
+                  shortcutsEnabled={shortcutsEnabled && !deliveryOpen}
+                  directoryDirty={directoryDirty}
+                  notify={notify}
+                  execute={execute}
+                  saveDocument={saveDocument}
+                  openFile={(path, fragment) => {
+                    if (!standalone && editorFileKind(project, path) === "text") {
+                      setQuery("");
+                      setTreeView("files");
+                    }
+                    return selectFile(path, group.id, undefined, fragment);
+                  }}
+                  onFindState={(results, hit) => {
+                    setFindStates((previous) => {
+                      if (
+                        previous[group.id]?.results === results &&
+                        previous[group.id]?.hit === hit
+                      )
+                        return previous;
+                      const next = { ...previous };
+                      if (results || hit) next[group.id] = { results, hit };
+                      else delete next[group.id];
+                      return next;
                     });
-                  return next;
-                }}
-                importResources={() => insertFromPicker(group.id)}
-                pasteImage={(image) => pasteImage(group.id, image)}
-                setSettings={setSettings}
-                setSettingsDirty={setSettingsDirty}
-                patch={(patch) => patchGroup(group.id, patch)}
-                onActivate={() => {
-                  if (activeGroup.id !== group.id) setActiveId(group.id);
-                }}
-                onClose={() => closeGroup(group.id)}
-              />
+                  }}
+                  revealSearch={({ path, content }, view) => {
+                    if (operation === "work") return false;
+                    const current = buffersRef.current[path];
+                    if (current && current.content !== content) return false;
+                    if (!current) putBuffer({ path, content, saved: content,revision:project?.sourceRevisions?.[path] });
+                    if (path === group.path) return true;
+                    patchGroup(group.id, {
+                      path,
+                      entryId: undefined,
+                      tab: view,
+                      keepVisual: view === "write",
+                      outlinePath: view === "reader" ? path : undefined,
+                      activeHeading: -1,
+                      reveal: undefined,
+                      heading: undefined,
+                    });
+                    return true;
+                  }}
+                  changeTab={(tab) => changeTab(tab, group.id)}
+                  updateContent={(content) => updateContent(group.path, content)}
+                  setExtension={setExtension}
+                  updateSectionContent={(content, pagination) => updateContent(group.path, content, pagination)}
+                  setPagination={(content, pagination) => {
+                    const current = buffersRef.current[group.path];
+                    if (
+                      current?.content === content &&
+                      current.pagination?.length !== pagination.length
+                    )
+                      putBuffer({ ...current, pagination });
+                  }}
+                  updatePages={(changes) => {
+                    const current = buffersRef.current[group.path];
+                    if (
+                      !current?.pagination ||
+                      changes.some(
+                        ({ index }) =>
+                          !current.pagination?.pages[index] ||
+                          current.pagination.pages[index].readOnly,
+                      )
+                    )
+                      return;
+                    const next = replacePages(
+                      current.content,
+                      current.pagination,
+                      changes,
+                    );
+                    if (next.content !== current.content)
+                      putBuffer({
+                        ...current,
+                        content: next.content,
+                        pagination: next.pagination,
+                      });
+                    return next;
+                  }}
+                  importResources={() => insertFromPicker(group.id)}
+                  pasteImage={(image) => pasteImage(group.id, image)}
+                  setSettings={setSettings}
+                  setSettingsDirty={setSettingsDirty}
+                  patch={(patch) => patchGroup(group.id, patch)}
+                  onActivate={() => {
+                    if (activeGroup.id !== group.id) setActiveId(group.id);
+                  }}
+                  onClose={() => closeGroup(group.id)}
+                />
             </div>
           ))}
           {groups.length === 2 && (

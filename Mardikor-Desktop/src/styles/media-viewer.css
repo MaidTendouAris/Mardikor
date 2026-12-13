@@ -40,22 +40,35 @@
   outline: none;
 }
 .media-viewer:is([data-kind="audio"], [data-kind="video"]) {
-  --viewer-surface: #fff;
-  --viewer-line: #d4d4d4;
-  --viewer-text: #171717;
-  --viewer-muted: #595959;
-  --viewer-hover: #ededed;
-  --viewer-active: #dedede;
-  --viewer-accent: #404040;
+  --viewer-surface: var(--player-panel);
+  --viewer-line: var(--player-line);
+  --viewer-text: var(--player-text);
+  --viewer-muted: var(--player-muted);
+  --viewer-hover: color-mix(in srgb, var(--player-text) 8%, var(--player-panel));
+  --viewer-active: color-mix(in srgb, var(--player-on-panel) 14%, var(--player-panel));
+  --viewer-accent: var(--player-on-panel);
 }
-:root[data-app-theme="dark"] .media-viewer:is([data-kind="audio"], [data-kind="video"]) {
-  --viewer-surface: #202020;
-  --viewer-line: #454545;
-  --viewer-text: #f5f5f5;
-  --viewer-muted: #b3b3b3;
-  --viewer-hover: #343434;
-  --viewer-active: #4a4a4a;
-  --viewer-accent: #e5e5e5;
+.media-viewer:is([data-kind="audio"], [data-kind="video"]) .media-viewer-titlebar {
+  color: var(--viewer-text);
+}
+.media-viewer-titlebar .window-controls .icon-button {
+  align-self: center;
+  width: 32px;
+  margin-right: 2px;
+}
+.media-viewer-titlebar .window-controls .icon-button[aria-pressed="true"] {
+  color: var(--viewer-accent);
+  background: var(--viewer-active);
+}
+.media-viewer[data-compact] .media-viewer-titlebar {
+  min-height: 34px;
+  padding-left: 9px;
+  gap: 6px;
+}
+.media-viewer[data-compact] .media-viewer-filename p { display: none; }
+.media-viewer[data-compact] .media-viewer-titlebar .window-controls button { width: 32px; }
+.media-viewer[data-compact] .media-player[data-kind="audio"] > .media-playback-overlay {
+  padding: 3px 9px 6px;
 }
 .media-viewer-titlebar {
   grid-area: title;
@@ -106,10 +119,6 @@
 }
 .media-viewer-titlebar .window-controls button:hover:not(.window-close) {
   background: var(--viewer-hover);
-}
-.media-viewer:is([data-kind="audio"], [data-kind="video"]) .window-controls .window-close:hover {
-  color: var(--viewer-text);
-  background: var(--viewer-active);
 }
 .media-viewer:is([data-kind="audio"], [data-kind="video"]) .window-controls button:focus-visible {
   outline-color: currentColor;
@@ -203,7 +212,10 @@
   inset-block-start: 12px;
   padding: 14px;
   width: min(380px, calc(100% - 24px));
+  color: var(--viewer-text);
+  gap: 4px;
 }
+.media-viewer-inspector > button { justify-self: end; color: inherit; }
 .media-viewer-status {
   align-content: start;
   max-height: calc(100% - 24px);

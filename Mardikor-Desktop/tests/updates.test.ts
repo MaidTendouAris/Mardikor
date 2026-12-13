@@ -6,6 +6,7 @@ import { AppState } from "../electron/state";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppUpdater } from "electron-updater";
+import type { CancellationToken } from "builder-util-runtime";
 
 class Updater extends EventEmitter {
   autoDownload = true;
@@ -18,17 +19,21 @@ class Updater extends EventEmitter {
   installOptions?: [boolean | undefined, boolean | undefined];
   nextVersion = "0.2.0";
   networkError = false;
+  current = false;
   async checkForUpdates() {
     this.checks++;
     await Promise.resolve();
     if (this.networkError) throw Error("offline");
-    this.emit("update-available", {
-      version: this.nextVersion,
-      releaseNotes: "<script>not executable</script>",
-    });
-    return {};
+    return {
+      isUpdateAvailable: !this.current,
+      updateInfo: {
+        version: this.nextVersion,
+        releaseNotes: "<script>not executable</script>",
+        files: [{ url: "Mardikor-Setup-0.2.0-x64.exe", size: 50_000 }],
+      },
+    };
   }
-  async downloadUpdate() {
+  async downloadUpdate(_token?: CancellationToken) {
     this.downloads++;
     this.emit("download-progress", { percent: 42 });
     this.emit("update-downloaded", {});
@@ -68,6 +73,7 @@ test("automatic checks occur once per 24 hours across services; manual checks wo
     f.service.check(),
   ]);
   assert.equal(f.client.checks, 1);
+  assert.equal(f.service.status().automaticCheck?.phase, "available");
   assert.equal(f.client.downloads, 0);
   assert.equal(f.client.installs, 0);
   assert.equal(f.client.autoDownload, false);
@@ -93,6 +99,7 @@ test("offline checks are bounded, clock rollback recovers, and state write error
   f.client.networkError = true;
   await f.service.automatic();
   assert.equal(f.service.status().phase, "error");
+  assert.equal(f.service.status().automaticCheck?.phase, "error");
   await f.service.automatic();
   assert.equal(f.client.checks, 1);
   f.time.now--;
@@ -122,6 +129,53 @@ test("downloads and installation require separate actions; cancelled preparation
   assert.equal(f.client.installs, 1);
   assert.deepEqual(f.client.installOptions, [true, true]);
 });
+test("download progress and cancellation settle before retry without exposing a cancelled installer", async () => {
+  const f = fixture();
+  await f.service.check();
+  assert.equal(f.service.status().targetBytes, 50_000);
+  let token: CancellationToken | undefined;
+  let finish!: () => void;
+  f.client.downloadUpdate = async (next) => {
+    token = next;
+    f.client.emit("download-progress", { transferred: 2400, total: 6000, bytesPerSecond: 800 });
+    await new Promise<void>((resolve) => { finish = resolve; });
+    f.client.emit("download-progress", { transferred: 6000, total: 6000, bytesPerSecond: 1000 });
+    return [];
+  };
+  const interrupted = f.service.download();
+  await Promise.resolve();
+  assert.deepEqual(f.service.status().progress, {
+    transferred: 2400, total: 6000, bytesPerSecond: 800, percent: 40,
+  });
+  assert.equal(f.service.cancelDownload().phase, "cancelling");
+  assert.equal(token?.cancelled, true);
+  assert.equal(f.service.download(), interrupted);
+  assert.equal(f.service.cancelDownload().phase, "cancelling");
+  await assert.rejects(() => f.service.install(async () => true), /下载/);
+  const oldToken = token;
+  finish();
+  assert.equal((await interrupted).phase, "available");
+  assert.equal(f.service.status().progress, undefined);
+  const retry = f.service.download();
+  await Promise.resolve();
+  assert.notEqual(token, oldToken);
+  assert.equal(token?.cancelled, false);
+  finish();
+  assert.equal((await retry).phase, "downloaded");
+});
+
+test("new automatic check results are retained across manual checks", async () => {
+  const f = fixture();
+  f.client.current = true;
+  const automatic = await f.service.automatic();
+  assert.equal(automatic.automaticCheck?.phase, "current");
+  f.client.current = false;
+  f.time.now += 42;
+  const manual = await f.service.check();
+  assert.equal(manual.phase, "available");
+  assert.deepEqual(manual.automaticCheck, automatic.automaticCheck);
+});
+
 test("a newer release needs a new explicit download and portable builds use the release page", async () => {
   const f = fixture();
   await f.service.check();

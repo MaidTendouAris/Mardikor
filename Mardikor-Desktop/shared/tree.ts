@@ -201,18 +201,16 @@ export function serializeOutline(
   });
 }
 
+export function removeOutlineEntries(entries: MdkEntry[], ids: ReadonlySet<string>): MdkEntry[] {
+  const remove = (nodes: OutlineNode[]): OutlineNode[] => nodes.flatMap((node) => {
+    const children = remove(node.children);
+    return node.entry && ids.has(node.entry.id) ? children : [{ ...node, children }];
+  });
+  return serializeOutline(remove(buildOutline(entries)));
+}
+
 export function removeOutline(entries: MdkEntry[], id: string): MdkEntry[] {
-  const roots = buildOutline(entries);
-  const remove = (nodes: OutlineNode[]): boolean => {
-    const index = nodes.findIndex((node) => node.entry?.id === id);
-    if (index >= 0) {
-      nodes.splice(index, 1, ...nodes[index].children);
-      return true;
-    }
-    return nodes.some((node) => remove(node.children));
-  };
-  remove(roots);
-  return serializeOutline(roots);
+  return removeOutlineEntries(entries, new Set([id]));
 }
 export function moveOutline(
   entries: MdkEntry[],

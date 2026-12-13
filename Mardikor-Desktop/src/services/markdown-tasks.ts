@@ -100,6 +100,28 @@ export function useMarkdownHeadings(path: string, text: string, v2 = false, feat
     headings: MarkdownHeading[];
   }>();
   useEffect(() => {
+    if (text && /\.mdx$/i.test(path) && text.length <= previewTextLimit) {
+      let stopped = false,
+        worker: Worker | undefined;
+      const timer = setTimeout(
+        () =>
+          void import("./mdx.worker?worker&inline").then(({ default: OutlineWorker }) => {
+            if (stopped) return;
+            worker = new OutlineWorker();
+            worker.onmessage = ({ data }) => {
+              if (!stopped) setValue({ path, text, v2, headings: data.result ?? empty });
+              worker?.terminate();
+            };
+            worker.postMessage({ path, outline: text, locale: appLocale() });
+          }),
+        180,
+      );
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+        worker?.terminate();
+      };
+    }
     if (text.length <= 4_000) {
       setValue({
         path,

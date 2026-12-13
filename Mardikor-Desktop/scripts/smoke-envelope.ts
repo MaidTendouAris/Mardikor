@@ -43,8 +43,11 @@ const button = (name: string) =>
 const errors: string[] = [];
 page.on("pageerror", (error) => errors.push(error.message));
 
+const passwordInput = (title: string) =>
+  page.getByLabel(title, { exact: true }).and(page.locator('input[type="password"]'));
+
 async function password(title: string, value: string, submit = "确定") {
-  await page.getByLabel(title, { exact: true }).fill(value);
+  await passwordInput(title).fill(value);
   await button(submit).click();
 }
 
@@ -153,7 +156,7 @@ try {
   await button("提取并打开").click();
   await button("确定").click();
   await password("解包口令", "外层");
-  await expect(page.getByLabel("访问口令", { exact: true })).toBeVisible();
+  await expect(passwordInput("访问口令")).toBeVisible();
   assert.deepEqual(await fs.readFile(extracted), protectedBytes);
   await password("访问口令", " 新口令🙂 ", "解锁工程");
   await expect(page.locator(".titlebar-caption")).toHaveText("extracted.mdk");

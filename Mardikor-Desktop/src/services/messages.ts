@@ -37,6 +37,7 @@ export function notify(
   text: string,
   level: MessageLevel | boolean = "success",
   source?: string,
+  options?: { announce?: boolean; actionLabel?: string; onAction?: () => void },
 ) {
   const message: Message = {
     id: ++serial,
@@ -44,6 +45,8 @@ export function notify(
     time: Date.now(),
     count: 1,
     source,
+    actionLabel: options?.actionLabel,
+    onAction: options?.onAction,
     level: typeof level === "boolean" ? (level ? "error" : "success") : level,
   };
   const previous = state.history.find(
@@ -55,7 +58,7 @@ export function notify(
   if (previous) message.count += previous.count;
   publish({
     ...state,
-    toast: message,
+    toast: options?.announce === false ? state.toast : message,
     history: [
       message,
       ...state.history.filter((item) => item !== previous),

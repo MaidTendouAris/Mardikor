@@ -13,6 +13,7 @@ import { addedFile, FileRegion, type StoreEntry } from "./archive-io";
 import { requireDiskSpace } from "./archive-write";
 import { mediaContainerType } from "./media";
 import { artworkLimit, coverImage, embeddedAudioCover } from "./media-artwork";
+import { sourceFrameRate } from "../shared/media-statistics";
 
 const formats: Record<string, string> = {
   "video/webm": "matroska", "video/mp4": "mov", "video/quicktime": "mov",
@@ -79,10 +80,11 @@ function invokeTool(executable: string, args: string[], signal: AbortSignal, tim
 type Probe = {
   streams?: {
     index: number; codec_type: string; codec_name?: string;
+    avg_frame_rate?: string; sample_rate?: string; channels?: number;
     tags?: Record<string, string>;
     disposition?: { default?: number; attached_pic?: number };
   }[];
-  format?: { tags?: Record<string, string> };
+  format?: { tags?: Record<string, string>; bit_rate?: string };
 };
 
 function lyricTag(tags: Record<string, string> | undefined) {
@@ -188,12 +190,17 @@ export class MediaTrackSession {
         const input = await this.input(entry, format);
         const output = await invokeTool(probe, [
           "-v", "error", "-probesize", "8388608", "-analyzeduration", "3000000",
-          "-show_entries", "stream=index,codec_type,codec_name:stream_tags:stream_disposition=default,attached_pic:format_tags",
+          "-show_entries", "stream=index,codec_type,codec_name,avg_frame_rate,sample_rate,channels:stream_tags:stream_disposition=default,attached_pic:format=bit_rate:format_tags",
           "-of", "json", ...input.args,
         ], this.signal, 30_000, input.stream);
         const { streams = [], format: metadata } = JSON.parse(output.toString("utf8")) as Probe;
         info.tools = "available";
-        const video = streams.find((stream) => stream.codec_type === "video" && !stream.disposition?.attached_pic)?.codec_name;
+        const pictureStream = streams.find((stream) => stream.codec_type === "video" && !stream.disposition?.attached_pic);
+        const video = pictureStream?.codec_name;
+        info.videoCodec = video;
+        info.frameRate = sourceFrameRate(pictureStream?.avg_frame_rate);
+        const bitRate = Number(metadata?.bit_rate);
+        if (Number.isFinite(bitRate) && bitRate > 0) info.bitRate = bitRate;
         for (const stream of streams.slice(0, 128)) {
           if (!Number.isSafeInteger(stream.index) || stream.index < 0) continue;
           const codec = stream.codec_name ?? "";
@@ -201,11 +208,26 @@ export class MediaTrackSession {
             index: stream.index, codec, default: stream.disposition?.default === 1,
             title: stream.tags?.title?.slice(0, 160), language: stream.tags?.language?.slice(0, 32),
           };
-          if (stream.codec_type === "audio") info.audio.push(track);
+          if (stream.codec_type === "audio") {
+            const rate = Number(stream.sample_rate);
+            if (Number.isFinite(rate) && rate > 0) track.sampleRate = rate;
+            if (stream.channels && stream.channels > 0) track.channels = stream.channels;
+            info.audio.push(track);
+          }
           if (stream.codec_type === "subtitle") info.subtitles.push({ ...track, text: textCodecs.has(codec) });
         }
         info.canSwitchAudio = !this.restricted && !!video && /^(?:h264|hevc|vp8|vp9|av1)$/.test(video);
-        if (this.kind === "audio") info.lyrics ??= lyricTag(metadata?.tags) ?? streams.map((stream) => lyricTag(stream.tags)).find(Boolean);
+        if (this.kind === "audio") {
+          info.lyrics ??= lyricTag(metadata?.tags) ?? streams.map((stream) => lyricTag(stream.tags)).find(Boolean);
+          const audio = streams.find((stream) => stream.codec_type === "audio");
+          for (const tags of [metadata?.tags, audio?.tags]) {
+            for (const [key, value] of Object.entries(tags ?? {})) {
+              const tag = key.toLowerCase();
+              if ((tag === "title" || tag === "artist" || tag === "album") && typeof value === "string" && value.trim())
+                info[tag] ??= value.trim().slice(0, 256);
+            }
+          }
+        }
         const picture = streams.find((stream) => stream.codec_type === "video" &&
           stream.disposition?.attached_pic === 1 && Number.isSafeInteger(stream.index) && stream.index >= 0)?.index;
         return { info, video, picture };

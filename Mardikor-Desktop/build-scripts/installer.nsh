@@ -1,4 +1,5 @@
 !include "${PROJECT_DIR}\build-scripts\shellnew.nsh"
+!include "${PROJECT_DIR}\build-scripts\mdx-association.nsh"
 !include "${PROJECT_DIR}\build-output\shellnew\media-extensions.nsh"
 
 ; Keep native dialogs crisp at the current monitor's DPI.
@@ -47,7 +48,8 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
 
 !ifndef BUILD_UNINSTALLER
   Var MarkdownAssociation
-  Var MarkdownAssociationScope
+  Var MdxAssociation
+  Var AssociationScope
   Var ExistingInstallDirectory
   Var SetupScopePageVisited
 
@@ -61,6 +63,8 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
   LangString SetupUpgradePath 2052 "检测到已安装的 Mardikor，将在原位置升级："
   LangString SetupAssociateMarkdown 1033 "Associate Markdown files (.md) with Mardikor"
   LangString SetupAssociateMarkdown 2052 "将 Markdown 文件（.md）关联到 Mardikor"
+  LangString SetupAssociateMdx 1033 "Associate MDX files (.mdx) with Mardikor"
+  LangString SetupAssociateMdx 2052 "将 MDX 文件（.mdx）关联到 Mardikor"
   LangString SetupInstallButton 1033 "&Install"
   LangString SetupInstallButton 2052 "安装(&I)"
   LangString SetupUpgradeButton 1033 "&Upgrade"
@@ -151,7 +155,7 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
       ${EndIf}
     FunctionEnd
 
-    Function ReadMarkdownAssociation
+    Function ReadDocumentAssociations
       ClearErrors
       ReadRegDWORD $MarkdownAssociation SHELL_CONTEXT "${MD_ASSOC_KEY}" "Markdown"
       ${If} ${Errors}
@@ -160,14 +164,29 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
           StrCpy $MarkdownAssociation ${BST_UNCHECKED}
         ${EndIf}
       ${EndIf}
+      ClearErrors
+      ReadRegDWORD $MdxAssociation SHELL_CONTEXT "${MD_ASSOC_KEY}" "MDX"
+      ${If} ${Errors}
+        ; Never opt users into a new association during an unattended upgrade.
+        StrCpy $MdxAssociation ${BST_CHECKED}
+        ${If} ${isUpdated}
+          StrCpy $MdxAssociation ${BST_UNCHECKED}
+        ${EndIf}
+      ${ElseIf} $MdxAssociation == ${BST_CHECKED}
+        ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.mdx" ""
+        ${If} $0 != "${MDX_PROGID}"
+          StrCpy $MdxAssociation ${BST_UNCHECKED}
+        ${EndIf}
+      ${EndIf}
     FunctionEnd
 
     Function SetupOptionsShow
-      ${If} $MarkdownAssociationScope != $installMode
-        StrCpy $MarkdownAssociationScope $installMode
+      ${If} $AssociationScope != $installMode
+        StrCpy $AssociationScope $installMode
         StrCpy $MarkdownAssociation ${BST_CHECKED}
+        StrCpy $MdxAssociation ${BST_CHECKED}
         ${If} $ExistingInstallDirectory != ""
-          Call ReadMarkdownAssociation
+          Call ReadDocumentAssociations
         ${EndIf}
       ${EndIf}
 
@@ -200,7 +219,16 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
       Pop $0
       ${NSD_SetState} $0 $MarkdownAssociation
       ${NSD_OnClick} $0 MarkdownAssociationChanged
+      ${NSD_CreateCheckbox} 0 78u 100% 20u "$(SetupAssociateMdx)"
+      Pop $0
+      ${NSD_SetState} $0 $MdxAssociation
+      ${NSD_OnClick} $0 MdxAssociationChanged
       nsDialogs::Show
+    FunctionEnd
+
+    Function MdxAssociationChanged
+      Pop $0
+      ${NSD_GetState} $0 $MdxAssociation
     FunctionEnd
 
     Function MarkdownAssociationChanged
@@ -265,8 +293,8 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
   ${EndIf}
   ; Silent installs skip the options page. Read the saved choice in the
   ; final install scope after any elevation or scope selection.
-  ${If} $MarkdownAssociationScope != $installMode
-    Call ReadMarkdownAssociation
+  ${If} $AssociationScope != $installMode
+    Call ReadDocumentAssociations
   ${EndIf}
   ${If} $MarkdownAssociation == 1
     ReadRegStr $0 SHELL_CONTEXT "Software\Classes\.md" ""
@@ -280,6 +308,7 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
   WriteRegDWORD SHELL_CONTEXT "${MD_ASSOC_KEY}" "Markdown" $MarkdownAssociation
   WriteRegStr SHELL_CONTEXT "Software\Classes\${MEDIA_PROGID}" "" "Mardikor"
   WriteRegStr SHELL_CONTEXT "Software\Classes\${MEDIA_PROGID}\shell\open\command" "" '$\"$INSTDIR\${APP_EXECUTABLE_FILENAME}$\" $\"%1$\"'
+  !insertmacro RegisterMdxAssociation "Software\Classes" "${MD_ASSOC_KEY}" $MdxAssociation
   !insertmacro StandaloneMediaExtensions RegisterMediaOpenWith
   # A previously unregistered extension needs a file type for Explorer's New
   # menu. This fallback contains a description only, with no open command.
@@ -296,6 +325,7 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
 
 !macro customUnInstall
   ${IfNot} ${isUpdated}
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Mardikor.Prelaunch"
     ${If} ${FileExists} "$INSTDIR\bin\mardikor.exe"
       nsExec::ExecToStack '"$INSTDIR\bin\mardikor.exe" --unregister-path "$installMode"'
       Pop $0
@@ -305,6 +335,7 @@ LangString SetupPathWarning 2052 "无法注册 mardikor 命令。可在安装目
       ${EndIf}
     ${EndIf}
     !insertmacro RemoveMarkdownAssociation
+    !insertmacro RemoveMdxAssociation "Software\Classes" "${MD_ASSOC_KEY}"
     !insertmacro StandaloneMediaExtensions RemoveMediaOpenWith
     DeleteRegKey SHELL_CONTEXT "Software\Classes\${MEDIA_PROGID}"
     !insertmacro RemoveShellNew "md" "NullFile" "" "markdown.ico"

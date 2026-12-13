@@ -10,7 +10,8 @@ const { version, license, engines, repository } = JSON.parse(
 );
 await fs.mkdir(path.join(destination, "bin"), { recursive: true });
 const executable = path.join(destination, "bin", "mardikor.cjs");
-await build({
+const { metafile } = await build({
+  metafile: true,
   entryPoints: ["cli/mardikor.ts"],
   outfile: executable,
   bundle: true,
@@ -19,6 +20,11 @@ await build({
   target: "node22",
   banner: { js: "#!/usr/bin/env node" },
 });
+// CLI validates the static grammar offline. Keep the interactive compiler and renderer desktop-only.
+for (const name of Object.keys(metafile.inputs)) {
+  if (/^(?:src\/sandbox\/|node_modules\/(?:@mdx-js\/mdx|sucrase|react-reconciler)\/)/.test(name))
+    throw new Error("Interactive MDX dependency in CLI bundle: " + name);
+}
 await fs.chmod(executable, 0o755);
 await fs.writeFile(
   path.join(destination, "package.json"),

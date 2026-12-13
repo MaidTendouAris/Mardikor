@@ -20,7 +20,7 @@ import type { ValidationIssue } from "../../shared/mdk";
 import { ValidationIssueRow } from "./ValidationIssueRow";
 import { IssueMessage } from "./MessageCenter";
 import { MdkPublicationExport } from "./MdkPublicationExport";
-import { isMarkdownFile } from "../../shared/workspace";
+import { isStandaloneManuscript as isMarkdownFile } from "../../shared/workspace";
 import { bundledFontChoices, projectFontChoices } from "../../shared/fonts";
 import { FontCombobox } from "./FontCombobox";
 import { desktop, desktopErrorMessage } from "../services/desktop";
@@ -55,6 +55,8 @@ export interface PublicationHandle {
 }
 
 export interface PublicationExportProps {
+  protectedSource?:boolean;
+  getDraft?:()=>import("../../shared/mdk").SaveSnapshot;
   file: string;
   flush: () => Promise<boolean>;
   notify: Notify;
@@ -68,6 +70,7 @@ export interface PublicationExportProps {
 }
 
 function LocalPublicationExport({
+  getDraft,
   file,
   flush,
   notify,
@@ -223,24 +226,25 @@ function LocalPublicationExport({
     setPlan(null);
     setProgress(t("正在保存文稿与导出配置…"));
     try {
-      if (!(await flush())) return;
+      if (!getDraft && !(await flush())) return;
+      const snapshot=getDraft?.();
       if (needsSave) await persistConfiguration();
       const targetFormat = "pdf";
       const result = await desktop().invoke(
         "planPublication",
         file,
-        targetFormat, undefined, reviewChoice,
+        targetFormat, undefined, reviewChoice,snapshot,
       );
       setPlan(result);
       if (!result.report.valid || action === "preflight") return;
       if (action === "preview") {
-        await desktop().invoke("previewPdf", file, result.fingerprint, undefined, reviewChoice);
+        await desktop().invoke("previewPdf", file, result.fingerprint, undefined, reviewChoice,snapshot);
         return;
       }
       const name =
         (
           draft.publication.metadata.title ||
-          file.split(/[\\/]/).at(-1)!.replace(/\.md$/i, "")
+          file.split(/[\\/]/).at(-1)!.replace(/\.mdx?$/i, "")
         ).replace(/[\\/:<>"|?*]/g, "_") +
         "." +
         targetFormat;
@@ -252,7 +256,7 @@ function LocalPublicationExport({
         file,
         output,
         targetFormat,
-        result.fingerprint, undefined, reviewChoice,
+        result.fingerprint, undefined, reviewChoice,snapshot,
       );
       notify(
         t(
@@ -467,7 +471,7 @@ function LocalPublicationExport({
             </p>
           )}
           <fieldset disabled={busy}>
-            <label>{t("修订分支")}
+            {!getDraft&&<label>{t("修订分支")}
               <Select aria-label={t("修订分支")} value={reviewChoice ?? "pending"} onValueChange={(value) => {
                 setReviewChoice(value === "pending" ? undefined : value as ReviewChoice); setPlan(null);
               }}>
@@ -475,7 +479,7 @@ function LocalPublicationExport({
                 <option value="suggested">{t("采用建议稿")}</option>
                 <option value="original">{t("保留原稿")}</option>
               </Select>
-            </label>
+            </label>}
             <details open>
               <summary>{t("作品信息与封面")}</summary>
               <div className="publication-fields">

@@ -14,6 +14,7 @@ import {
   maxPageLength,
 } from "../shared/desktop";
 import type { PublicationConfiguration } from "../shared/publication";
+import { sandboxDefaults, validSandbox } from "../shared/mdx-runtime";
 import { migrateShortcuts, shortcutError, type ShortcutPlatform } from "../shared/shortcuts";
 import { t, languagePreferences } from "../shared/i18n";
 import {
@@ -29,9 +30,12 @@ const defaults: Preferences = {
   autosave: true,
   autosaveInterval: 30,
   directorySyncThreshold: 200,
+  mdxSandbox: sandboxDefaults,
   externalOpenView: "preview",
   resumePromptSeconds: defaultResumePromptSeconds,
   autoCheckUpdates: true,
+  backgroundPrelaunch: false,
+  startAtLogin: false,
   followOutline: true,
   appTheme: "light",
   pageLength: defaultPageLength,
@@ -104,6 +108,7 @@ export class AppState {
       this.value.preferences = {
         ...defaults,
         ...preferences,
+        mdxSandbox: validSandbox(preferences.mdxSandbox) ? preferences.mdxSandbox : sandboxDefaults,
         appTheme: appThemes.includes(appTheme) ? appTheme : "light",
       };
       const size = saved.windowSize;
@@ -121,6 +126,8 @@ export class AppState {
         };
       if (typeof this.value.preferences.autoCheckUpdates !== "boolean")
         this.value.preferences.autoCheckUpdates = true;
+      this.value.preferences.backgroundPrelaunch = this.value.preferences.backgroundPrelaunch === true;
+      this.value.preferences.startAtLogin = this.value.preferences.startAtLogin === true;
       if (typeof this.value.preferences.followOutline !== "boolean")
         this.value.preferences.followOutline = true;
       if (!validResumePromptSeconds(this.value.preferences.resumePromptSeconds))
@@ -340,6 +347,7 @@ export class AppState {
         if (error) throw new Error(error);
       }
       if (
+        (value.mdxSandbox !== undefined && !validSandbox(value.mdxSandbox)) ||
         typeof value.autosave !== "boolean" ||
         !Number.isFinite(value.autosaveInterval) ||
         value.autosaveInterval < 5 ||
@@ -351,6 +359,9 @@ export class AppState {
           !["preview", "source", "write"].includes(value.externalOpenView)) ||
         (value.autoCheckUpdates !== undefined &&
           typeof value.autoCheckUpdates !== "boolean") ||
+        (value.backgroundPrelaunch !== undefined &&
+          typeof value.backgroundPrelaunch !== "boolean") ||
+        (value.startAtLogin !== undefined && typeof value.startAtLogin !== "boolean") ||
         (value.followOutline !== undefined &&
           typeof value.followOutline !== "boolean") ||
         (value.pageLength !== undefined &&
@@ -367,6 +378,7 @@ export class AppState {
       this.value.preferences = {
         ...this.value.preferences,
         ...value,
+        mdxSandbox: value.mdxSandbox ?? this.value.preferences.mdxSandbox ?? sandboxDefaults,
         externalOpenView:
           value.externalOpenView ??
           this.value.preferences.externalOpenView ??

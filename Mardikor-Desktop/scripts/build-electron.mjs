@@ -1,3 +1,4 @@
+import "./build-mdx-sandbox.mjs";
 import { build } from "esbuild";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -24,6 +25,8 @@ const publicationSources = [
   "shared/settings-v2.ts",
   "shared/katex.ts",
   "shared/markdown-parser.ts",
+  "shared/mdx.ts",
+  "shared/mdk-anchors.ts",
   "shared/markdown-extensions.ts",
   "shared/markdown-features.ts",
   "shared/markdown-review.ts",
@@ -53,7 +56,7 @@ export const options = {
   platform: "node",
   target: "node22",
   format: "cjs",
-  external: ["electron", "electron-updater", "subset-font"],
+  external: ["electron", "electron-updater", "builder-util-runtime", "subset-font"],
   sourcemap: true,
   plugins: [
     {

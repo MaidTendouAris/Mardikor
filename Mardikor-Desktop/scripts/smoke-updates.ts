@@ -1,5 +1,8 @@
 import { _electron as electron, expect, type Page } from "@playwright/test";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { AppState } from "../electron/state";
 import { createMdkProject, readMdkTextFile } from "../electron/mdk";
@@ -35,7 +38,25 @@ const app = await electron.launch({
   env,
   timeout: 30000,
 });
+let connectionsOpened = 0;
+let connectionsClosed = 0;
+const server = createServer((request, response) => {
+  connectionsOpened++;
+  response.writeHead(request.headers.range ? 206 : 200, {
+    "Content-Type": "application/octet-stream",
+    "Content-Length": "10000",
+    ...(request.headers.range ? { "Content-Range": "bytes 0-9999/20000" } : {}),
+  });
+  response.write(Buffer.alloc(1024));
+  response.on("close", () => { connectionsClosed++; });
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const testDownload = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/installer";
 type Qa = {
+  cancellations: number;
+  latest: boolean;
+  manualChecks: number;
   checks: number;
   downloads: number;
   installs: number;
@@ -68,21 +89,24 @@ try {
   const second = pages.find((page) => page !== first)!;
   await append(first, "第一窗口更新前的更改");
   await append(second, "第二窗口更新前的更改");
-  await app.evaluate(({ app, dialog }) => {
+  await app.evaluate(({ app, dialog }, { testDownload, temporary }) => {
     const requireModule = process
       .getBuiltinModule("module")
       .createRequire(app.getAppPath() + "/package.json");
     const client = requireModule("electron-updater").autoUpdater;
     const scope = globalThis as typeof globalThis & { updateQa: Qa };
-    scope.updateQa = { checks: 0, downloads: 0, installs: 0, dialogs: [] };
+    scope.updateQa = { checks: 0, downloads: 0, installs: 0, dialogs: [], cancellations: 0, latest: false, manualChecks: 0 };
     if (client.autoDownload || client.autoInstallOnAppQuit)
       throw Error("Automatic download/install must be disabled");
     client.checkForUpdates = async () => {
       scope.updateQa.checks++;
-      client.emit("update-available", {
+      if (scope.updateQa.latest)
+        return { isUpdateAvailable: false, updateInfo: { version: "0.1.1" } };
+      const updateInfo = {
         version: "0.1.1",
+        files: [{ url: "Mardikor-Setup-0.1.1-x64.exe", size: 200 * 1024 * 1024 }],
         releaseNotes:
-          scope.updateQa.checks === 1
+          ++scope.updateQa.manualChecks === 1
             ? [
                 "## 测试版本说明",
                 "",
@@ -94,12 +118,32 @@ try {
             : '<h2>订阅源说明</h2><ul><li><em>更新</em></li></ul>' +
               '<a href="javascript:window.testUnsafe=true" onclick="window.testUnsafe=true">不安全链接</a>' +
               '<img src="https://example.invalid/image.png"><script>window.testUnsafe=true</script>',
-      });
-      return { updateInfo: { version: "0.1.1" } };
+      };
+      return { isUpdateAvailable: true, updateInfo };
     };
-    client.downloadUpdate = async () => {
+    client.downloadUpdate = async (token: import("builder-util-runtime").CancellationToken) => {
       scope.updateQa.downloads++;
-      client.emit("download-progress", { percent: 42 });
+      const mib = 1024 * 1024;
+      client.emit("download-progress", { total: 100 * mib, transferred: 42 * mib, bytesPerSecond: 2 * mib });
+      if (scope.updateQa.downloads === 1) {
+        token.once("cancel", () => { scope.updateQa.cancellations++; });
+        const url = new URL(testDownload);
+        const range = new Promise<void>((_resolve, reject) => {
+          const request = client.httpExecutor.createRequest({
+            protocol: url.protocol,
+            hostname: url.hostname,
+            port: url.port,
+            path: url.pathname,
+            headers: { Range: "bytes=0-9999" },
+          }, (response: Electron.IncomingMessage) => response.resume());
+          request.on("error", reject);
+          request.end();
+        });
+        await Promise.all([
+          range,
+          client.httpExecutor.download(url, temporary, { cancellationToken: token }),
+        ]);
+      }
       await new Promise<void>((resolve) => {
         scope.updateQa.finish = () => {
           client.emit("update-downloaded", { version: "0.1.1" });
@@ -116,13 +160,35 @@ try {
       scope.updateQa.dialogs.push(options.message);
       return { response: 2, checkboxChecked: false };
     };
-  });
+  }, { testDownload, temporary: path.join(run, "installer.tmp") });
   const counts = () =>
     app.evaluate(() => ({
       ...(globalThis as typeof globalThis & { updateQa: Qa }).updateQa,
       finish: undefined,
     }));
   await first.getByRole("button", { name: "应用设置", exact: true }).click();
+  if (executablePath) {
+    await app.evaluate(() => {
+      (globalThis as typeof globalThis & { updateQa: Qa }).updateQa.latest = true;
+      delete process.env.MARDIKOR_HEADLESS;
+    });
+    await first.evaluate(async () => {
+      const desktop = window.mardikor!;
+      await desktop.preferences(await desktop.preferences());
+    });
+    const bell = second.getByRole("button", { name: "消息中心", exact: true });
+    await expect(bell).toHaveAttribute("aria-description", /未读消息/);
+    await bell.click();
+    const center = second.getByRole("dialog", { name: "消息中心", exact: true });
+    const result = center.locator("li").filter({ hasText: "当前已是最新版本。" });
+    await expect(result).toContainText("自动检查更新");
+    await result.getByRole("button", { name: "查看更新" }).click();
+    await expect(second.locator(".update-settings")).toBeFocused();
+    await app.evaluate(() => {
+      (globalThis as typeof globalThis & { updateQa: Qa }).updateQa.latest = false;
+      process.env.MARDIKOR_HEADLESS = "1";
+    });
+  }
   await first
     .getByRole("switch", { name: "每日自动检查更新", exact: true })
     .uncheck();
@@ -172,6 +238,19 @@ try {
     await expect(
       first.getByLabel("更新下载进度", { exact: true }),
     ).toHaveAttribute("value", "42");
+    await expect(first.locator(".update-progress-facts")).toContainText("目标文件 200 MiB");
+    await expect(first.locator(".update-progress-facts")).toContainText("已下载 42 MiB / 100 MiB");
+    await expect(first.locator(".update-progress-facts")).toContainText("速度 2 MiB/秒");
+    await expect(first.locator(".update-settings").getByRole("button", { name: "停止下载" })).toBeEnabled();
+    await expect.poll(() => connectionsOpened).toBe(2);
+    await second.getByRole("button", { name: "消息中心", exact: true }).click();
+    await second.getByRole("dialog", { name: "消息中心", exact: true }).getByRole("button", { name: "停止下载" }).click();
+    await expect.poll(() => connectionsClosed).toBe(2);
+    await expect(first.getByLabel("更新状态", { exact: true })).toContainText("已停止下载更新");
+    expect((await counts()).cancellations).toBe(1);
+    await expect(first.getByRole("button", { name: "安装并重启", exact: true })).toHaveCount(0);
+    await first.getByRole("button", { name: "下载更新", exact: true }).click();
+    await expect(first.getByLabel("更新下载进度", { exact: true })).toHaveAttribute("value", "42");
     await app.evaluate(() =>
       (globalThis as typeof globalThis & { updateQa: Qa }).updateQa.finish!(),
     );
@@ -246,12 +325,12 @@ try {
     expect(readMdkTextFile(secondFile, "markdown/001.md").content).toContain(
       "第二窗口更新前的更改",
     );
-    expect((await counts()).downloads).toBe(1);
+    expect((await counts()).downloads).toBe(2);
     expect(
       (await counts()).dialogs.some((text) => text.includes("second.mdk")),
     ).toBe(true);
     console.log(
-      "Manual download, multi-window notification, cancel/save-conflict protection and save-all-before-install passed without running an installer.",
+      "Automatic update history, progress and speed, network cancellation from a second window, retry and save-before-install passed.",
     );
   } else {
     await expect(
@@ -266,6 +345,8 @@ try {
   }
   expect(errors).toEqual([]);
 } finally {
+  server.closeAllConnections();
+  server.close();
   for (const page of app.windows())
     await page.evaluate(() => window.mardikor?.setDirty(false)).catch(() => {});
   await app.close();

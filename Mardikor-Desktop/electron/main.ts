@@ -15,13 +15,19 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import * as mdk from "./mdk";
+import { serveMdxFrame } from "./mdx-frame";
+import type { DocumentTarget } from "../shared/desktop";
+import { mdxFrameUrl } from "../shared/mdx-runtime";
+import { MdxNavigationRequired } from "./mdx-import";
 import { initEnvelopeCrypto, passwordBytes, probeEnvelope, readBoundedFile } from "./envelope";
 import { withAccess, type AccessSession } from "./access-session";
-import { handleVideoFrame, mediaScheme, openMediaWindow, serveMedia } from "./media-window";
+import { createMediaWindowShell, handleVideoFrame, mediaScheme, openMediaWindow, serveArtwork, serveMedia, type MediaWindowShell } from "./media-window";
+import { Prelaunch, prelaunchArgument, setLoginStart, supportsLoginStart, type WarmWindow } from "./prelaunch";
 import { MediaTrackSession, pendingMediaTrackCleanup } from "./media-tracks";
 import { addedFile, BUFFERED_ENTRY_LIMIT, FileSnapshot, type StoreEntry } from "./archive-io";
 import { mediaContainerType } from "./media";
 import { previewMediaKind, previewMediaMime, standaloneMediaExtensions, standaloneMediaKind, type PlaybackKind } from "../shared/media-viewer";
+import { isPlaybackSnapshot } from "../shared/playback";
 import { seedArchiveIndex } from "./archive";
 import type { ArchiveTask } from "./archive-worker";
 import type { ArchiveProgress } from "../shared/archive-operation";
@@ -39,7 +45,7 @@ import { containsControl, validatePath } from "../shared/schema";
 import { isTableLayoutUpdate } from "../shared/table-layout";
 import { isDocumentPosition, type DocumentPosition } from "../shared/document-position";
 import { insertionFormats, isPackagedResourceDrag } from "../shared/resources";
-import { isMarkdownFile, isMdkFile, isSupportedDocument, numberedManuscriptName } from "../shared/workspace";
+import { isStandaloneManuscript as isMarkdownFile, isMdxFile, isMdkFile, isSupportedDocument, numberedManuscriptName } from "../shared/workspace";
 import * as markdownFile from "./markdown-file";
 import { watchProjectFile } from "./project-watch";
 import { openPdfPreviewWindow, pdfPreviewScheme } from "./pdf-preview-window";
@@ -57,18 +63,24 @@ interface PlaybackGrant {
   abort: AbortController;
   tracks?: MediaTrackSession;
 }
-interface DocumentWindow {
-  window: BrowserWindow;
+interface DocumentWindow extends WarmWindow {
   readyToShow?: boolean;
+  prewarming: boolean;
+  rendererReady?: boolean;
+  codeReady?: boolean;
+  present: () => void;
   recoveryOwner: string;
   dirty: boolean;
   activeProject: string;
+  mdxRoot?:markdownFile.MdxRoot;
   documentPosition?: DocumentPosition;
   queuedFile?: string;
   queuedFragment?: string;
+  queuedTarget?: DocumentTarget;
   approvedFiles: Set<string>;
   revisions: Map<string, string>;
   stopWatching?: () => void;
+  stopMdxWatching?:()=>void;
   droppedFiles: Map<string, { sources: InsertionSource[]; expires: number }>;
   publicationOutputs: Map<string, { revision: string | null; expires: number }>;
   pdfPreview?: BrowserWindow;
@@ -85,6 +97,9 @@ interface DocumentWindow {
 const windows = new Map<number, DocumentWindow>();
 const pendingFiles: string[] = [];
 let acceptingFiles = false;
+let pendingForeground = false;
+let prelaunch: Prelaunch<DocumentWindow, MediaWindowShell> | undefined;
+const loginLaunch = process.platform === "win32" && process.argv.includes(prelaunchArgument);
 let state: AppState;
 let updates: UpdateService;
 let pendingWindowSize: Parameters<AppState["windowSize"]>[0];
@@ -210,7 +225,7 @@ async function prepareUpdate(discarded: DiscardedUpdate[]) {
 function largeArchive(file: string) {
   return (fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0) > BUFFERED_ENTRY_LIMIT;
 }
-const archiveTasks = new Set<string>(["open", "validate", "saveSnapshot", "copyDraft", "importResource", "export", "exportPlan", "pack", "unpack", "saveMdkPublication"] satisfies ArchiveTask[]);
+const archiveTasks = new Set<string>(["open", "validate", "saveSnapshot", "copyDraft", "importResource", "export", "exportPlan", "pack", "unpack", "saveMdkPublication", "inspectDeletion", "deleteProjectFiles"] satisfies ArchiveTask[]);
 
 async function runArchiveTask<T>(context: DocumentWindow, task: ArchiveTask, args: unknown[], expected?: string,
   backgroundSave?: { access?: AccessSession }): Promise<T> {
@@ -218,7 +233,7 @@ async function runArchiveTask<T>(context: DocumentWindow, task: ArchiveTask, arg
   const progress = new SharedArrayBuffer(4);
   const state = new Int32Array(progress);
   const worker = new Worker(path.join(__dirname, "archive-worker.cjs"), {
-    workerData: { task, args, progress, locale: appLocale(), expected, access: backgroundSave?.access },
+    workerData: { task, args, progress, mdxRoot:context.mdxRoot, locale: appLocale(), expected, access: backgroundSave?.access },
   });
   context.archiveJob = state;
   context.archiveBackgroundSave = !!backgroundSave;
@@ -288,7 +303,7 @@ function createHandlers(context: DocumentWindow): MdkCommands {
       ? null
       : extract(result.filePaths[0]);
   }
-  async function exportServices(source?: string) {
+  async function exportServices(source?: string,draft?:import("../shared/mdk").SaveSnapshot) {
     const [publication, { publicationRuntime }] = await Promise.all([
       import("./publication"),
       import("./publication-runtime"),
@@ -313,7 +328,7 @@ function createHandlers(context: DocumentWindow): MdkCommands {
               );
           }
         : undefined,
-      (name) => readSystemFont(context.window.webContents, name),
+      (name) => readSystemFont(context.window.webContents, name),draft,context.mdxRoot,
     );
     return { publication, runtime };
   }
@@ -374,20 +389,21 @@ function createHandlers(context: DocumentWindow): MdkCommands {
     saveMarkdownCopy: async (source, output, content, cleanManuscript) => {
       if (!/\.md$/i.test(output) || path.resolve(source).toLowerCase() === path.resolve(output).toLowerCase())
         throw new Error("请选择新的 .md 文件。");
+      if (isMdxFile(source)) throw new Error(t("此命令仅适用于 Markdown 文稿。"));
       if (cleanManuscript && !isMarkdownFile(source)) mdk.validateCleanMdkManuscript(source, cleanManuscript, content);
       await fs.promises.writeFile(output, content, { flag: "wx", encoding: "utf8" });
     },
-    planPublication: async (file, format, presetId, reviewChoice) => {
-      const { publication, runtime } = await exportServices(file);
+    planPublication: async (file, format, presetId, reviewChoice,draft) => {
+      const { publication, runtime } = await exportServices(file,draft);
       return publication.planPublication(file, format, runtime, presetId, reviewChoice);
     },
-    previewPdf: async (file, fingerprint, presetId, reviewChoice) => {
+    previewPdf: async (file, fingerprint, presetId, reviewChoice,draft) => {
       if (context.activeProject !== path.resolve(file) || context.pdfPreviewJob)
         throw new Error(t("当前无法打开 PDF 导出预览。"));
       const job = Symbol();
       context.pdfPreviewJob = job;
       try {
-        const { publication, runtime } = await exportServices(file);
+        const { publication, runtime } = await exportServices(file,draft);
         if (context.pdfPreviewJob !== job || context.window.isDestroyed()) return;
         const bytes = await publication.previewPdf(file, fingerprint, runtime, presetId, reviewChoice);
         if (context.pdfPreviewJob !== job || context.window.isDestroyed()) {
@@ -405,20 +421,33 @@ function createHandlers(context: DocumentWindow): MdkCommands {
         if (context.pdfPreviewJob === job) context.pdfPreviewJob = undefined;
       }
     },
-    exportPublication: async (file, output, format, fingerprint, presetId, reviewChoice) => {
-      const { publication, runtime } = await exportServices(file);
+    exportPublication: async (file, output, format, fingerprint, presetId, reviewChoice,draft) => {
+      const { publication, runtime } = await exportServices(file,draft);
       return publication.exportPublication(file, output, format, fingerprint, runtime, presetId, reviewChoice);
     },
-    create: mdk.createMdkProject,
+    create: (file, mode) => mdk.createMdkProject(file, mode, true, t("新建文档")),
     saveMdkPublication: mdk.saveMdkPublication,
     open: mdk.openMdkProject,
     readEntry: mdk.readMdkEntry,
     saveEntry: mdk.saveMdkEntry,
-    addEntry: (file, filename, afterId) =>
-      mdk.addMdkEntry(file, filename, afterId, undefined, undefined, numberedManuscriptName),
+    addEntry: (file, filename, afterId, acknowledgedRevision, action) => {
+      if (acknowledgedRevision && action !== "include" && action !== "move")
+        throw new Error(t("草稿无效。"));
+      return mdk.addMdkEntry(
+        file,
+        filename,
+        afterId,
+        acknowledgedRevision,
+        undefined,
+        numberedManuscriptName,
+        acknowledgedRevision ? (action === "move" ? "move" : true) : false,
+      );
+    },
     addGroup: mdk.addMdkGroup,
     indexFile: mdk.addMdkReference,
     deleteEntry: mdk.deleteMdkEntry,
+    inspectDeletion: mdk.inspectProjectDeletion,
+    deleteProjectFiles: mdk.deleteProjectFiles,
     renameEntry: mdk.renameMdkEntry,
     reorderEntries: mdk.reorderMdkEntries,
     splitEntry: mdk.splitMdkEntry,
@@ -430,14 +459,99 @@ function createHandlers(context: DocumentWindow): MdkCommands {
       const result = await dialog.showOpenDialog(context.window, {
         title: t("导入 Markdown"),
         properties: ["openFile", "multiSelections"],
-        filters: [{ name: t("Markdown 文件"), extensions: ["md", "markdown"] }],
+        filters: [
+          {
+            name: t("Markdown 文件"),
+            extensions:
+              mdk.readMdkMode(file) === "00" ? ["md", "markdown", "mdx"] : ["md", "markdown"],
+          },
+        ],
       });
       if (result.canceled || !result.filePaths.length || context.window.isDestroyed()) return null;
       if (context.activeProject !== source) throw new mdk.MdkRevisionError();
-      if (windowAccess(context, source)) return mdk.importMdkMarkdown(file, result.filePaths, revision);
-      return runArchiveTask<ReturnType<typeof mdk.importMdkMarkdown>>(
-        context, "importMarkdown", [file, result.filePaths, revision],
-      );
+      let options: Parameters<typeof mdk.importMdkMarkdown>[3];
+      if (result.filePaths.some(isMdxFile)) {
+        const navigation: Record<string, string[]> = {};
+        const inspect = (only: boolean, move = false) =>
+          mdk.inspectMdxImport(file, result.filePaths, revision, only, move, navigation);
+        let plan,
+          sourceOnly = false;
+        try {
+          for (;;) {
+            try {
+              plan = inspect(false);
+              break;
+            } catch (error) {
+              if (!(error instanceof MdxNavigationRequired)) throw error;
+              const choice = await dialog.showMessageBox(context.window, {
+                type: "question",
+                message: t("链接指向尚未纳入的本地文稿"),
+                detail: [error.file, ...error.targets].join("\n"),
+                buttons: [t("纳入工程"), t("仅导入源码，稍后修复引用"), t("取消")],
+                defaultId: 2,
+                cancelId: 2,
+              });
+              if (choice.response === 2 || context.activeProject !== source) return null;
+              if (choice.response === 1) {
+                sourceOnly = true;
+                plan = inspect(true);
+                break;
+              }
+              (navigation[error.file] ??= []).push(...error.targets);
+            }
+          }
+        } catch (error) {
+          if (mdk.readMdkMode(file) !== "00") throw error;
+          const confirm = await dialog.showMessageBox(context.window, {
+            type: "warning",
+            message: String(error),
+            buttons: [t("仅导入源码，稍后修复引用"), t("取消")],
+            defaultId: 1,
+            cancelId: 1,
+          });
+          if (confirm.response !== 0) return null;
+          sourceOnly = true;
+          plan = inspect(true);
+        }
+        let moveAttachments = false;
+        if (plan.affected.length) {
+          const choice = await dialog.showMessageBox(context.window, {
+            type: "question",
+            message: t("MDX 附件将作为正文检查"),
+            detail: plan.affected.join("\n"),
+            buttons: [t("纳入工程"), t("移到附件区并更新链接"), t("取消")],
+            defaultId: 2,
+            cancelId: 2,
+          });
+          if (choice.response === 2 || context.activeProject !== source) return null;
+          moveAttachments = choice.response === 1;
+          if (moveAttachments) plan = inspect(sourceOnly, true);
+        }
+        const confirm = await dialog.showMessageBox(context.window, {
+          type: "question",
+          message: t("MDX 导入清单"),
+          detail: plan.report.join("\n"),
+          buttons: [t("导入并加入目录"), t("作为片段导入"), t("取消")],
+          defaultId: 0,
+          cancelId: 2,
+        });
+        if (confirm.response === 2 || context.activeProject !== source) return null;
+        options = {
+          fragments: confirm.response === 1,
+          fingerprint: plan.fingerprint,
+          sourceOnly,
+          moveAttachments,
+          navigation,
+        };
+      }
+      if (windowAccess(context, source))
+        return mdk.importMdkMarkdown(file, result.filePaths, revision, options);
+      return runArchiveTask<ReturnType<typeof mdk.importMdkMarkdown>>(context, "importMarkdown", [
+        file,
+        result.filePaths,
+        revision,
+        options,
+      ]);
     },
     createResourceFolder: mdk.createMdkResourceFolder,
     renameResource: mdk.renameMdkResource,
@@ -485,6 +599,30 @@ function createHandlers(context: DocumentWindow): MdkCommands {
         return runArchiveTask<ReturnType<typeof mdk.insertMdkResources>>(context, "insertResources", [file, files.sources, insertion]);
       return mdk.insertMdkResources(file, files.sources, insertion);
     },
+    async selectMdxRoot(file) {
+      if (context.activeProject !== path.resolve(file) || !isMdxFile(file))
+        throw new Error(t("文件链接无效。"));
+      const result = await dialog.showOpenDialog(context.window, {
+        title: t("指定文档根目录"),
+        properties: ["openDirectory"],
+        defaultPath: path.dirname(file),
+      });
+      if (result.canceled || !result.filePaths[0] || context.activeProject !== path.resolve(file))
+        return null;
+      const grant = markdownFile.grantMdxRoot(file, result.filePaths[0]);
+      const project = markdownFile.withMdxRoot(grant, () => markdownFile.openMarkdownFile(file));
+      context.mdxRoot = grant;
+      return project;
+    },
+    convertMdx: mdk.convertMdx,
+    readMdxModule: (file,name) => {
+      if(context.activeProject!==path.resolve(file))throw new Error(t("文件链接无效。"));
+      return isMdxFile(file)?markdownFile.readMdxModule(file,name):mdk.readMdkModule(file,name);
+    },
+    listMdxFragments: (file,name) => {
+      if(context.activeProject!==path.resolve(file)||!isMdxFile(file))throw new Error(t("文件链接无效。"));
+      return markdownFile.listMdxFragments(file,name);
+    },
     readText: mdk.readMdkTextFile,
     readDocuments: mdk.readMdkDocuments,
     saveText: mdk.saveMdkTextFile,
@@ -493,6 +631,7 @@ function createHandlers(context: DocumentWindow): MdkCommands {
     export: mdk.exportMdk,
     exportPlan: mdk.planMdkExport,
     saveSnapshot: mdk.saveMdkSnapshot,
+    inspectMdxCopy: markdownFile.inspectMdxCopy,
     copyDraft: mdk.copyMdkDraft,
     readingUnits: mdk.readMdkReadingUnits,
     validate: mdk.validateMdk,
@@ -508,6 +647,7 @@ function createHandlers(context: DocumentWindow): MdkCommands {
 const devUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
 const rendererFile = path.join(__dirname, "../dist/index.html");
 protocol.registerSchemesAsPrivileged([
+  {scheme:"mdx-view",privileges:{standard:true,secure:true}},
   {
     scheme: "mardikor-export",
     privileges: { standard: true, secure: true, supportFetchAPI: true },
@@ -555,11 +695,56 @@ function assertApproved(
   )
     throw new Error(t("请通过文件对话框选择此路径。"));
 }
+function watchMdxDependencies(
+  context: DocumentWindow,
+  source: string,
+  revisions: Record<string, string>,
+) {
+  context.stopMdxWatching?.();
+  const stops: (() => void)[] = [];
+  const grant = context.mdxRoot;
+  for (const [relative, expected] of Object.entries(revisions)) {
+    try {
+      const target = markdownFile.withMdxRoot(grant, () =>
+        markdownFile.resolveLocalMarkdownPath(source, relative),
+      );
+      const changed = () => {
+        if (
+          context.window.isDestroyed() ||
+          context.activeProject !== source ||
+          context.mdxRoot !== grant
+        )
+          return;
+        let revision: string | null = null;
+        try {
+          revision = markdownFile.withMdxRoot(
+            grant,
+            () => markdownFile.readMarkdownFile(source, relative).revision,
+          );
+        } catch {
+          /* Deleted or no longer authorized. */
+        }
+        if (revision !== expected)
+          context.window.webContents.send(
+            "app:project-changed",
+            source,
+            revision ? "mdx:" + relative + ":" + revision : null,
+          );
+      };
+      fs.watchFile(target, { interval: 650, persistent: false }, changed);
+      stops.push(() => fs.unwatchFile(target, changed));
+    } catch {
+      /* Never watch a path that no longer passes the root checks. */
+    }
+  }
+  context.stopMdxWatching = () => stops.forEach((stop) => stop());
+}
 function watchActiveProject(context: DocumentWindow, source: string) {
   if (context.activeProject !== source) {
     persistDocumentPosition(context);
     closeProjectViewers(context);
     context.stopWatching?.();
+    context.stopMdxWatching?.();
     context.activeProject = source;
     let reportedRevision: string | null | undefined;
     context.stopWatching = watchProjectFile(source, (revision) => {
@@ -598,13 +783,15 @@ function servePreviewPlayback(context: DocumentWindow, request: Request) {
     const data = fs.readFileSync(path.join(app.getAppPath(), "assets/export", fallbackFontFile));
     return serveMedia(request, { header: { size: data.length }, data }, "font/otf");
   }
-  const baseUrl = request.url.split("/audio/", 1)[0];
+  const baseUrl = request.url.split("/audio/", 1)[0].replace(/\/cover$/, "");
   const grant = context.playback.get(baseUrl);
   const project = context.activeProject;
   if (!grant || !project) return new Response(null, { status: 404 });
   if (request.method !== "GET" && request.method !== "HEAD")
     return new Response(null, { status: 405 });
   try {
+    if (request.url === baseUrl + "/cover" && grant.kind === "audio")
+      return serveArtwork(request, playbackTracks(context, baseUrl, "audio"), grant.abort.signal);
     if (request.url !== baseUrl) {
       const variant = grant.tracks?.variant(request.url);
       return variant ? serveMedia(request, variant.entry, variant.mime, grant.abort.signal)
@@ -630,10 +817,10 @@ function playbackEntry(context: DocumentWindow, project: string, resource: strin
   return entry;
 }
 
-function playbackTracks(context: DocumentWindow, url: unknown) {
+function playbackTracks(context: DocumentWindow, url: unknown, kind?: PlaybackKind) {
   const grant = typeof url === "string" ? context.playback.get(url) : undefined;
   const project = context.activeProject;
-  if (typeof url !== "string" || grant?.kind !== "video" || !project)
+  if (typeof url !== "string" || !grant || (kind && grant.kind !== kind) || !project)
     throw new Error(t("媒体预览参数无效。"));
   if (!grant.tracks) {
     const entry = playbackEntry(context, project, grant.resource, url);
@@ -648,17 +835,19 @@ const counts: Record<keyof MdkCommands, [number, number]> = {
   configurePublication: [3, 4],
   saveMdkPublication: [3, 3],
   saveMarkdownCopy: [3, 4],
-  planPublication: [2, 4],
-  previewPdf: [2, 4],
-  exportPublication: [4, 6],
+  planPublication: [2, 5],
+  previewPdf: [2, 5],
+  exportPublication: [4, 7],
   create: [2, 2],
   open: [1, 1],
   readEntry: [2, 2],
   saveEntry: [3, 3],
-  addEntry: [2, 3],
+  addEntry: [2, 5],
   addGroup: [2, 3],
   indexFile: [2, 2],
   deleteEntry: [2, 2],
+  inspectDeletion: [3, 3],
+  deleteProjectFiles: [3, 3],
   renameEntry: [3, 3],
   reorderEntries: [2, 2],
   splitEntry: [2, 2],
@@ -671,17 +860,22 @@ const counts: Record<keyof MdkCommands, [number, number]> = {
   extractResources: [3, 3],
   extractProjectFiles: [3, 3],
   insertResources: [3, 3],
+  selectMdxRoot:[1,1],
+  convertMdx: [2,3],
+  readMdxModule:[2,2],
+  listMdxFragments:[2,2],
   readText: [2, 2],
   readDocuments: [2, 2],
   saveText: [3, 3],
   addPublicationPreset: [3, 3],
   updateSettings: [2, 2],
-  export: [2, 4],
-  exportPlan: [1, 2],
+  export: [2, 5],
+  exportPlan: [1, 3],
   saveSnapshot: [2, 2],
+  inspectMdxCopy: [4, 4],
   copyDraft: [3, 3],
   readingUnits: [1, 1],
-  validate: [1, 1],
+  validate: [1, 2],
   readMode: [1, 1],
   readResource: [2, 2],
   setMode: [2, 2],
@@ -730,6 +924,7 @@ function registerIpc() {
     if (action === "status") return updates.status();
     if (action === "check") return updates.check();
     if (action === "download") return updates.download();
+    if (action === "cancel-download") return updates.cancelDownload();
     if (action === "install") {
       const discarded: DiscardedUpdate[] = [];
       const result = await updates.install(() => prepareUpdate(discarded));
@@ -841,6 +1036,7 @@ function registerIpc() {
     context.access = undefined;
     closeProjectViewers(context);
     context.stopWatching?.();
+    context.stopMdxWatching?.();
     context.stopWatching = undefined;
     persistDocumentPosition(context);
     context.activeProject = "";
@@ -941,6 +1137,29 @@ function registerIpc() {
       throw new Error(t("禁止的导航协议。"));
     return shell.openExternal(url);
   });
+  ipcMain.handle("app:open-document-window", (event, target: DocumentTarget) => {
+    const context = verifySender(event);
+    const file = context.activeProject;
+    if (!file || typeof target?.path !== "string" || target.path.length > 4096)
+      throw new Error(t("文件链接无效。"));
+    const { path: name, line, column, fragment } = target;
+    validatePath(name);
+    if ((fragment !== undefined && (typeof fragment !== "string" || containsControl(fragment) || fragment.length > 8192)) ||
+        [line,column].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 1 || n > 67108864)))
+      throw new Error(t("文件链接无效。"));
+    if (isMarkdownFile(file)) {
+      if (!isMarkdownFile(name) || name.startsWith("state/")) throw new Error(t("文件链接无效。"));
+      const resolved = markdownFile.withMdxRoot(context.mdxRoot, () => markdownFile.resolveLocalMarkdownPath(file,name));
+      const stat = fs.lstatSync(resolved);
+      if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(resolved) !== resolved)
+        throw new Error(t("文件链接无效。"));
+      createWindow(resolved,fragment,false,{path:path.basename(resolved),line,column});
+    } else if (isMdkFile(file)) {
+      withAccess(windowAccess(context,file), () => mdk.validateDocumentTarget(file,name));
+      // A separate workspace goes through the normal open/unlock flow. No key or draft is transferred.
+      createWindow(file,fragment,false,{path:name,line,column});
+    } else throw new Error(t("文件链接无效。"));
+  });
   ipcMain.handle("app:open-markdown-link", async (event, href) => {
     const context = verifySender(event);
     if (typeof href !== "string" || !isMarkdownFile(context.activeProject))
@@ -949,7 +1168,7 @@ function registerIpc() {
       context.activeProject,
       href,
     );
-    if (isMarkdownFile(target.path)) createWindow(target.path, target.fragment);
+    if (isMarkdownFile(target.path)) createWindow(target.path, target.fragment, false, {path:path.basename(target.path)});
     else {
       const error = await shell.openPath(target.path);
       if (error) throw new Error(t("无法用默认应用打开文件：{0}", error));
@@ -999,9 +1218,9 @@ function registerIpc() {
   ipcMain.handle("app:playback-tracks", (event, url) =>
     playbackTracks(verifySender(event), url).info());
   ipcMain.handle("app:playback-subtitle", (event, url, index) =>
-    playbackTracks(verifySender(event), url).subtitle(index));
+    playbackTracks(verifySender(event), url, "video").subtitle(index));
   ipcMain.handle("app:playback-audio-track", (event, url, index, current) =>
-    playbackTracks(verifySender(event), url).switchAudio(index, current));
+    playbackTracks(verifySender(event), url, "video").switchAudio(index, current));
   ipcMain.handle("app:video-frame", (event, url: unknown, action: unknown, frame: unknown) => {
     const context = verifySender(event);
     const grant = typeof url === "string" ? context.playback.get(url) : undefined;
@@ -1019,7 +1238,7 @@ function registerIpc() {
     context.mediaWindows.set(key, result);
     result.once("closed", () => context.mediaWindows.delete(key));
   });
-  ipcMain.handle("app:open-media", (event, project, resource, kind) => {
+  ipcMain.handle("app:open-media", (event, project, resource, kind, playback: unknown) => {
     const context = verifySender(event);
     assertApproved(context, project);
     if (
@@ -1027,9 +1246,12 @@ function registerIpc() {
       typeof resource !== "string" || resource.length > 65535 ||
       (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "attachment")
     ) throw new Error(t("媒体预览参数无效。"));
+    if (playback !== undefined && ((kind !== "audio" && kind !== "video") || !isPlaybackSnapshot(playback)))
+      throw new Error(t("媒体预览参数无效。"));
     const key = `${kind}:${resource}`;
     const existing = context.mediaWindows.get(key);
     if (existing) {
+      if (playback) existing.webContents.send("media:transfer", playback);
       if (!process.env.MARDIKOR_HEADLESS) {
         if (existing.isMinimized()) existing.restore();
         existing.show();
@@ -1042,7 +1264,7 @@ function registerIpc() {
         : mdk.mdkAttachment(project, resource),
     );
     const window = openMediaWindow({
-      owner: context.window, project, resource, kind, entry, devUrl,
+      owner: context.window, project, resource, kind, entry, devUrl, playback,
       theme: state.preferences().appTheme ?? "light",
       restricted: !!windowAccess(context, project),
     });
@@ -1166,6 +1388,7 @@ function registerIpc() {
         if (
           index === 1 &&
           [
+            "convertMdx",
             "reorderEntries",
             "updateSettings",
             "saveSnapshot",
@@ -1183,6 +1406,9 @@ function registerIpc() {
         if (command === "insertResources" &&
             (index === 2 || (index === 1 && isPackagedResourceDrag(arg)))) return;
         if (
+          (index===1 && command==="validate") ||
+          (index===2 && command==="exportPlan") ||
+          (index===4 && command==="export") ||
           (index === 1 && command === "exportPlan") ||
           (index === 3 && command === "export")
         )
@@ -1191,7 +1417,9 @@ function registerIpc() {
           index === 1 &&
           (command === "extractResources" ||
             command === "extractProjectFiles" ||
-            command === "readDocuments")
+            command === "readDocuments" ||
+            command === "inspectDeletion" ||
+            command === "deleteProjectFiles")
         ) {
           if (
             !Array.isArray(arg) ||
@@ -1201,7 +1429,7 @@ function registerIpc() {
             throw new Error(t("IPC 参数类型或大小无效。"));
           return;
         }
-        if (index === 2 && command === "copyDraft") {
+        if ((index === 4 && (command === "planPublication" || command === "previewPdf")) || (index===6 && command==="exportPublication") || (index === 2 && command === "copyDraft")) {
           if (!arg || typeof arg !== "object") throw new Error(t("草稿无效。"));
           return;
         }
@@ -1209,11 +1437,13 @@ function registerIpc() {
           throw new Error(t("IPC 参数类型或大小无效。"));
       });
       assertApproved(context, args[0]);
+      if(command==="convertMdx" && args.length===3)assertApproved(context,args[2]);
       if (
         [
           "export",
           "exportPublication",
           "saveMarkdownCopy",
+          "inspectMdxCopy",
           "copyDraft",
           "pack",
           "unpack",
@@ -1231,6 +1461,7 @@ function registerIpc() {
         "addEntry",
         "addGroup",
         "deleteEntry",
+        "deleteProjectFiles",
         "renameEntry",
         "reorderEntries",
         "splitEntry",
@@ -1247,12 +1478,12 @@ function registerIpc() {
         "importResourcesTo",
         "saveSnapshot",
       ].includes(command);
-      const backgroundSave = command === "saveSnapshot";
+      const backgroundSave = command === "saveSnapshot" || command === "inspectMdxCopy" || command==="convertMdx" || (command==="open"&&isMdxFile(source));
       const threaded =
         context.pendingAccess?.file !== source &&
         (backgroundSave || (archiveTasks.has(command) && (command === "pack" || isMdkFile(source)) &&
           !windowAccess(context, source) &&
-          (command === "pack" || command === "saveMdkPublication" || largeArchive(source) ||
+          (command === "pack" || command === "saveMdkPublication" || command === "inspectDeletion" || largeArchive(source) ||
             (command === "importResource" && largeArchive(args[1] as string)))));
       if (
         mutating && !threaded && command !== "insertResources" && command !== "importResourcesTo" &&
@@ -1273,8 +1504,13 @@ function registerIpc() {
         exportPublication: handlers.exportPublication,
         create: markdownFile.createMarkdownFile,
         open: markdownFile.openMarkdownFile,
+        selectMdxRoot:handlers.selectMdxRoot,
+        convertMdx:mdk.convertMdx,
+        readMdxModule:handlers.readMdxModule,
+        listMdxFragments:handlers.listMdxFragments,
         readText: markdownFile.readMarkdownFile,
         saveSnapshot: markdownFile.saveMarkdownSnapshot,
+        inspectMdxCopy: handlers.inspectMdxCopy,
         copyDraft: markdownFile.copyMarkdownDraft,
         readResource: markdownFile.readMarkdownResource,
         insertResources: handlers.insertResources,
@@ -1296,9 +1532,9 @@ function registerIpc() {
         result = threaded
           ? await runArchiveTask(context, command as ArchiveTask, args,
               mutating ? revisions.get(source) : undefined, backgroundSave ? { access } : undefined)
-          : await withAccess(access, () =>
+          : await markdownFile.withMdxRoot(context.mdxRoot,()=>withAccess(access, () =>
           (handler as (...values: unknown[]) => unknown)(...args),
-        );
+        ));
       } catch (error) {
         if (opening) {
           context.pendingAccess?.key.fill(0);
@@ -1307,6 +1543,7 @@ function registerIpc() {
         throw error;
       }
       if (opening) {
+        if(context.activeProject!==source)context.mdxRoot=undefined;
         if (context.access !== access) context.access?.key.fill(0);
         if (context.pendingAccess !== access) context.pendingAccess?.key.fill(0);
         context.pendingAccess = undefined;
@@ -1315,11 +1552,13 @@ function registerIpc() {
         state.remember(
           args[0],
           !isMdkFile(source)
-            ? isMarkdownFile(source) ? "markdown" : "text"
+            ? isMdxFile(source) ? "mdx" : isMarkdownFile(source) ? "markdown" : "text"
             : (result as { mode: string }).mode,
         );
         watchActiveProject(context, source);
       }
+      if(result && isMdxFile(source) && (opening || command==="selectMdxRoot" || command==="saveSnapshot"))
+        watchMdxDependencies(context,source,(result as {sourceRevisions?:Record<string,string>}).sourceRevisions??{});
       if (
         result !== null &&
         (mutating || command === "open" || command === "create") &&
@@ -1349,6 +1588,7 @@ function registerIpc() {
           "open-project",
           "save-project",
           "save-markdown",
+          "save-mdx",
           "save-text",
           "save-pdf",
           "save-epub",
@@ -1371,29 +1611,31 @@ function registerIpc() {
             ]
           : kind === "save-text"
             ? [{ name: t("所有文件"), extensions: ["*"] }]
+            : kind === "save-mdx" ? [{ name: "MDX", extensions: ["mdx"] }]
             : kind === "save-markdown"
             ? [{ name: t("Markdown 文件"), extensions: ["md"] }]
             : kind === "open-project" || kind === "open-file"
               ? [
                   ...(kind === "open-file" ? [
                     { name: t("所有文件"), extensions: ["*"] },
-                    { name: t("图片和视频"), extensions: standaloneMediaExtensions },
-                  ] : [{ name: "Mardikor / Markdown", extensions: ["mdk", "mdke", "md"] }]),
+                    { name: t("图片、音频和视频"), extensions: standaloneMediaExtensions },
+                  ] : [{ name: "Mardikor / Markdown", extensions: ["mdk", "mdke", "md", "mdx"] }]),
                   { name: t("MDKE 分发包"), extensions: ["mdke"] },
                   { name: t("MDK 工程"), extensions: ["mdk"] },
                   { name: t("Markdown 文件"), extensions: ["md"] },
+                  { name: "MDX", extensions: ["mdx"] },
                 ]
               : [{ name: t("Mardikor 工程"), extensions: ["mdk"] }];
       let selected: string | undefined;
       if (
-        ["save-project", "save-markdown", "save-text", "save-pdf", "save-epub", "save-mdke"].includes(
+        ["save-project", "save-mdx", "save-markdown", "save-text", "save-pdf", "save-epub", "save-mdke"].includes(
           kind,
         )
       ) {
         const result = await dialog.showSaveDialog(context.window, {
           defaultPath:
             defaultPath ??
-            (kind === "save-markdown" ? t("未命名.md") : t("未命名.mdk")),
+            (kind === "save-mdx" ? "Untitled.mdx" : kind === "save-markdown" ? t("未命名.md") : t("未命名.mdk")),
           filters,
         });
         if (!result.canceled) selected = result.filePath;
@@ -1425,8 +1667,9 @@ function registerIpc() {
     const context = verifySender(event);
     const recent = state.recent();
     // Recent items can be added by another window after this one was created.
-    for (const file of recent)
-      context.approvedFiles.add(path.resolve(file.path));
+    if (!context.prewarming)
+      for (const file of recent)
+        context.approvedFiles.add(path.resolve(file.path));
     return recent;
   });
   ipcMain.handle("app:table-layouts", (event, file, change) => {
@@ -1457,12 +1700,22 @@ function registerIpc() {
   ipcMain.handle("app:system-fonts", (event) => listSystemFonts(verifySender(event).window.webContents));
   ipcMain.handle("app:startup", (event) => {
     const context = verifySender(event);
-    return { locale: appLocale(), hasDocument: !!context.queuedFile };
+    return {
+      locale: appLocale(),
+      hasDocument: !!context.queuedFile,
+      prewarming: context.prewarming,
+      windowsPrelaunch: process.platform === "win32",
+      windowsLoginStart: supportsLoginStart(),
+    };
   });
   ipcMain.handle("app:preferences", (event, value?: Preferences) => {
     verifySender(event);
+    const previous = state.preferences();
     const result = state.preferences(value);
     if (value) {
+      if (previous.startAtLogin !== result.startAtLogin)
+        setLoginStart(result.startAtLogin === true);
+      configurePrelaunch(result);
       for (const { window } of windows.values())
         if (!window.isDestroyed() && window.webContents.id !== event.sender.id)
           window.webContents.send("app:preferences-changed", result);
@@ -1509,32 +1762,89 @@ function registerIpc() {
   });
   ipcMain.on("app:ready", (event) => {
     const context = verifySender(event);
-    if (context.queuedFile) {
-      context.window.webContents.send(
-        "app:open-project",
-        context.queuedFile,
-        context.queuedFragment,
-      );
-      context.queuedFile = undefined;
-      context.queuedFragment = undefined;
-    }
+    context.rendererReady = true;
+    deliverOpen(context);
+  });
+  ipcMain.on("app:prewarm-ready", (event) => {
+    const context = verifySender(event);
+    if (context.prewarming) context.codeReady = true;
   });
 }
+
+function deliverOpen(context: DocumentWindow) {
+  if (!context.rendererReady || !context.queuedFile) return;
+  context.window.webContents.send("app:open-project", context.queuedFile, context.queuedFragment, context.queuedTarget);
+  context.queuedTarget = undefined;
+  context.queuedFile = undefined;
+  context.queuedFragment = undefined;
+}
+
+function configurePrelaunch(preferences: Preferences) {
+  prelaunch?.configure(preferences.backgroundPrelaunch === true ||
+    (loginLaunch && preferences.startAtLogin === true));
+}
+
+function openWorkspace(file?: string, fragment?: string) {
+  const warm = prelaunch?.takeWorkspace();
+  if (!warm) {
+    createWindow(file, fragment);
+    return;
+  }
+  warm.prewarming = false;
+  for (const recent of state.recent()) warm.approvedFiles.add(path.resolve(recent.path));
+  if (file) warm.approvedFiles.add(file);
+  warm.queuedFile = file;
+  warm.queuedFragment = fragment;
+  deliverOpen(warm);
+  warm.present();
+}
+
+function showWorkbench() {
+  const focused = BrowserWindow.getFocusedWindow();
+  const workspaces = [...windows.values()].filter((workspace) =>
+    !workspace.prewarming && !workspace.window.isDestroyed(),
+  );
+  const context = process.platform !== "win32" && focused
+    ? windows.get(focused.webContents.id)
+    : workspaces.find((workspace) => workspace.window === focused) ?? workspaces.at(-1);
+  const window = context?.window ??
+    (process.platform === "win32" ? undefined : focused ?? BrowserWindow.getAllWindows().at(-1));
+  if (!window || window.isDestroyed()) {
+    openWorkspace();
+    return;
+  }
+  if (context && !context.readyToShow) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
 function openStandaloneMedia(file: string, kind: ReturnType<typeof standaloneMediaKind>) {
   if (!kind) throw new Error(t("媒体预览参数无效。"));
   const resource = path.basename(file);
-  openMediaWindow({
-    project: file, resource, kind, entry: addedFile(resource, file), devUrl,
-    theme: state.preferences().appTheme ?? "light",
-  });
+  const entry = addedFile(resource, file);
+  const warm = prelaunch?.takeMedia();
+  try {
+    openMediaWindow({
+      project: file, resource, kind, entry, devUrl,
+      theme: state.preferences().appTheme ?? "light",
+    }, warm);
+  } catch (error) {
+    if (warm && !warm.window.isDestroyed()) warm.window.destroy();
+    throw error;
+  }
 }
 
 function openExternalFile(file: string) {
   const kind = standaloneMediaKind(file);
   if (!kind && !isSupportedDocument(file) && !markdownFile.canOpenSourceFile(file)) return false;
   const full = path.resolve(file);
-  if (!acceptingFiles) pendingFiles.push(full);
-  else if (!kind) createWindow(full);
+  if (!acceptingFiles) {
+    pendingFiles.push(full);
+    return true;
+  }
+  prelaunch?.schedule();
+  if (!kind) openWorkspace(full);
   else {
     try {
       openStandaloneMedia(full, kind);
@@ -1551,11 +1861,11 @@ function openArguments(argv: string[], workingDirectory = process.cwd()) {
       handled = true;
   return handled;
 }
-function createWindow(file?: string, fragment?: string) {
+function createWindow(file?: string, fragment?: string, prewarming = false, target?: DocumentTarget) {
   const previous = pendingWindowSize ?? state.windowSize();
   // Electron reveals a hidden window when maximizing it. Keep that native
   // transition transparent and start Chromium at the final window size.
-  const concealMaximize = Boolean(previous?.maximized && !process.env.MARDIKOR_HEADLESS && process.platform !== "linux");
+  const concealMaximize = Boolean(!prewarming && previous?.maximized && !process.env.MARDIKOR_HEADLESS && process.platform !== "linux");
   const focused = BrowserWindow.getFocusedWindow();
   const { workAreaSize } = focused
     ? screen.getDisplayMatching(focused.getBounds())
@@ -1593,13 +1903,25 @@ function createWindow(file?: string, fragment?: string) {
   });
   const context: DocumentWindow = {
     window,
+    prewarming,
+    isReady: () => Boolean(context.rendererReady && context.codeReady && context.readyToShow),
+    present: () => {
+      if (process.env.MARDIKOR_HEADLESS) return;
+      if (previous?.maximized && !window.isMaximized()) {
+        if (process.platform !== "linux") window.setOpacity(0);
+        window.maximize();
+      }
+      if (concealMaximize || previous?.maximized) window.setOpacity(1);
+      window.show();
+    },
     recoveryOwner: randomUUID(),
     dirty: false,
     activeProject: "",
     queuedFile: file,
     queuedFragment: fragment,
+    queuedTarget: target,
     approvedFiles: new Set(
-      state.recent().map((recent) => path.resolve(recent.path)),
+      prewarming ? [] : state.recent().map((recent) => path.resolve(recent.path)),
     ),
     revisions: new Map(),
     droppedFiles: new Map(),
@@ -1611,7 +1933,7 @@ function createWindow(file?: string, fragment?: string) {
   const id = window.webContents.id;
   windows.set(id, context);
   const rememberSize = () => {
-    if (window.isMinimized() || window.isFullScreen()) return;
+    if (context.prewarming || window.isMinimized() || window.isFullScreen()) return;
     const { width, height } = window.getNormalBounds();
     pendingWindowSize = { width, height, maximized: window.isMaximized() };
     clearTimeout(windowSizeTimer);
@@ -1620,7 +1942,10 @@ function createWindow(file?: string, fragment?: string) {
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("did-start-loading", () => closeProjectViewers(context));
-  window.webContents.session.protocol.handle(mediaScheme, (request) =>
+  const session = window.webContents.session;
+  session.protocol.handle("mdx-view",serveMdxFrame);
+  window.webContents.on("will-frame-navigate", event=>{ if(!event.isMainFrame && event.url!==mdxFrameUrl) event.preventDefault(); });
+  session.protocol.handle(mediaScheme, (request) =>
     servePreviewPlayback(context, request),
   );
   window.webContents.session.setPermissionRequestHandler(
@@ -1634,6 +1959,7 @@ function createWindow(file?: string, fragment?: string) {
   );
   window.webContents.session.webRequest.onHeadersReceived(
     (details, callback) => {
+      if(details.url===mdxFrameUrl) return callback({responseHeaders:details.responseHeaders});
       const script = devUrl ? "'self' 'unsafe-inline'" : "'self'";
       const connect = devUrl
         ? `${new URL(devUrl).origin} ${new URL(devUrl).origin.replace(/^http/, "ws")}`
@@ -1642,7 +1968,7 @@ function createWindow(file?: string, fragment?: string) {
         responseHeaders: {
           ...details.responseHeaders,
           "Content-Security-Policy": [
-            `default-src 'self'; script-src ${script}; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob: ${mediaScheme}:; font-src 'self' data: ${mediaScheme}:; connect-src ${connect}; object-src 'none'; base-uri 'none'; frame-src 'none'`,
+            `default-src 'self'; script-src ${script}; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ${mediaScheme}://preview; media-src 'self' data: blob: ${mediaScheme}:; font-src 'self' data: ${mediaScheme}:; connect-src ${connect}; object-src 'none'; base-uri 'none'; frame-src mdx-view://runtime`,
           ],
         },
       });
@@ -1673,6 +1999,12 @@ function createWindow(file?: string, fragment?: string) {
     }
   });
   window.on("closed", () => {
+    windows.delete(id);
+    session.protocol.unhandle("mdx-view");
+    session.protocol.unhandle(mediaScheme);
+    session.setPermissionRequestHandler(null);
+    session.setPermissionCheckHandler(null);
+    session.webRequest.onHeadersReceived(null);
     persistDocumentPosition(context);
     if (context.archiveJob) Atomics.compareExchange(context.archiveJob, 0, 0, 1);
     closeProjectViewers(context);
@@ -1680,18 +2012,17 @@ function createWindow(file?: string, fragment?: string) {
     context.access?.key.fill(0);
     context.pendingAccess?.key.fill(0);
     context.stopWatching?.();
+    context.stopMdxWatching?.();
     persistWindowSize();
     for (const pending of updateSaves.values())
       if (pending.sender === id) pending.finish(false);
-    windows.delete(id);
     state.releaseRecovery(context.recoveryOwner);
   });
   window.once("ready-to-show", () => {
-    if (previous?.maximized && !concealMaximize) window.maximize();
     context.readyToShow = true;
-    if (!process.env.MARDIKOR_HEADLESS) {
-      if (concealMaximize) window.setOpacity(1);
-      window.show();
+    if (!context.prewarming) {
+      if (previous?.maximized && process.env.MARDIKOR_HEADLESS) window.maximize();
+      context.present();
     }
     window.on("resize", rememberSize);
     const maximizedChanged = () => {
@@ -1703,29 +2034,28 @@ function createWindow(file?: string, fragment?: string) {
     window.webContents.send("app:window-maximized", window.isMaximized());
   });
   window.webContents.on("did-start-loading", () => {
+    context.rendererReady = false;
+    context.codeReady = false;
     context.queuedFile ??= context.activeProject || undefined;
   });
+  window.webContents.on("render-process-gone", () => {
+    if (context.prewarming) window.destroy();
+  });
   if (concealMaximize) window.maximize();
-  if (devUrl) void window.loadURL(devUrl);
-  else void window.loadFile(rendererFile);
+  void (devUrl ? window.loadURL(devUrl) : window.loadFile(rendererFile)).catch((error) => {
+    if (window.isDestroyed()) return;
+    if (context.prewarming) window.destroy();
+    else console.error(error);
+  });
+  return context;
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", (_event, argv, workingDirectory) => {
-    if (!openArguments(argv, workingDirectory) && acceptingFiles) {
-      const window =
-        BrowserWindow.getFocusedWindow() ??
-        [...windows.values()].at(-1)?.window ??
-        BrowserWindow.getAllWindows().at(-1);
-      if (window) {
-        const context = windows.get(window.webContents.id);
-        if (context && !context.readyToShow) return;
-        if (window.isMinimized()) window.restore();
-        window.show();
-        window.focus();
-      } else createWindow();
-    }
+    if (openArguments(argv, workingDirectory) || argv.includes(prelaunchArgument)) return;
+    if (acceptingFiles) showWorkbench();
+    else pendingForeground = true;
   });
   app.on("open-file", (event, file) => {
     event.preventDefault();
@@ -1770,14 +2100,21 @@ else {
       );
       Menu.setApplicationMenu(null);
       registerIpc();
+      if (process.platform === "win32") {
+        prelaunch = new Prelaunch(showWorkbench,
+          () => createWindow(undefined, undefined, true),
+          () => createMediaWindowShell({ devUrl, theme: state.preferences().appTheme ?? "light" }),
+        );
+        configurePrelaunch(state.preferences());
+      }
       // Queue all launch arguments before creating windows so no early OS open
       // event or second-instance request can overwrite another pending document.
       openArguments(process.argv);
       acceptingFiles = true;
       const files = pendingFiles.splice(0);
       for (const file of files) openExternalFile(file);
-      if (!files.length) createWindow();
-      else if (!BrowserWindow.getAllWindows().length && process.platform !== "darwin") app.quit();
+      if (pendingForeground || (!files.length && !loginLaunch)) showWorkbench();
+      else if (!BrowserWindow.getAllWindows().length && !prelaunch?.resident && process.platform !== "darwin") app.quit();
       if (app.isPackaged && !process.env.MARDIKOR_HEADLESS) {
         setTimeout(() => void updates.automatic(), 5000).unref();
         setInterval(
@@ -1796,9 +2133,10 @@ else {
       app.quit();
     });
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (process.platform !== "darwin" && !prelaunch?.resident) app.quit();
   });
   app.on("will-quit", (event) => {
+    prelaunch?.dispose();
     const pending = pendingMediaTrackCleanup();
     if (!pending) return;
     event.preventDefault();

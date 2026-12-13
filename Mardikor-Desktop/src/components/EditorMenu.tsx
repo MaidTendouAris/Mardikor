@@ -1,9 +1,10 @@
 import { t } from "../../shared/i18n";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 export interface EditorMenuItem {
   id: string;
   label: string;
+  icon?: ReactNode;
   shortcut?: string;
   disabled?: boolean;
   separator?: boolean;
@@ -19,6 +20,7 @@ export function EditorMenu({
   ariaLabel,
   container,
   className,
+  style,
 }: {
   x: number;
   y: number;
@@ -29,6 +31,7 @@ export function EditorMenu({
   ariaLabel?: string;
   container?: Element;
   className?: string;
+  style?: CSSProperties;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -77,7 +80,8 @@ export function EditorMenu({
                     (event.key === "ArrowDown" ? 1 : -1) +
                     buttons.length) %
                   buttons.length;
-        buttons[index]?.focus({ preventScroll: true });
+        // A menu taller than a compact window must scroll its focused item into view.
+        buttons[index]?.focus({ preventScroll: node.scrollHeight <= node.clientHeight });
       }
     };
     window.addEventListener("pointerdown", pointer, true);
@@ -97,7 +101,7 @@ export function EditorMenu({
       ref={menu}
       role="menu"
       aria-label={ariaLabel ?? t("正文右键菜单")}
-      style={{ left: x, top: y }}
+      style={{ ...style, left: x, top: y }}
     >
       {items.map((item) => (
         <div key={item.id}>
@@ -105,6 +109,8 @@ export function EditorMenu({
           <button
             type="button"
             role="menuitem"
+            aria-label={item.icon ? item.label : undefined}
+            aria-keyshortcuts={item.icon ? item.shortcut?.replace("Ctrl+", "Control+") : undefined}
             disabled={item.disabled}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
@@ -112,6 +118,7 @@ export function EditorMenu({
               item.run();
             }}
           >
+            {item.icon}
             <span>{item.label}</span>
             {item.shortcut && <kbd>{item.shortcut}</kbd>}
           </button>

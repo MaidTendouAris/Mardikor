@@ -1,5 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 import * as mdk from "./mdk";
+import { withMdxRoot, openMarkdownFile, saveMarkdownSnapshot, inspectMdxCopy } from "./markdown-file";
 import { setAppLocale, type AppLocale } from "../shared/i18n";
 import { archiveCheckpoint, withArchiveOperation } from "./archive-operation";
 import path from "node:path";
@@ -11,10 +12,14 @@ import { isMdkFile } from "../shared/workspace";
 const methods = {
   open: mdk.openMdkProject,
   validate: mdk.validateMdk,
+  convertMdx:mdk.convertMdx,
   saveSnapshot: mdk.saveMdkSnapshot,
+  inspectMdxCopy,
   copyDraft: mdk.copyMdkDraft,
   importResource: mdk.importMdkResource,
   importMarkdown: mdk.importMdkMarkdown,
+  inspectDeletion: mdk.inspectProjectDeletion,
+  deleteProjectFiles: mdk.deleteProjectFiles,
   packFont: (file: string, name: string, bytes: Uint8Array, revision: string, license?: Uint8Array) =>
     mdk.packMdkFont(file, name, Buffer.from(bytes), revision, license && Buffer.from(license)),
   saveMdkPublication: mdk.saveMdkPublication,
@@ -71,8 +76,8 @@ setAppLocale(locale);
 async function run() {
   try {
     if (access) await initEnvelopeCrypto();
-    const execute = task === "saveSnapshot" && !isMdkFile(args[0] as string)
-      ? (await import("./markdown-file")).saveMarkdownSnapshot
+    const execute = !isMdkFile(args[0] as string) && task==="open" ? openMarkdownFile : task === "saveSnapshot" && !isMdkFile(args[0] as string)
+      ? saveMarkdownSnapshot
       : methods[task];
     const result = withAccess(access, () => withArchiveOperation(
       new Int32Array(progress),
@@ -98,4 +103,4 @@ async function run() {
     access?.key.fill(0);
   }
 }
-void run();
+void withMdxRoot(workerData.mdxRoot,run);

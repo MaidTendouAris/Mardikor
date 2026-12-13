@@ -37,7 +37,7 @@ const usage = `用法：mardikor <命令> <工程.mdk> [参数] [选项]
   new <工程> [--mode default|book|comic]
   list <工程>
   convert <输出工程.mdk> <源文件.md>
-  clean <工程> <包内文稿路径> [--review suggested|original]
+  clean <工程> <包内 .md 文稿路径> [--review suggested|original]
   references <工程> <包内文稿路径>
   rename-resource <工程> <包内资源路径> <新名称> --if-revision <修订号>
   pack <输出工程> <解包目录>
@@ -47,7 +47,7 @@ const usage = `用法：mardikor <命令> <工程.mdk> [参数] [选项]
   read <工程> <文稿ID>
   write <工程> <文稿ID> --if-revision <修订号> [--from <文件>] [--encoding <编码>]
   edit <工程> <文稿ID> [--editor <可执行文件>] [--editor-arg <参数>]
-  add <工程> <文件名> --if-revision <修订号> [--after <文稿ID>] [--title <显示名>]
+  add <工程> <文件名.md 或通用模式的文件名.mdx> --if-revision <修订号> [--after <文稿ID>] [--title <显示名>]
   group <工程> <分组名称> --if-revision <修订号> [--parent <节点ID>]
   rename <工程> <正文ID或节点ID> <文件名> --if-revision <修订号>
   remove <工程> <文稿ID> --if-revision <修订号>
@@ -652,7 +652,7 @@ async function run(args: string[]) {
         case "clean": {
           const choice = values.review;
           if (choice !== undefined && choice !== "suggested" && choice !== "original") throw new UsageError("--review 必须是 suggested 或 original。");
-          if (!first.startsWith("markdown/") || !first.endsWith(".md")) throw new UsageError("请指定工程内的 Markdown 文稿路径。");
+          if (!first.startsWith("markdown/") || !first.endsWith(".md")) throw new UsageError("clean 仅接受 markdown/ 下的 .md 文稿，不支持 MDX。");
           const project = mdk.openMdkProject(file);
           if (project.readonly) throw new Error("工程含未支持的必需能力。");
           const result = cleanMarkdown(mdk.readMdkTextFile(file, first).content, project.settings.markdownFeatures ?? [], choice);

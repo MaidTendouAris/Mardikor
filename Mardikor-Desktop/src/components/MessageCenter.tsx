@@ -11,6 +11,7 @@ import {
 import { createPortal } from "react-dom";
 import { Bell, Check, CircleAlert, Info, TriangleAlert, X } from "lucide-react";
 import { appLocale, t } from "../../shared/i18n";
+import { isMdxPreviewHint } from "../../shared/mdx-runtime";
 import { sourceIssue } from "../../shared/source-diagnostics";
 import type { ValidationIssue } from "../../shared/mdk";
 import {
@@ -121,21 +122,35 @@ export const SourceIssueMessage = memo(function SourceIssueMessage({
 
 export const IssueMessage = memo(function IssueMessage({
   issues,
+  projectDiagnostics,
+  mdxDiagnostics,
+  activePath,
   source,
   readonly,
   issueFiles,
   onOpen,
 }: {
   issues: ValidationIssue[];
+  projectDiagnostics?: boolean;
+  mdxDiagnostics?: ValidationIssue[];
+  activePath?: string;
   source: string;
   readonly?: boolean;
   issueFiles: ReadonlySet<string>;
   onOpen: OpenIssue;
 }) {
-  const problems = useMemo(
-    () => issues.filter((issue) => issue.severity !== "info"),
-    [issues],
-  );
+  const problems = useMemo(() => {
+    const visible = issues.filter((issue) => issue.severity !== "info");
+    // Only the workspace filters preview hints. Delivery and publication keep the full report.
+    if (!projectDiagnostics) return visible;
+    const saved = visible.filter(issue => !isMdxPreviewHint(issue) &&
+      !(mdxDiagnostics && issue.code.startsWith("app.mardikor.mdx.") &&
+        (issue.location?.path ?? issue.path) === activePath));
+    const live = mdxDiagnostics?.filter(issue => issue.status === "fail" &&
+      !saved.some(item => item.code === issue.code && item.path === issue.path &&
+        item.location?.line === issue.location?.line)) ?? [];
+    return [...saved, ...live];
+  }, [issues, projectDiagnostics, mdxDiagnostics, activePath]);
   const details = useMemo(
     () =>
       problems.map((issue) => {

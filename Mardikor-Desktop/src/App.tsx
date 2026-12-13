@@ -33,7 +33,7 @@ import { UpdateNotice, useAppUpdate } from "./components/AppUpdate";
 import type { Preferences, RecentProject } from "../shared/desktop";
 import type { MdkProject } from "../shared/mdk";
 import type { ArchiveProgress } from "../shared/archive-operation";
-import { isMarkdownFile } from "../shared/workspace";
+import { isStandaloneManuscript as isMarkdownFile, isMdxFile } from "../shared/workspace";
 import { standaloneMediaKind } from "../shared/media-viewer";
 import {
   defaultReadingPreferences,
@@ -53,6 +53,7 @@ const AppSettings = lazy(async () => ({
 }));
 
 const modes = [
+  { value: "mdx", title: "MDX" },
   { value: "markdown", title: t("单 Markdown 工程") },
   {
     value: "00",
@@ -68,10 +69,18 @@ const modes = [
   },
 ];
 
-export default function App() {
+export default function App({
+  windowsPrelaunch,
+  windowsLoginStart,
+}: Pick<import("../shared/desktop").WindowStartup, "windowsPrelaunch" | "windowsLoginStart">) {
   const update = useAppUpdate();
   const [page, setPage] = useState<Page>("home");
-  const openSettings = useCallback(() => setPage("settings"), []);
+  const [showUpdate, setShowUpdate] = useState(false);
+  const openUpdateSettings = useCallback(() => {
+    setShowUpdate(true);
+    setPage("settings");
+  }, []);
+  const clearUpdateReveal = useCallback(() => setShowUpdate(false), []);
   const [settingsDraft, setSettingsDraft] = useState<AppSettingsDraft>({});
   const [documentProject, setDocumentProject] = useState<{
     file: string;
@@ -82,6 +91,7 @@ export default function App() {
   const Workspace = documentProject?.Workspace;
   const [generation, setGeneration] = useState(0);
   const [initialView, setInitialView] = useState<EditorTab>("preview");
+  const [initialTarget, setInitialTarget] = useState<import("../shared/desktop").DocumentTarget>();
   const [initialFragment, setInitialFragment] = useState<string>();
   const [mode, setMode] = useState("00");
   const [recent, setRecent] = useState<RecentProject[]>([]);
@@ -196,6 +206,7 @@ export default function App() {
     file: string,
     view: EditorTab = "preview",
     fragment?: string,
+    target?: import("../shared/desktop").DocumentTarget,
   ) {
     if (workspace.current && !(await workspace.current.flush())) return;
     if (!isMarkdownFile(file)) {
@@ -224,6 +235,7 @@ export default function App() {
     setDocumentProject({ file, project, Workspace });
     setInitialView(view);
     setInitialFragment(fragment);
+    setInitialTarget(target);
     setGeneration((n) => n + 1);
     setPage("editor");
     setIsDirty(false);
@@ -257,15 +269,16 @@ export default function App() {
   );
   useEffect(
     () =>
-      window.mardikor?.onOpenProject((file, fragment) => {
+      window.mardikor?.onOpenProject((file, fragment, target) => {
         void run(async () => {
           await preferencesReady.current;
           await activateRef.current(
             file,
-            fragment
+            target?.line ? "source" : target || fragment
               ? "preview"
               : (preferencesRef.current.externalOpenView ?? "preview"),
             fragment,
+            target,
           );
         });
       }),
@@ -429,12 +442,13 @@ export default function App() {
   }
   async function createProject() {
     if (workspace.current && !(await workspace.current.flush())) return;
-    const single = mode === "markdown";
+    const single = mode === "markdown" || mode === "mdx";
     const file = await desktop().dialog(
-      single ? "save-markdown" : "save-project",
-      single ? t("未命名.md") : t("未命名.mdk"),
+      mode === "mdx" ? "save-mdx" : single ? "save-markdown" : "save-project",
+      mode === "mdx" ? "Untitled.mdx" : single ? t("未命名.md") : t("未命名.mdk"),
     );
     if (!file) return;
+    if ((mode === "mdx") !== isMdxFile(file)) throw new Error(t("文件扩展名与所选格式不匹配。"));
     if (single && !isMarkdownFile(file))
       throw new Error(t("单 Markdown 工程请使用 .md 扩展名。"));
     await desktop().invoke("create", file, single ? "00" : mode);
@@ -614,7 +628,7 @@ export default function App() {
                         <DocumentIcon mode={item.value} />
                         <span>{item.title}</span>
                         <code>
-                          {item.value === "markdown" ? ".md" : item.value}
+                          {item.value === "markdown" ? ".md" : item.value==="mdx"?".mdx":item.value}
                         </code>
                       </label>
                     ))}
@@ -634,7 +648,7 @@ export default function App() {
                   </button>
                   <button
                     className="button"
-                    disabled={busy || mode === "markdown"}
+                    disabled={busy || mode === "markdown" || mode === "mdx"}
                     onClick={() => void run(packDirectory)}
                   >
                     {t("打包已解包的 MDK 目录")}
@@ -716,6 +730,7 @@ export default function App() {
                 initialProject={documentProject?.project}
                 initialView={initialView}
                 initialFragment={initialFragment}
+                initialTarget={initialTarget}
                 visible={page === "editor"}
                 showEditor={() => setPage("editor")}
                 preferences={preferences}
@@ -752,18 +767,22 @@ export default function App() {
             <Suspense fallback={busy ? null : progress}>
               <AppSettings
                 value={preferences}
+                windowsPrelaunch={windowsPrelaunch}
+                windowsLoginStart={windowsLoginStart}
                 draftState={settingsDraft}
                 onDraftChange={setSettingsDraft}
                 onChange={receivePreferences}
                 notify={notify}
                 update={update}
+                showUpdate={showUpdate}
+                onShowUpdate={clearUpdateReveal}
               />
             </Suspense>
           )}
         </main>
         {busy && progress}
         {request && <Modal key={request.title} request={request} close={() => setRequest(null)} />}
-        <UpdateNotice status={update} onOpen={openSettings} />
+        <UpdateNotice status={update} onOpen={openUpdateSettings} />
       </div>
       {processingEnvelope && (
         <div className="update-preparing" role="dialog" aria-label={t("正在处理封装")}>

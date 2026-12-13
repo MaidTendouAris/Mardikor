@@ -1,4 +1,5 @@
 import type { ReviewChoice } from "../shared/markdown-features";
+import { withMdxRoot } from "./markdown-file";
 import { parentPort, workerData } from "node:worker_threads";
 import { withAccess, type AccessSession } from "./access-session";
 import { initEnvelopeCrypto } from "./envelope";
@@ -41,6 +42,8 @@ export type PublicationWork =
       format: PublicationFormat;
       presetId?: string;
       reviewChoice?: ReviewChoice;
+      mdxRoot?:import("./markdown-file").MdxRoot;
+      draft?:import('../shared/mdk').SaveSnapshot;
       engine: string;
       assetDirectory: string;
       configuration: PublicationConfiguration | null;
@@ -67,7 +70,7 @@ async function run(work: PublicationWork) {
           }
         },
     };
-    const input = withAccess(work.access, () => publicationSource(work.file, work.format, runtime, work.presetId));
+    const input = withAccess(work.access, () => publicationSource(work.file, work.format, runtime, work.presetId,work.draft));
     const font = systemFontName((input.resolved?.settings ?? input.source.project.settings).appearance.font_family);
     const systemFont = font && (work.format === "pdf" || input.resolved?.publication.epub.embed_font)
       ? await new Promise<SystemFontData>((resolve) => {
@@ -274,7 +277,7 @@ const { work, locale } = deserialize(workerData) as {
   locale: AppLocale;
 };
 setAppLocale(locale);
-void run(work).then(
+void withMdxRoot(work.kind==="prepare"?work.mdxRoot:undefined,()=>run(work)).then(
   (value) => parentPort!.postMessage(serialize(value)),
   (error) => {
     throw error;

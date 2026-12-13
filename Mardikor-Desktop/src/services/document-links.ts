@@ -40,14 +40,20 @@ export function handlePreviewCodeClick(
     button.setAttribute("aria-pressed", String(wrap));
   } else {
     const code = block.querySelector("pre > code");
-    if (code) void desktop().edit("copy-text", code.textContent ?? "").then(() => {
-      button.dataset.copied = "true";
-      button.setAttribute("aria-label", t("已复制"));
-      setTimeout(() => {
-        delete button.dataset.copied;
-        button.setAttribute("aria-label", t("复制"));
-      }, 1500);
-    }, (error) => onError(String(error)));
+    if (code)
+      void desktop()
+        .edit("copy-text", code.textContent ?? "")
+        .then(
+          () => {
+            button.dataset.copied = "true";
+            button.setAttribute("aria-label", t("已复制"));
+            setTimeout(() => {
+              delete button.dataset.copied;
+              button.setAttribute("aria-label", t("复制"));
+            }, 1500);
+          },
+          (error) => onError(String(error)),
+        );
   }
   return true;
 }
@@ -67,7 +73,7 @@ export function followPreviewLink(
   if (!href || href === "#") return;
   const root = anchor.closest("article") ?? event.currentTarget;
   if (href.startsWith("#")) {
-    scrollToFragment(root, href.slice(1));
+    findPreviewFragment(root, href.slice(1))?.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
   const target = resolveReference(source, href);
@@ -75,6 +81,12 @@ export function followPreviewLink(
     void desktop()
       .openExternal(target.url)
       .catch((error) => onError(String(error)));
+  } else if (target.kind === "local" && target.path === source) {
+    const fragment = target.suffix.split("#")[1];
+    if (fragment)
+      findPreviewFragment(root, fragment)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  } else if (standalone && target.kind === "local" && /\.mdx?$/i.test(target.path)) {
+    openFile(target.path, target.suffix.split("#")[1]);
   } else if (standalone) {
     void desktop()
       .openMarkdownLink(href)
@@ -82,7 +94,6 @@ export function followPreviewLink(
   } else if (target.kind === "local") {
     const hash = target.suffix.indexOf("#");
     const fragment = hash < 0 ? undefined : target.suffix.slice(hash + 1);
-    if (target.path === source && fragment) scrollToFragment(root, fragment);
-    else openFile(target.path, fragment);
+    openFile(target.path, fragment);
   }
 }

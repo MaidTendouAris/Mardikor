@@ -357,6 +357,8 @@ export function publicationRuntime(
   outputRevision: (file: string) => string | null,
   progress?: (stage: PublicationStage) => void,
   readFont?: ReadFont,
+  draft?:import("../shared/mdk").SaveSnapshot,
+  mdxRoot?:import("./markdown-file").MdxRoot,
 ): PublicationRuntime {
   const assets = path.join(app.getAppPath(), "assets/export");
   const manifest = JSON.parse(
@@ -371,7 +373,7 @@ export function publicationRuntime(
     progress,
     prepare: (file, format, presetId, reviewChoice) =>
       runWorker<PreparedPublication>({
-        kind: "prepare",
+        kind: "prepare",draft,mdxRoot,
         file,
         format,
         presetId,

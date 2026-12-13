@@ -45,17 +45,13 @@ export function explicitHeadingId(token: Token | undefined): string | undefined 
   return token?.meta?.authorId;
 }
 
-export function v2HeadingAnchors(tokens: Token[]) {
+export function headingAnchorAllocator() {
   const whiteSpace =
     // oxlint-disable-next-line eslint/no-control-regex -- Unicode 15.1 White_Space includes TAB, LF, VT, FF, CR and NEL.
     /[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/gu;
-  const used = new Set<string>(),
-    anchors = new Map<number, string>();
-  tokens.forEach((token, index) => {
-    if (token.type !== "heading_open") return;
-    const label = normalizeUnicode151(
-      headingText(tokens[index + 1]?.children ?? []),
-    )
+  const used = new Set<string>();
+  return (text: string) => {
+    const label = normalizeUnicode151(text)
       .replace(/[A-Z]/g, (value) => value.toLowerCase())
       .replace(whiteSpace, "-")
       .replace(outsideHeadingUnicode151, "")
@@ -65,7 +61,16 @@ export function v2HeadingAnchors(tokens: Token[]) {
     let id = base;
     for (let suffix = 2; used.has(id); suffix++) id = base + "-" + suffix;
     used.add(id);
-    anchors.set(index, id);
+    return id;
+  };
+}
+
+export function v2HeadingAnchors(tokens: Token[]) {
+  const anchors = new Map<number, string>();
+  const assign = headingAnchorAllocator();
+  tokens.forEach((token, index) => {
+    if (token.type !== "heading_open") return;
+    anchors.set(index, assign(headingText(tokens[index + 1]?.children ?? [])));
   });
   return anchors;
 }

@@ -26,6 +26,8 @@ import {
 import { BUFFERED_ENTRY_LIMIT, StoreEntry } from "./archive-io";
 import { requireDiskSpace } from "./archive-write";
 import { MediaTrackSession } from "./media-tracks";
+import { attachPlayerWindow } from "./player-window";
+import type { PlaybackSnapshot } from "../shared/playback";
 import {
   assertPassiveSvg,
   detectMediaType,
@@ -34,8 +36,6 @@ import {
 } from "./media";
 
 export const mediaScheme = "mardikor-media";
-const src = `${mediaScheme}://viewer/resource`;
-const coverSrc = `${mediaScheme}://viewer/cover`;
 
 type MediaWindowSource = {
   owner?: BrowserWindow;
@@ -142,6 +142,164 @@ export function serveMedia(
   });
 }
 
+export async function serveArtwork(request: Request, tracks: MediaTrackSession, signal: AbortSignal) {
+  const cover = await tracks.artwork();
+  return cover && !signal.aborted
+    ? serveMedia(request, { header: { size: cover.bytes.length }, data: cover.bytes }, cover.mime, signal)
+    : new Response(null, { status: 404 });
+}
+
+function mediaBounds(kind: AttachmentViewerKind, owner?: BrowserWindow) {
+  const { workArea } = owner
+    ? screen.getDisplayMatching(owner.getBounds())
+    : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const width = Math.min(workArea.width, kind === "audio" ? 800 : 1040);
+  const height = Math.min(workArea.height, kind === "audio" ? 500 : 740);
+  return {
+    x: Math.round(workArea.x + (workArea.width - width) / 2),
+    y: Math.round(workArea.y + (workArea.height - height) / 2),
+    width, height,
+  };
+}
+
+function mediaBackground(theme: AppTheme) {
+  return theme === "dark" ? "#141414" : theme === "warm" ? "#eee6d8" : "#f4f6fa";
+}
+
+export type MediaWindowShell = ReturnType<typeof createMediaWindowShell>;
+
+// The shell owns a fresh session. No media protocol or file is bound until publish.
+export function createMediaWindowShell({
+  owner,
+  devUrl,
+  theme,
+  kind = "video",
+}: Pick<MediaWindowSource, "owner" | "devUrl" | "theme"> & { kind?: AttachmentViewerKind }) {
+  const bounds = mediaBounds(kind, owner);
+  let assigned = false;
+  let rendererReady = false;
+  let painted = false;
+  let mounted = false;
+  let presented = false;
+  let mediaRequest: ((request: Request) => Promise<Response>) | undefined;
+  let resolveInfo!: (info: MediaViewerInfo | null) => void;
+  const info = new Promise<MediaViewerInfo | null>((resolve) => { resolveInfo = resolve; });
+  const window = new BrowserWindow({
+    title: "Mardikor",
+    icon: path.join(app.getAppPath(), "assets/icon.png"),
+    ...bounds,
+    minWidth: Math.min(bounds.width, 480),
+    minHeight: Math.min(bounds.height, kind === "audio" ? 144 : 300),
+    frame: false,
+    show: false,
+    backgroundColor: mediaBackground(theme),
+    webPreferences: {
+      preload: path.join(__dirname, "media-preload.cjs"),
+      partition: `media-${randomUUID()}`,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: process.env.MARDIKOR_HEADLESS !== "offscreen",
+      offscreen: process.env.MARDIKOR_HEADLESS === "offscreen",
+    },
+  });
+  const contents = window.webContents;
+  const session = contents.session;
+  // Chromium creates the renderer's URL loader when the page loads.
+  // Install an empty handler first and bind the file only when assigned.
+  session.protocol.handle(mediaScheme, (request) =>
+    mediaRequest?.(request) ?? new Response(null, { status: 404 }),
+  );
+  const file = path.join(__dirname, "../dist/media-viewer.html");
+  const url = devUrl
+    ? new URL("/media-viewer.html", devUrl).href
+    : pathToFileURL(file).href;
+  window.on("page-title-updated", (event) => event.preventDefault());
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (event) => event.preventDefault());
+  session.setPermissionRequestHandler((sender, permission, callback) => {
+    callback(sender === contents && assigned && permission === "fullscreen");
+  });
+  session.setPermissionCheckHandler(
+    (sender, permission) => sender === contents && assigned && permission === "fullscreen",
+  );
+  session.webRequest.onHeadersReceived({ urls: [url] }, (details, callback) => {
+    const script = devUrl ? "'self' 'unsafe-inline'" : "'self'";
+    const connect = devUrl
+      ? `'self' ${new URL(devUrl).origin.replace(/^http/, "ws")}`
+      : "'none'";
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        "Content-Security-Policy": [
+          `default-src 'self'; script-src ${script}; style-src 'self' 'unsafe-inline'; img-src ${mediaScheme}:; media-src ${mediaScheme}:; connect-src ${connect}; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`,
+        ],
+      },
+    });
+  });
+  function checkSender(event: Electron.IpcMainInvokeEvent) {
+    if (
+      event.senderFrame !== contents.mainFrame ||
+      event.senderFrame?.url !== url
+    )
+      throw new Error(t("不受信任的 IPC 来源。"));
+  }
+  contents.ipc.handle("media:info", (event) => {
+    checkSender(event);
+    return info;
+  });
+  contents.ipc.handle("media:ready", (event) => {
+    checkSender(event);
+    rendererReady = true;
+  });
+  contents.ipc.handle("media:present", (event) => {
+    checkSender(event);
+    mounted = true;
+    show();
+  });
+  function show() {
+    if (presented || !assigned || !painted || !mounted || process.env.MARDIKOR_HEADLESS) return;
+    presented = true;
+    window.show();
+  }
+  window.once("ready-to-show", () => {
+    painted = true;
+    show();
+  });
+  contents.on("render-process-gone", () => {
+    if (!assigned && !window.isDestroyed()) window.destroy();
+  });
+  window.once("closed", () => {
+    resolveInfo(null);
+    mediaRequest = undefined;
+    session.protocol.unhandle(mediaScheme);
+    session.setPermissionRequestHandler(null);
+    session.setPermissionCheckHandler(null);
+    session.webRequest.onHeadersReceived(null);
+  });
+  void (devUrl ? window.loadURL(url) : window.loadFile(file)).catch((error) => {
+    if (window.isDestroyed()) return;
+    window.destroy();
+    if (!assigned) return;
+    if (!owner) dialog.showErrorBox(t("无法打开媒体查看窗口。"), String(error));
+    else if (!owner.isDestroyed())
+      void dialog.showMessageBox(owner, {
+        type: "error",
+        message: t("无法打开媒体查看窗口。"),
+        detail: String(error),
+      });
+  });
+  return {
+    window, contents, checkSender,
+    isReady: () => rendererReady && painted && !assigned,
+    publish(next: MediaViewerInfo, request?: typeof mediaRequest) {
+      mediaRequest = request;
+      assigned = true;
+      resolveInfo(next);
+    },
+  };
+}
+
 export function openMediaWindow({
   owner,
   project,
@@ -151,11 +309,13 @@ export function openMediaWindow({
   theme,
   devUrl,
   restricted = false,
+  playback,
 }: MediaWindowSource & {
   kind: AttachmentViewerKind;
   entry: StoreEntry;
   restricted?: boolean;
-}) {
+  playback?: PlaybackSnapshot;
+}, shell?: MediaWindowShell) {
   const extensionMime = previewMediaMime(resource);
   const sample = entry.prefix(128 * 1024);
   const detected = detectMediaType(sample);
@@ -189,6 +349,9 @@ export function openMediaWindow({
       /* Opaque attachment. */
     }
   }
+  const mediaBase = `${mediaScheme}://viewer/${randomUUID()}`;
+  const src = `${mediaBase}/resource`;
+  const coverSrc = `${mediaBase}/cover`;
   const info: MediaViewerInfo = {
     kind,
     name: path.posix.basename(resource),
@@ -203,6 +366,8 @@ export function openMediaWindow({
           : "application/octet-stream"),
     src: available ? src : null,
     artwork: kind === "audio" && available ? coverSrc : undefined,
+    playback,
+    restricted,
     text: previewText,
     truncated,
     locale: appLocale(),
@@ -216,90 +381,27 @@ export function openMediaWindow({
         : kind === "audio"
           ? t("音频播放器")
           : t("附件详情");
-  const { workArea } = owner
-    ? screen.getDisplayMatching(owner.getBounds())
-    : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-  const width = Math.min(workArea.width, kind === "audio" ? 800 : 1040);
-  const height = Math.min(workArea.height, kind === "audio" ? 500 : 740);
-  const window = new BrowserWindow({
-    title: `${info.name} — ${title}`,
-    icon: path.join(app.getAppPath(), "assets/icon.png"),
-    x: Math.round(workArea.x + (workArea.width - width) / 2),
-    y: Math.round(workArea.y + (workArea.height - height) / 2),
-    width,
-    height,
-    minWidth: Math.min(width, 480),
-    minHeight: Math.min(height, kind === "audio" ? 144 : 300),
-    frame: false,
-    show: false,
-    backgroundColor:
-      theme === "dark" ? "#141414" : theme === "warm" ? "#eee6d8" : "#f4f6fa",
-    webPreferences: {
-      preload: path.join(__dirname, "media-preload.cjs"),
-      partition: `media-${randomUUID()}`,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      backgroundThrottling: process.env.MARDIKOR_HEADLESS !== "offscreen",
-      offscreen: process.env.MARDIKOR_HEADLESS === "offscreen",
-    },
-  });
-  const contents = window.webContents;
-  const session = contents.session;
-  const file = path.join(__dirname, "../dist/media-viewer.html");
-  const url = devUrl
-    ? new URL("/media-viewer.html", devUrl).href
-    : pathToFileURL(file).href;
-  contents.setWindowOpenHandler(() => ({ action: "deny" }));
-  contents.on("will-navigate", (event) => event.preventDefault());
-  session.setPermissionRequestHandler((sender, permission, callback) => {
-    callback(sender === contents && permission === "fullscreen");
-  });
-  session.setPermissionCheckHandler(
-    (sender, permission) => sender === contents && permission === "fullscreen",
-  );
-  session.webRequest.onHeadersReceived({ urls: [url] }, (details, callback) => {
-    const script = devUrl ? "'self' 'unsafe-inline'" : "'self'";
-    const connect = devUrl
-      ? `'self' ${new URL(devUrl).origin.replace(/^http/, "ws")}`
-      : "'none'";
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        "Content-Security-Policy": [
-          `default-src 'self'; script-src ${script}; style-src 'self' 'unsafe-inline'; img-src ${mediaScheme}:; media-src ${mediaScheme}:; connect-src ${connect}; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'`,
-        ],
-      },
-    });
-  });
+  const { window, contents, checkSender, publish } =
+    shell ?? createMediaWindowShell({ owner, devUrl, theme, kind });
+  if (shell) {
+    const bounds = mediaBounds(kind, owner);
+    window.setMinimumSize(Math.min(bounds.width, 480), Math.min(bounds.height, kind === "audio" ? 144 : 300));
+    window.setBounds(bounds);
+  }
+  window.setBackgroundColor(mediaBackground(theme));
+  window.setTitle(`${info.name} — ${title}`);
   const lifetime = new AbortController();
   const tracks = (kind === "video" || kind === "audio") && info.src
     ? new MediaTrackSession(() => entry, src, kind, lifetime.signal, restricted)
     : undefined;
-  if (info.src) session.protocol.handle(mediaScheme, async (request) => {
+  async function handleMediaRequest(request: Request) {
     if (request.url === src) return serveMedia(request, entry, info.mime, lifetime.signal);
-    if (request.url === info.artwork) {
-      const cover = await tracks?.artwork();
-      return cover && !lifetime.signal.aborted
-        ? serveMedia(request, { header: { size: cover.bytes.length }, data: cover.bytes }, cover.mime, lifetime.signal)
-        : new Response(null, { status: 404 });
-    }
+    if (tracks && request.url === info.artwork) return serveArtwork(request, tracks, lifetime.signal);
     const variant = tracks?.variant(request.url);
     return variant ? serveMedia(request, variant.entry, variant.mime, lifetime.signal)
       : new Response(null, { status: 404 });
-  });
-
-  function checkSender(event: Electron.IpcMainInvokeEvent) {
-    if (
-      event.senderFrame !== contents.mainFrame ||
-      event.senderFrame?.url !== url
-    )
-      throw new Error(t("不受信任的 IPC 来源。"));
   }
-  contents.ipc.handle("media:info", (event) => {
-    checkSender(event);
-    return info;
-  });
+
   function playbackTracks(event: Electron.IpcMainInvokeEvent) {
     checkSender(event);
     if (!tracks) throw new Error(t("媒体预览参数无效。"));
@@ -308,8 +410,16 @@ export function openMediaWindow({
   contents.ipc.handle("media:tracks", (event) => playbackTracks(event).info());
   contents.ipc.handle("media:subtitle", (event, index) => playbackTracks(event).subtitle(index));
   contents.ipc.handle("media:audio-track", (event, index, current) => playbackTracks(event).switchAudio(index, current));
+  const playerWindow = tracks && (kind === "audio" || kind === "video")
+    ? attachPlayerWindow(window, kind, checkSender) : undefined;
+  if (playerWindow) contents.ipc.handle("media:copy-statistics", (event, text: unknown) => {
+    checkSender(event);
+    if (typeof text !== "string" || text.length > 16384) throw new Error(t("媒体预览参数无效。"));
+    clipboard.writeText(text);
+  });
   contents.ipc.handle("media:window", (event, action: unknown) => {
     checkSender(event);
+    if (playerWindow && (action === "pin" || action === "compact")) return playerWindow(action);
     if (action === "minimize") window.minimize();
     else if (action === "maximize") {
       if (window.isMaximized()) window.unmaximize();
@@ -383,26 +493,8 @@ export function openMediaWindow({
   window.once("closed", () => {
     lifetime.abort();
     for (const frame of frameWindows) frame.destroy();
-    if (info.src) session.protocol.unhandle(mediaScheme);
-    session.setPermissionRequestHandler(null);
-    session.setPermissionCheckHandler(null);
-    session.webRequest.onHeadersReceived(null);
     if (Buffer.isBuffer(entry.data)) entry.data.fill(0);
   });
-  window.once("ready-to-show", () => {
-    if (!process.env.MARDIKOR_HEADLESS) window.show();
-  });
-  void (devUrl ? window.loadURL(url) : window.loadFile(file)).catch((error) => {
-    if (window.isDestroyed()) return;
-    window.destroy();
-    if (!owner)
-      dialog.showErrorBox(t("无法打开媒体查看窗口。"), String(error));
-    else if (!owner.isDestroyed())
-      void dialog.showMessageBox(owner, {
-        type: "error",
-        message: t("无法打开媒体查看窗口。"),
-        detail: String(error),
-      });
-  });
+  publish(info, info.src ? handleMediaRequest : undefined);
   return window;
 }

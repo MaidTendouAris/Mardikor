@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -19,6 +20,9 @@ import {
   Maximize,
   Minimize,
   Minus,
+  PictureInPicture2,
+  Pin,
+  PinOff,
   RotateCcw,
   RotateCw,
   Scan,
@@ -34,6 +38,7 @@ import {
   type MediaViewerApi,
   type MediaViewerInfo,
   type MediaWindowAction,
+  type PlayerWindowState,
 } from "../shared/media-viewer";
 import { EditorMenu } from "./components/EditorMenu";
 import { notify } from "./services/messages";
@@ -55,6 +60,12 @@ const initialView: View = { zoom: null, angle: 0, mirrored: false, x: 0, y: 0 };
 const initialSize: Size = { width: 0, height: 0 };
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value));
+
+function mediaSize(bytes: number) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const index = Math.min(units.length - 1, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
+  return (bytes / 1024 ** index).toLocaleString(appLocale(), { maximumFractionDigits: 1 }) + " " + units[index];
+}
 
 function imageLayout(view: View, natural: Size, area: Size) {
   const sideways = Math.abs(view.angle % 180) === 90;
@@ -137,6 +148,9 @@ function MediaViewer({
   info: MediaViewerInfo;
   api: MediaViewerApi;
 }) {
+  useLayoutEffect(() => {
+    void api.present().catch(() => {});
+  }, [api]);
   const stage = useRef<HTMLDivElement>(null);
   const image = useRef<HTMLImageElement>(null);
   const drag = useRef<{
@@ -154,6 +168,7 @@ function MediaViewer({
   const [ready, setReady] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [maximized, setMaximized] = useState(false);
+  const [{ compact, pinned }, setPlayerWindow] = useState<PlayerWindowState>({ compact: false, pinned: false });
   const [imageMenu, setImageMenu] = useState<{
     x: number;
     y: number;
@@ -281,6 +296,12 @@ function MediaViewer({
   function windowAction(action: MediaWindowAction) {
     void api
       .window(action)
+      .then((state) => {
+        if (!state) return;
+        setPlayerWindow(state);
+        if (state.compact) setDetails(false);
+        stage.current?.querySelector<HTMLElement>(".media-player")?.focus({ preventScroll: true });
+      })
       .catch((error) => notify(desktopErrorMessage(error), "error", info.name));
   }
   async function toggleFullscreen() {
@@ -362,6 +383,7 @@ function MediaViewer({
       className="media-viewer"
       data-kind={info.kind}
       data-fullscreen={fullscreen}
+      data-compact={compact && !fullscreen && !maximized || undefined}
       tabIndex={-1}
       onKeyDown={(event) => {
         if (event.defaultPrevented || (event.target as Element).closest(".message-center, .toast")) return;
@@ -427,16 +449,22 @@ function MediaViewer({
         <div className="media-viewer-filename">
           <h1 title={info.path}>{info.name}</h1>
           <p>
-            {new Intl.NumberFormat(appLocale(), {
-              notation: "compact",
-              maximumFractionDigits: 1,
-            }).format(info.bytes)}{" "}
-            {t("字节")}
+            {mediaSize(info.bytes)}
             {natural.width > 0 && ` · ${natural.width} × ${natural.height}`}
           </p>
         </div>
         <MessageCenter />
         <div className="window-controls">
+          {isPlayer && (!failed || compact || pinned) && <>
+            <Tool label={pinned ? t("取消置顶") : t("窗口置顶")} pressed={pinned}
+              onClick={() => windowAction("pin")}>
+              {pinned ? <PinOff size={15} /> : <Pin size={15} />}
+            </Tool>
+            <Tool label={compact ? t("恢复常规窗口") : t("迷你播放器")} pressed={compact}
+              onClick={() => windowAction("compact")}>
+              <PictureInPicture2 size={16} />
+            </Tool>
+          </>}
           <button
             type="button"
             aria-label={t("最小化")}
@@ -645,6 +673,11 @@ function MediaViewer({
           />
         ) : (
           <MediaPlayback kind={isVideo ? "video" : "audio"} label={info.name} src={info.src!}
+            viewer={api} initialPlayback={info.playback} restricted={info.restricted}
+            fileActions={[
+              { id: "info", icon: <Info size={16} />, label: t("附件详情"), separator: true, run: () => setDetails(true) },
+              { id: "save", icon: <Download size={16} />, label: t("另存原文件"), shortcut: "Ctrl+S", disabled: saving, run: () => void save() },
+            ]}
             artwork={info.artwork}
             onMetadata={metadata} onFailure={() => setFailed(true)}
             trackTools={{
@@ -666,6 +699,7 @@ function MediaViewer({
             className="media-viewer-status media-viewer-inspector"
             aria-label={t("附件详情")}
           >
+            <Tool label={t("关闭对话框")} onClick={() => setDetails(false)}><X size={16} /></Tool>
             <AttachmentDetails info={info} />
           </aside>
         )}
@@ -717,8 +751,9 @@ function MediaViewer({
 const root = createRoot(document.getElementById("app")!);
 const api = window.mardikorMedia;
 if (api) {
-  try {
-    const info = await api.info();
+  void api.ready().catch(() => {});
+  void api.info().then((info) => {
+    if (!info) return;
     setAppLocale(info.locale);
     document.documentElement.lang = info.locale;
     const scheme = matchMedia("(prefers-color-scheme: dark)");
@@ -733,9 +768,10 @@ if (api) {
     setTheme();
     if (info.theme === "system") scheme.addEventListener("change", setTheme);
     root.render(<MediaViewer info={info} api={api} />);
-  } catch (error) {
+  }).catch((error) => {
     root.render(<p role="alert">{desktopErrorMessage(error)}</p>);
-  }
+    void api.present().catch(() => {});
+  });
 } else {
   root.render(<p role="alert">{t("请通过桌面应用打开工程。")}</p>);
 }

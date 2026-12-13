@@ -1,3 +1,4 @@
+import { formatSource, lineActions, type SourceFormat } from "../services/source-format";
 import { t } from "../../shared/i18n";
 import {
   useEffect,
@@ -17,10 +18,14 @@ import * as monaco from "monaco-editor/editor";
 import "monaco-editor/features/register.all.js";
 import "monaco-editor/languages/definitions/register.all.js";
 import "monaco-editor/languages/features/json/register.js";
+import { registerMdx,closeMdxTag } from "../services/mdx-language";
 import { language as iniLanguage } from "monaco-editor/languages/definitions/ini/ini.js";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker&inline";
 import JsonWorker from "monaco-editor/languages/features/json/json.worker?worker&inline";
+import { isMdxPreviewHint } from "../../shared/mdx-runtime";
 import { sourceIssue } from "../../shared/source-diagnostics";
+import type { MdxAction } from "../../shared/mdx";
+import type { ValidationIssue } from "../../shared/mdk";
 import type { SourceLocation } from "../../shared/mdk";
 import type { ResolvedAppTheme } from "../../shared/desktop";
 
@@ -30,6 +35,18 @@ import type { ResolvedAppTheme } from "../../shared/desktop";
   getWorker: (_moduleId, label) =>
     label === "json" ? new JsonWorker() : new EditorWorker(),
 };
+function mdxTheme(keyword: string, attribute: string, string: string, number: string) {
+  return [
+    { token: "keyword.mdx", foreground: keyword },
+    { token: "tag.mdx", foreground: keyword },
+    { token: "attribute.name.mdx", foreground: attribute },
+    { token: "type.identifier.mdx", foreground: attribute },
+    { token: "attribute.value.mdx", foreground: string },
+    { token: "string.mdx", foreground: string },
+    { token: "variable.source.mdx", foreground: string },
+    { token: "number.mdx", foreground: number },
+  ];
+}
 monaco.editor.defineTheme("mdk-light", {
   base: "vs",
   inherit: true,
@@ -37,6 +54,7 @@ monaco.editor.defineTheme("mdk-light", {
     { token: "comment", foreground: "6b7f9e" },
     { token: "number", foreground: "2563eb" },
     { token: "metatag", foreground: "315b9e" },
+    ...mdxTheme("6d28b1", "155ea1", "147344", "ac4515"),
   ],
   colors: {
     "editor.background": "#ffffff",
@@ -47,7 +65,7 @@ monaco.editor.defineTheme("mdk-light", {
 monaco.editor.defineTheme("mdk-dark", {
   base: "vs-dark",
   inherit: true,
-  rules: [{ token: "comment", foreground: "a6a6a6" }],
+  rules: [{ token: "comment", foreground: "a6a6a6" }, ...mdxTheme("d2a4f8", "80ccff", "9cd5a9", "ffbb81")],
   colors: {
     "editor.background": "#141414",
     "editor.foreground": "#d4d4d4",
@@ -60,7 +78,7 @@ monaco.editor.defineTheme("mdk-dark", {
 monaco.editor.defineTheme("mdk-warm", {
   base: "vs",
   inherit: true,
-  rules: [{ token: "comment", foreground: "675748" }],
+  rules: [{ token: "comment", foreground: "675748" }, ...mdxTheme("78327c", "255991", "3d672c", "9a4314")],
   colors: {
     "editor.background": "#f8f2e5",
     "editor.foreground": "#443a2d",
@@ -68,6 +86,7 @@ monaco.editor.defineTheme("mdk-warm", {
     "editor.selectionBackground": "#dbeafe",
   },
 });
+registerMdx(monaco);
 monaco.languages.register({ id: "toml", extensions: [".toml"] });
 monaco.languages.setMonarchTokensProvider("toml", iniLanguage);
 monaco.languages.setLanguageConfiguration("toml", {
@@ -133,7 +152,8 @@ monaco.languages.registerCompletionItemProvider("toml", {
     };
   },
 });
-function language(path: string) {
+function language(path: string, mdx = false) {
+  if (/\.mdx$/i.test(path)) return mdx ? "mdx" : "plaintext";
   const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
   const languages = monaco.languages.getLanguages();
   const exact = languages.find((entry) =>
@@ -145,6 +165,8 @@ function language(path: string) {
 }
 
 export interface SourceEditorHandle {
+  formatMarkdown: (action: SourceFormat) => void;
+  mdxAction: (action:MdxAction, input:string, check:(candidate:string)=>Promise<void>)=>Promise<void>;
   insertMarkdown: (text: string) => void;
   focus: () => void;
   scrollTo: (ratio: number) => void;
@@ -230,12 +252,14 @@ export const SourceEditor = forwardRef<
     zoom: number;
     largeDocument?: boolean;
     mdkV2Mode?: string;
+    mdxEnabled?:boolean;
+    mdxIssues?:ValidationIssue[];
     resumeCursor?: { line: number; column: number };
     onChange: (value: string) => void;
-    onPosition: (line: number, column: number) => void;
+    onPosition: (line: number, column: number, selected: boolean) => void;
     onScroll?: (ratio: number, firstLine: number) => void;
     onViewportReady?: () => void;
-    reveal?: { path: string; line: number; key: number };
+    reveal?: { path: string; line: number; column?: number; key: number };
     diagnostic?: SourceLocation;
     findReveal?: SearchHit;
     findMatches?: FindMatches;
@@ -249,6 +273,7 @@ export const SourceEditor = forwardRef<
     theme,
     zoom,
     largeDocument,
+    mdxEnabled,mdxIssues,
     mdkV2Mode,
     resumeCursor,
     onChange,
@@ -362,6 +387,61 @@ export const SourceEditor = forwardRef<
   useImperativeHandle(
     ref,
     () => ({
+      formatMarkdown(action) {
+        const editor = instance.current, model = editor?.getModel(), selection = editor?.getSelection();
+        if (!model || !selection || !editor || editor.getOption(monaco.editor.EditorOption.readOnly)) return;
+        let range: monaco.IRange = selection;
+        if (lineActions.some(key => key === action)) {
+          const last = selection.endLineNumber - Number(selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber);
+          range = new monaco.Range(selection.startLineNumber, 1, last, model.getLineMaxColumn(last));
+        }
+        const edit = formatSource(action, model.getValueInRange(range));
+        let text = edit.text;
+        if (["table", "divider", "code"].includes(action)) {
+          if (range.startColumn > 1 || (range.startLineNumber > 1 && model.getLineContent(range.startLineNumber-1).trim()))
+            text = (range.startColumn > 1 ? "\n\n" : "\n") + text;
+          text += range.endColumn < model.getLineMaxColumn(range.endLineNumber) ? "\n\n" : "\n";
+        }
+        insertMarkdown(text.replace(/\r?\n/g, model.getEOL()), range, edit.placeholder);
+      },
+      async mdxAction(action, input, check) {
+        const editor = instance.current,
+          model = editor?.getModel(),
+          cursor = editor?.getPosition();
+        if (!editor || !model || !cursor || editor.getOption(monaco.editor.EditorOption.readOnly))
+          return;
+        const invalid = () =>
+          new Error(t("无法安全修改此处。请检查语法、绑定和静态属性，或直接编辑源码。"));
+        if (!editor.getSelection()?.isEmpty()) throw invalid();
+        const version = model.getVersionId();
+        const source = model.getValue();
+        const { mdxEdits, applyMdxEdits } = await import("../../shared/mdx");
+        const changes = mdxEdits(
+          callbacks.current.path,
+          source,
+          model.getOffsetAt(cursor),
+          action,
+          input,
+          true,
+        );
+        if (action === "include") await check(applyMdxEdits(source, changes));
+        if (
+          model !== editor.getModel() ||
+          version !== model.getVersionId() ||
+          editor.getOption(monaco.editor.EditorOption.readOnly)
+        )
+          throw invalid();
+        editor.pushUndoStop();
+        editor.executeEdits(
+          "mdx",
+          changes.map(({ start, end, text }) => ({
+            range: monaco.Range.fromPositions(model.getPositionAt(start), model.getPositionAt(end)),
+            text,
+          })),
+        );
+        editor.pushUndoStop();
+        editor.focus();
+      },
       insertMarkdown,
       focus() {
         instance.current?.focus();
@@ -387,12 +467,12 @@ export const SourceEditor = forwardRef<
         const point =
           editor.getTargetAtClientPoint(x, y)?.position ??
           editor.getPosition()!;
-        const content = model.getValue(
-            monaco.editor.EndOfLinePreference.TextDefined,
-            true,
-          ),
-          offset =
-            model.getOffsetAt(point) + (content.startsWith("\ufeff") ? 1 : 0);
+        const mdx = model.getLanguageId() === "mdx";
+        const content = mdx ? readModel(model) : model.getValue(monaco.editor.EndOfLinePreference.TextDefined, true);
+        const bom = content.startsWith("\ufeff") ? 1 : 0;
+        const offset = mdx
+          ? lineStarts(content)[point.lineNumber - 1] + point.column - 1 + (point.lineNumber === 1 ? bom : 0)
+          : model.getOffsetAt(point) + bom;
         return {
           content:
             content.slice(0, offset) +
@@ -490,15 +570,67 @@ export const SourceEditor = forwardRef<
       fixedOverflowWidgets: true,
     });
     instance.current = editor;
-    const change = editor.onDidChangeModelContent(() => {
+    const closeTag=closeMdxTag(editor);
+    const change = editor.onDidChangeModelContent((event) => {
       if (updating.current) return;
       const model = editor.getModel();
       if (!model || movingSection.has(model)) return;
+      if (/\.mdx$/i.test(callbacks.current.path) && !event.isFlush) {
+        const prior = modelText.get(model);
+        const versions = exactSectionVersions.get(model) ?? new Map<number, string>();
+        if (prior && prior.version !== model.getVersionId()) {
+          // Monaco normalizes line separators. Apply its line/column ranges to the original text.
+          const original = prior.value,
+            lines = lineStarts(original);
+          const index = (line: number, column: number) =>
+            lines[line - 1] + column - 1 + (line === 1 && original.startsWith("\uFEFF") ? 1 : 0);
+          let next = original;
+          for (const { range, text } of event.changes) {
+            const from = index(range.startLineNumber, range.startColumn),
+              to = index(range.endLineNumber, range.endColumn);
+            const eol = /\r\n?|\n/.exec(original.slice(from))?.[0] ?? model.getEOL();
+            next = next.slice(0, from) + text.replace(/\r\n?|\n/g, eol) + next.slice(to);
+          }
+          const displayed = model.getValue(monaco.editor.EndOfLinePreference.LF, true);
+          const normalize = (s: string) => s.replace(/\r\n?/g, "\n");
+          const restored = versions.get(model.getAlternativeVersionId());
+          if (restored !== undefined && normalize(restored) === displayed) next = restored;
+          else if (normalize(next) !== displayed) {
+            // Monaco can coalesce a paste into multiple internal transactions.
+            // Keep the original separators on each unchanged side of the edit.
+            const before = normalize(original);
+            let prefix = 0,
+              suffix = 0;
+            while (prefix < before.length && before[prefix] === displayed[prefix]) prefix++;
+            while (
+              suffix < Math.min(before.length, displayed.length) - prefix &&
+              before[before.length - 1 - suffix] === displayed[displayed.length - 1 - suffix]
+            )
+              suffix++;
+            const starts = lineStarts(before);
+            const raw = (offset: number) => {
+              const line = Math.max(0, lowerBound(starts.length, (i) => starts[i] > offset) - 1);
+              return lines[line] + offset - starts[line];
+            };
+            const from = raw(prefix);
+            const eol = /\r\n?|\n/.exec(original.slice(from))?.[0] ?? model.getEOL();
+            next =
+              original.slice(0, from) +
+              displayed.slice(prefix, displayed.length - suffix).replaceAll("\n", eol) +
+              original.slice(raw(before.length - suffix));
+          }
+          versions.set(model.getAlternativeVersionId(), next);
+          modelText.set(model, { version: model.getVersionId(), value: next });
+          if (versions.size > 50) versions.delete(versions.keys().next().value!);
+          exactSectionVersions.set(model, versions);
+        }
+      }
       callbacks.current.onChange(readModel(model));
     });
-    const cursor = editor.onDidChangeCursorPosition((e) =>
-      callbacks.current.onPosition(e.position.lineNumber, e.position.column),
-    );
+    const cursor = editor.onDidChangeCursorSelection(({selection}) => {
+      const model = editor.getModel(), position = selection.getPosition();
+      if (model) callbacks.current.onPosition(position.lineNumber, position.column, !selection.isEmpty());
+    });
     const scroll = editor.onDidScrollChange((e) => {
       if (!e.scrollTopChanged || changingModel.current) return;
       const range = editor.getScrollHeight() - editor.getLayoutInfo().height;
@@ -509,6 +641,7 @@ export const SourceEditor = forwardRef<
         );
     });
     return () => {
+      closeTag.dispose();
       change.dispose();
       cursor.dispose();
       scroll.dispose();
@@ -540,7 +673,7 @@ export const SourceEditor = forwardRef<
       if (!model) {
         model = monaco.editor.createModel(
           value,
-          language(path),
+          language(path, mdxEnabled),
           monaco.Uri.from({
             scheme: "mdk",
             authority: session.current,
@@ -550,16 +683,23 @@ export const SourceEditor = forwardRef<
         models.current.set(path, model);
         model.onWillDispose(() => modelText.delete(model!));
         modelText.set(model, { version: model.getVersionId(), value });
+        if (/\.mdx$/i.test(path)) exactSectionVersions.set(model,new Map([[model.getAlternativeVersionId(),value]]));
       }
       selected.current = path;
       changingModel.current = true;
+      if (model.getLanguageId() === "mdx") {
+        // Prime the initial Monarch states before attaching a previously hidden view.
+        // This public API tokenizes through the requested line. Never scan a whole large draft.
+        const end = Math.min(96, model.getLineCount(), model.getPositionAt(65536).lineNumber);
+        if (model.getLineLength(end) <= 4096) monaco.editor.colorizeModelLine(model, end);
+      }
       editor.setModel(model);
       release(previousPath, previousModel);
       const view = views.current.get(path);
       if (view) editor.restoreViewState(view);
       const position = editor.getPosition();
       if (position)
-        callbacks.current.onPosition(position.lineNumber, position.column);
+        callbacks.current.onPosition(position.lineNumber, position.column, !editor.getSelection()?.isEmpty());
       changingModel.current = false;
       callbacks.current.onViewportReady?.();
     }
@@ -578,20 +718,33 @@ export const SourceEditor = forwardRef<
       }
     }
     if (model) {
-      const issue = sourceIssue(path, value, mdkV2Mode);
+      if (/\.mdx$/i.test(path) && model.getLanguageId() !== language(path, mdxEnabled))
+        monaco.editor.setModelLanguage(model, language(path, mdxEnabled));
+      monaco.editor.setModelMarkers(model,"mdx",(mdxIssues??[]).flatMap(issue=>issue.location?.path===path?[{
+        severity: isMdxPreviewHint(issue) ? monaco.MarkerSeverity.Hint
+          : issue.status === "unverified" ? monaco.MarkerSeverity.Warning : monaco.MarkerSeverity.Error,
+        message: issue.message,
+        ...diagnosticRange(model, issue.location),
+      }]:[]));
+      const issue = sourceIssue(path, value, mdkV2Mode, mdxEnabled);
       const location = issue?.location;
       monaco.editor.setModelMarkers(model, "mdk", issue && location ? [{
         severity: monaco.MarkerSeverity.Error, message: issue.message,
         ...diagnosticRange(model, location),
       }] : []);
     }
-  }, [path, value, mdkV2Mode]);
+  }, [path, value, mdkV2Mode,mdxEnabled,mdxIssues]);
   useEffect(() => {
     const editor = instance.current;
     if (!editor || !resumeCursor) return;
     editor.setPosition({ lineNumber: resumeCursor.line, column: resumeCursor.column });
     editor.focus();
   }, [path, resumeCursor]);
+  useEffect(() => {
+    instance.current?.updateOptions({
+      unicodeHighlight: { allowedCharacters: mdxEnabled && /\.mdx$/i.test(path) ? { "\u3000": true } : {} },
+    });
+  }, [path, mdxEnabled]);
   useEffect(() => {
     instance.current?.updateOptions({ readOnly });
     // The source view stays mounted while hidden. Lay it out immediately when
@@ -615,7 +768,7 @@ export const SourceEditor = forwardRef<
       reveal.line,
       instance.current.getModel()?.getLineCount() ?? 1,
     );
-    instance.current.setPosition({ lineNumber: line, column: 1 });
+    instance.current.setPosition({ lineNumber: line, column: reveal.column ?? 1 });
     instance.current.revealLineInCenter(line);
     instance.current.focus();
   }, [reveal, path]);
@@ -713,7 +866,13 @@ export const SourceEditor = forwardRef<
     const model = editor?.getModel();
     if (!editor || !model || !diagnostic || diagnostic.path !== path) return;
     const range = diagnosticRange(model, diagnostic);
-    const marks = editor.createDecorationsCollection([
+    const hint = mdxIssues?.some(issue =>
+      isMdxPreviewHint(issue) && issue.location?.path === path &&
+      issue.location.line === diagnostic.line && issue.location.column === diagnostic.column
+    );
+    const marks = editor.createDecorationsCollection(hint ? [
+      { range, options: { isWholeLine: true, className: "mdx-hint-line", linesDecorationsClassName: "mdx-hint-gutter" } },
+    ] : [
       { range, options: { isWholeLine: true, className: "diagnostic-line", linesDecorationsClassName: "diagnostic-gutter" } },
       { range, options: { inlineClassName: "diagnostic-range" } },
     ]);

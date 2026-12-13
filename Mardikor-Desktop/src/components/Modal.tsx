@@ -1,7 +1,9 @@
 import { t } from "../../shared/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { Select } from "./Select";
+
+type CheckResult = { summary: string; details?: string[]; warning?: boolean };
 
 export interface ModalRequest {
   title: string;
@@ -9,8 +11,10 @@ export interface ModalRequest {
   initial?: string;
   confirm?: string;
   danger?: boolean;
+  checkReferences?: () => Promise<CheckResult>;
   input?: boolean;
   multiline?: boolean;
+  suggestions?:string[];
   password?: "new" | "existing";
   choices?: { value: string; label: string }[];
   select?: {
@@ -30,6 +34,21 @@ export function Modal({
   const [value, setValue] = useState(request.initial ?? "");
   const [visible, setVisible] = useState(false);
   const ref = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  const [checking, setChecking] = useState(false);
+  const [referenceResult, setReferenceResult] = useState<CheckResult>();
+  async function checkReferences() {
+    if (!request.checkReferences || checking) return;
+    setChecking(true);
+    setReferenceResult(undefined);
+    try {
+      setReferenceResult(await request.checkReferences());
+    } catch {
+      setReferenceResult({ summary: t("引用检查失败。"), warning: true });
+    } finally {
+      setChecking(false);
+    }
+  }
   useEffect(() => {
     ref.current?.showModal();
   }, []);
@@ -42,6 +61,7 @@ export function Modal({
     <dialog
       ref={ref}
       className="modal"
+      aria-labelledby={title}
       onCancel={(event) => {
         event.preventDefault();
         finish(null);
@@ -50,12 +70,12 @@ export function Modal({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (!request.choices)
+          if (!request.choices && !checking)
             finish(request.input || request.password ? value : "confirmed");
         }}
       >
         <div className="modal-heading">
-          <h2>{request.title}</h2>
+          <h2 id={title}>{request.title}</h2>
           <button
             type="button"
             className="icon-button"
@@ -88,6 +108,7 @@ export function Modal({
             {request.multiline ? <textarea aria-label={request.title} autoFocus rows={9} value={value}
               onChange={(event) => setValue(event.target.value)} /> : <input
               aria-label={request.title}
+              list={request.suggestions?.length?title+"-items":undefined}
               autoFocus
               type={request.password && !visible ? "password" : "text"}
               autoComplete={request.password ? (request.password === "new" ? "new-password" : "current-password") : undefined}
@@ -95,6 +116,7 @@ export function Modal({
               value={value}
               onChange={(event) => setValue(event.target.value)}
             />}
+            {request.suggestions?.length?<datalist id={title+"-items"}>{request.suggestions.map(name=><option key={name} value={name}/>)}</datalist>:null}
             {request.password && (
               <div className="button-row">
                 <button type="button" className="text-button" onClick={() => setVisible(!visible)}>
@@ -113,6 +135,21 @@ export function Modal({
             )}
           </>
         )}
+        {request.checkReferences && (
+          <div className="delete-reference-check">
+            <button type="button" className="button" disabled={checking} onClick={() => void checkReferences()}>
+              {t(checking ? "正在检查引用…" : "检查引用")}
+            </button>
+            {referenceResult && (
+              <div role="status" data-warning={referenceResult.warning || undefined}>
+                <p>{referenceResult.summary}</p>
+                {!!referenceResult.details?.length && (
+                  <ul>{referenceResult.details.map((detail, index) => <li key={index}>{detail}</li>)}</ul>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div className="modal-actions">
           <button type="button" className="button" onClick={() => finish(null)}>
             {t("取消")}
@@ -124,7 +161,7 @@ export function Modal({
           )) : <button
             className={`button ${request.danger ? "danger" : "primary"}`}
             type="submit"
-            disabled={request.password ? !value.length : request.input && !value.trim()}
+            disabled={checking || (request.password ? !value.length : request.input && !value.trim())}
           >
             {request.confirm ?? t("确定")}
           </button>}

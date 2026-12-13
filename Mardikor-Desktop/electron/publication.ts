@@ -23,7 +23,10 @@ import {
 } from "../shared/heading-numbering";
 import { resolveReference } from "../shared/references";
 import { buildOutline, type OutlineNode } from "../shared/tree";
-import { isMarkdownFile } from "../shared/workspace";
+import type { SaveSnapshot } from "../shared/mdk";
+import {expandMdx,staticMdx} from "../shared/mdx";
+import { markdownFeatures as extensions } from "../shared/markdown-features";
+import { isStandaloneManuscript as isMarkdownFile,isMdxFile } from "../shared/workspace";
 import { resolveSettings, merge, type Table } from "../shared/schema";
 import {
   bundledFontHash,
@@ -47,7 +50,7 @@ import { fontMediaType, parsedFont, systemFontFace } from "./document-font";
 import {
   listMarkdownFonts,
   openMarkdownFile,
-  readMarkdownFile,
+  markdownEntry,readMarkdownFile,
   readMarkdownResource,
   readMarkdownResourceBytes,
 } from "./markdown-file";
@@ -103,6 +106,7 @@ export class PublicationLayoutError extends Error {
   }
 }
 type Snapshot = {
+  draft?:SaveSnapshot;
   project: MdkProject;
   units: ReadingUnit[];
   files: Pick<Map<string, Buffer>, "has" | "get">;
@@ -156,18 +160,20 @@ function applyConfiguration(
 function snapshot(
   file: string,
   runtime: Pick<PublicationRuntime, "localConfiguration">,
+  draft?:SaveSnapshot,
 ): Snapshot {
-  if (!isMarkdownFile(file)) return readMdkPublication(file);
+  if (!isMarkdownFile(file)) return {...readMdkPublication(file,draft),draft};
   const project = openMarkdownFile(file);
   const configuration = runtime.localConfiguration(file);
   if (configuration) applyConfiguration(project, configuration);
-  const name = path.basename(file);
+  const name = markdownEntry(file);
+  if (draft && project.revision!==draft.revision) throw new Error(t("磁盘 Markdown 已被其他进程修改，未覆盖文件。"));
   return {
-    project,
+    draft,project,
     units: [
       {
         ...project.contents.entries[0],
-        markdown: readMarkdownFile(file, name).content,
+        markdown: [draft?.text,...(draft?.texts??[])].find(item=>item?.path===name)?.content??readMarkdownFile(file, name).content,
       },
     ],
     files: new Map(),
@@ -339,10 +345,11 @@ export function publicationSource(
   format: PublicationFormat,
   runtime: Pick<PublicationRuntime, "localConfiguration">,
   presetId?: string,
+  draft?:SaveSnapshot,
 ) {
   if (!["pdf", "epub"].includes(format))
     throw new Error(t("不支持的出版格式。"));
-  const source = snapshot(file, runtime),
+  const source = snapshot(file, runtime,draft),
     { project } = source;
   const preset =
     source.presets?.presets.find(
@@ -374,7 +381,7 @@ export function preparePublication(
   const v2 = !!source.presets;
   const issues = v2
     ? project.issues.filter(({ scope, code, path }) => scope === "core" || (path === "mdk.toml" && code === "mdk.capability.unsupported"))
-    : [...project.issues];
+    : project.format==="mdx"?[]:[...project.issues];
   const issue = (
     code: string,
     message: string,
@@ -647,11 +654,11 @@ export function preparePublication(
   const tokensByChapter: Token[][] = [];
   const problemsByChapter: Map<Token, ValidationIssue[]>[] = [];
   const renderedText: string[] = [];
-  const parser = v2
+  const parser = v2 || project.format==="mdx"
     ? createMdkMarkdownParser()
     : createMarkdownParser(project.settings.preview.render_containers, true, standalone);
   const mathPlugin = math as typeof math | { default: typeof math };
-  if (!v2)
+  if (!v2 && project.format!=="mdx")
     parser.use(
       typeof mathPlugin === "function" ? mathPlugin : mathPlugin.default,
     );
@@ -697,6 +704,35 @@ export function preparePublication(
     if (occurrences.has(path)) duplicatedPaths.add(path);
     occurrences.add(path);
   }
+  const mdxSources = new Map<string, string>();
+  const mdxAnchors = new Map<string, Map<string, string>>();
+  const readMdx = (name: string) => {
+    if (mdxSources.has(name)) return mdxSources.get(name);
+    try {
+      let value: string;
+      if (standalone) {
+        const current = readMarkdownFile(file, name);
+        const draft = [source.draft?.text, ...(source.draft?.texts ?? [])].find(
+          (item) => item?.path === name,
+        );
+        if (current.encoding !== "UTF-8" || (draft?.revision && draft.revision !== current.revision))
+          return;
+        value = draft?.content ?? current.content;
+      } else {
+        const bytes = source.files.get(name);
+        if (!bytes) return;
+        value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      }
+      mdxSources.set(name, value);
+      return value;
+    } catch {
+      return undefined;
+    }
+  };
+  let expandedBytes = source.units.reduce(
+    (sum, item) => sum + (isMdxFile(item.path) ? 0 : Buffer.byteLength(item.markdown ?? "")),
+    0,
+  );
   const seenPaths = new Set<string>();
   source.units.forEach((unit, index) => {
     const repeated = seenPaths.has(unit.path);
@@ -704,7 +740,18 @@ export function preparePublication(
     const original = unit.markdown ?? "";
     let markdown = original;
     try {
-      markdown = cleanMarkdown(original, markdownFeatures, reviewChoice);
+      if (isMdxFile(unit.path)) {
+        const result = expandMdx(unit.path, readMdx, !standalone);
+        expandedBytes += result.bytes;
+        if (result.issues.length) {
+          issues.push(...result.issues);
+          markdown = "";
+        } else {
+          const output = staticMdx(result);
+          markdown = output.markdown;
+          mdxAnchors.set(unit.path, output.anchors);
+        }
+      } else markdown = cleanMarkdown(original, markdownFeatures, reviewChoice);
     } catch (error) {
       issue("E_PUBLICATION_REVIEW", String(error), unit.path);
     }
@@ -732,7 +779,7 @@ export function preparePublication(
           "warning",
         );
     }
-    const env: MarkdownExtensionEnv = { markdownFeatures: v2 ? markdownFeatures : undefined, docId: "unit-" + (index + 1) };
+    const env: MarkdownExtensionEnv = { markdownFeatures: isMdxFile(unit.path)?[extensions.footnotes,...(markdownFeatures.includes(extensions.mermaid)?[extensions.mermaid]:[])]:v2 ? markdownFeatures : undefined, docId: "unit-" + (index + 1) };
     const tokens = parser.parse(markdown, env),
       anchors = new Map<string, string>(),
       headings: PublicationChapter["headings"] = [];
@@ -858,17 +905,18 @@ export function preparePublication(
       hasMath,
       title: v2
         ? (entryDisplayName(unit) ??
-          (path.posix.basename(unit.path, ".md").trim()
-            ? path.posix.basename(unit.path, ".md")
+          (path.posix.parse(unit.path).name.trim()
+            ? path.posix.parse(unit.path).name
             : path.posix.basename(unit.path)))
         : firstTitle ||
           (numbered ? unit.position + " " : "") +
-            path.posix.basename(unit.path, ".md"),
+            path.posix.parse(unit.path).name,
       anchors,
       headings,
     });
     tokensByChapter.push(tokens);
   });
+  if(mdxSources.size && expandedBytes > 8*1024*1024)issue("mdk.limit.exceeded",t("出版转换最多支持 1,000 个目录项、8 MiB Markdown 正文。"));
   const destination = (
     chapter: PublicationChapter,
     url: string,
@@ -920,7 +968,7 @@ export function preparePublication(
     if (suffix) {
       try {
         const key = decodeURIComponent(suffix.slice(1)),
-          id = referenced.anchors.get(key);
+          id = referenced.anchors.get(referenced===chapter ? key : mdxAnchors.get(referenced.unit.path)?.get("0:"+key)??key);
         if (!id)
           throw new Error(t("找不到标题锚点：") + target.path + "#" + key);
         fragment = "#" + id;
@@ -1143,6 +1191,7 @@ export function preparePublication(
   const fingerprint = sha256(
     JSON.stringify({
       revision: project.revision,
+      draft:source.draft,mdx:[...mdxSources],
       reviewChoice,
       configuration: v2
         ? {

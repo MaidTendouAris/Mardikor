@@ -31,6 +31,7 @@ export function searchPaths(
   );
   const paths = new Set(files.map((file) => file.path));
   const current = paths.has(anchor.path) ? [anchor.path] : [];
+  if (project.format==="mdx" && scope!=="document") return [...paths];
   if (scope === "document" || isStandaloneFile(project)) return current;
   const entries = project.contents.entries
     .filter((entry) => paths.has(entry.path))

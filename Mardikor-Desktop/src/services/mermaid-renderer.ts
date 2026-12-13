@@ -81,3 +81,14 @@ export async function renderDiagram(source: string) {
     document.getElementById("d" + id)?.remove();
   }
 }
+
+// Static and interactive MDX share the same restricted renderer and image encoding.
+export async function renderDiagramImage(source: string) {
+  const { svg, alt, width, height } = await renderDiagram(source);
+  return {
+    url: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg),
+    alt,
+    width,
+    height,
+  };
+}

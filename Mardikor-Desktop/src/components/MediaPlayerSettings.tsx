@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
 import { X } from "lucide-react";
-import { appLocale, t } from "../../shared/i18n";
-import { formatPlaybackTime } from "../../shared/media-viewer";
+import { t } from "../../shared/i18n";
+import type { MediaTrackList } from "../../shared/media-viewer";
+import { MediaStatistics } from "./MediaStatistics";
 
 export const defaultColors = {
   brightness: 100,
@@ -53,65 +53,25 @@ export function setAudioEffects(
     : Promise.resolve();
 }
 
-function statistics(player: HTMLMediaElement | null) {
-  const duration = Number.isFinite(player?.duration) ? player!.duration : 0;
-  const rows: [string, string][] = [
-    [
-      t("播放进度"),
-      `${formatPlaybackTime(player?.currentTime ?? 0)} / ${formatPlaybackTime(duration)}`,
-    ],
-    [t("播放速度"), `${player?.playbackRate ?? 1}×`],
-    [
-      t("音量"),
-      `${player?.muted ? 0 : Math.round((player?.volume ?? 0) * 100)}%`,
-    ],
-  ];
-  if (player && duration > 0) {
-    let buffered = 0;
-    for (let index = 0; index < player.buffered.length; index++)
-      buffered += player.buffered.end(index) - player.buffered.start(index);
-    rows.push([
-      t("已缓冲"),
-      `${Math.min(100, Math.round((buffered / duration) * 100))}%`,
-    ]);
-  }
-  if (player instanceof HTMLVideoElement && player.videoWidth) {
-    rows.unshift([
-      t("视频分辨率"),
-      `${player.videoWidth} × ${player.videoHeight}`,
-    ]);
-    const quality = player.getVideoPlaybackQuality();
-    rows.push(
-      [t("总帧数"), quality.totalVideoFrames.toLocaleString(appLocale())],
-      [t("丢帧数"), quality.droppedVideoFrames.toLocaleString(appLocale())],
-    );
-  }
-  return rows;
-}
-
-function MediaStatistics({ player }: { player: HTMLMediaElement | null }) {
-  const [rows, setRows] = useState(() => statistics(player));
-  useEffect(() => {
-    const update = () => setRows(statistics(player));
-    update();
-    const timer = setInterval(update, 350);
-    return () => clearInterval(timer);
-  }, [player]);
-  return (
-    <dl>
-      {rows.map(([label, value]) => (
-        <div key={label}>
-          <dt>{label}</dt>
-          <dd>{value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
+function Presets<T extends MediaEffects | MediaColors>({ label, current, choices, apply }: {
+  label: string;
+  current: T;
+  choices: [string, T][];
+  apply: (choice: T) => void;
+}) {
+  return <div className="media-presets" role="group" aria-label={label}>
+    {choices.map(([name, choice]) => (
+      <button key={name} type="button" className="button small"
+        aria-pressed={Object.keys(choice).every(key => choice[key as keyof T] === current[key as keyof T])}
+        onClick={() => apply(choice)}>{name}</button>
+    ))}
+  </div>;
 }
 
 export function MediaPlayerSettings({
   panel,
   player,
+  info,
   video,
   colors,
   effects,
@@ -121,6 +81,7 @@ export function MediaPlayerSettings({
 }: {
   panel: MediaPanel;
   player: HTMLMediaElement | null;
+  info?: MediaTrackList;
   video: boolean;
   colors: MediaColors;
   effects: MediaEffects;
@@ -162,22 +123,27 @@ export function MediaPlayerSettings({
       </output>
     </label>
   );
+  const closeButton = (
+    <button type="button" className="icon-button" aria-label={t("关闭对话框")} onClick={onClose} autoFocus>
+      <X size={16} />
+    </button>
+  );
+  if (panel === "statistics") return player && (
+    <MediaStatistics player={player} info={info} title={title} closeButton={closeButton} />
+  );
   return (
-    <div className="media-player-inspector" role="dialog" aria-label={title}>
+    <div className="media-player-inspector" data-panel={panel} role="dialog" aria-label={title}>
       <header>
         <strong>{title}</strong>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label={t("关闭对话框")}
-          onClick={onClose}
-          autoFocus
-        >
-          <X size={16} />
-        </button>
+        {closeButton}
       </header>
       {panel === "color" && (
         <>
+          <Presets label={t("画面预设")} current={colors} apply={onColor} choices={[
+            [t("明亮"), { brightness: 120, contrast: 105, saturation: 100 }],
+            [t("鲜艳"), { brightness: 103, contrast: 112, saturation: 130 }],
+            [t("柔和"), { brightness: 98, contrast: 90, saturation: 85 }],
+          ]} />
           {field(t("亮度"), colors.brightness, 25, 200, "%", (brightness) =>
             onColor({ ...colors, brightness }),
           )}
@@ -198,6 +164,11 @@ export function MediaPlayerSettings({
       )}
       {panel === "audio" && (
         <>
+          <Presets label={t("音效预设")} current={effects} apply={onEffects} choices={[
+            [t("人声"), { ...effects, bass: -3, middle: 4, treble: 1 }],
+            [t("低音增强"), { ...effects, bass: 5, middle: 0, treble: 0 }],
+            [t("清晰"), { ...effects, bass: -1, middle: 1, treble: 4 }],
+          ]} />
           {field(t("低音"), effects.bass, -12, 12, " dB", (bass) =>
             onEffects({ ...effects, bass }),
           )}
@@ -224,7 +195,6 @@ export function MediaPlayerSettings({
           </button>
         </>
       )}
-      {panel === "statistics" && <MediaStatistics player={player} />}
     </div>
   );
 }

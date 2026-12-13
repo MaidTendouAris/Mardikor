@@ -1,3 +1,4 @@
+import { useRibbonScroll } from "../services/use-ribbon-scroll";
 import { CurrentMessage } from "./MessageCenter";
 import { t, translations } from "../../shared/i18n";
 import {
@@ -253,20 +254,7 @@ export function RichToolbar({
   } | null>(null);
   const [form, setForm] = useState<ToolForm | null>(null);
   const formElement = useRef<HTMLFormElement>(null);
-  const ribbonScroll = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const ribbon = ribbonScroll.current;
-    if (!ribbon) return;
-    const scroll = (event: WheelEvent) => {
-      if (event.deltaX || event.shiftKey || event.ctrlKey ||
-          ribbon.scrollWidth <= ribbon.clientWidth) return;
-      event.preventDefault();
-      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? ribbon.clientWidth : 1;
-      ribbon.scrollLeft += event.deltaY * scale;
-    };
-    ribbon.addEventListener("wheel", scroll, { passive: false });
-    return () => ribbon.removeEventListener("wheel", scroll);
-  }, []);
+  const ribbonScroll = useRibbonScroll();
   const focusInvalid = useCallback(() => {
     const field = formElement.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
     field?.focus();

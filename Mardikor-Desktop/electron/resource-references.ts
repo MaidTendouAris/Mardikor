@@ -30,22 +30,23 @@ export function rewriteResourceLinks(
   const rewritten = (url: string) => {
     const target = resolveReference(file, url);
     if (target.kind !== "local") return url;
+    let suffix=target.suffix;
     if (replaceFragment && target.suffix.startsWith("#")) {
       try {
         const fragment = replaceFragment(target.path, decodeURIComponent(target.suffix.slice(1)));
-        if (fragment) return url.slice(0, url.lastIndexOf("#") + 1) + encodeURIComponent(fragment);
+        if (fragment) suffix="#"+encodeURIComponent(fragment);
       } catch {
         // An invalid original URL remains available for the validator.
       }
     }
     const next = rename(target.path);
-    if (!next && path.posix.dirname(outputFile) === path.posix.dirname(file)) return url;
+    if (!next && path.posix.dirname(outputFile) === path.posix.dirname(file)) return suffix===target.suffix?url:url.slice(0,url.lastIndexOf("#"))+suffix;
     return (
       path.posix
         .relative(path.posix.dirname(outputFile), next ?? target.path)
         .split("/")
         .map(encodeURIComponent)
-        .join("/").replaceAll("(", "%28").replaceAll(")", "%29") + target.suffix
+        .join("/").replaceAll("(", "%28").replaceAll(")", "%29") + suffix
     );
   };
   let needsChange = false;

@@ -61,7 +61,7 @@ function resourceDrag(event: DragEvent) {
   }
   const point = documentPoint(event, zone);
   if (event.dataTransfer)
-    event.dataTransfer.dropEffect = point.target && (!packaged || point.target === "write")
+    event.dataTransfer.dropEffect = point.target && (!packaged || point.target === "write" || point.document?.endsWith(".mdx"))
       ? "copy" : "none";
   reportDrag(point.target === "write" ? point : null);
 }
@@ -82,7 +82,7 @@ function resourceDrop(event: DragEvent) {
       if (dropListeners.has(listener)) listener(drop);
   };
   if (packaged) {
-    if (point.target !== "write") return;
+    if (point.target !== "write" && !(point.target==="source" && point.document?.endsWith(".mdx"))) return;
     try {
       const resource: unknown = JSON.parse(event.dataTransfer!.getData(packagedResourceDragType));
       if (!isPackagedResourceDrag(resource)) throw new Error();
@@ -192,6 +192,7 @@ const api: DesktopApi = {
     ipcRenderer.invoke("app:dialog", kind, defaultPath),
   recent: () => ipcRenderer.invoke("app:recent"),
   systemFonts: () => ipcRenderer.invoke("app:system-fonts"),
+  prewarmReady: () => ipcRenderer.send("app:prewarm-ready"),
   startup: async () => {
     const startup: WindowStartup = await ipcRenderer.invoke("app:startup");
     setAppLocale(startup.locale);
@@ -226,12 +227,13 @@ const api: DesktopApi = {
   openExternal: (url) => ipcRenderer.invoke("app:open-url", url),
   renameArchive: (name, revision, mode) =>
     ipcRenderer.invoke("app:rename-archive", name, revision, mode),
+  openDocumentWindow: (target) => ipcRenderer.invoke("app:open-document-window", target),
   openMarkdownLink: (href) =>
     ipcRenderer.invoke("app:open-markdown-link", href),
   chooseMarkdownReference: () => ipcRenderer.invoke("app:choose-markdown-reference"),
   openLocalMedia: (file) => ipcRenderer.invoke("app:open-local-media", file),
-  openMedia: (project, path, kind) =>
-    ipcRenderer.invoke("app:open-media", project, path, kind),
+  openMedia: (project, path, kind, playback) =>
+    ipcRenderer.invoke("app:open-media", project, path, kind, playback),
   preparePlayback: (project, path, kind) =>
     ipcRenderer.invoke("app:prepare-playback", project, path, kind),
   releasePlayback: (url) => ipcRenderer.invoke("app:release-playback", url),
@@ -261,7 +263,8 @@ const api: DesktopApi = {
       _event: Electron.IpcRendererEvent,
       file: string,
       fragment?: string,
-    ) => callback(file, fragment);
+      target?: import("../shared/desktop").DocumentTarget,
+    ) => callback(file, fragment, target);
     ipcRenderer.on("app:open-project", listener);
     ipcRenderer.send("app:ready");
     return () => ipcRenderer.removeListener("app:open-project", listener);

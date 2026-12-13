@@ -122,17 +122,39 @@ const menuItem = (name: string) =>
 const pageErrors: string[] = [];
 editor.on("pageerror", (error) => pageErrors.push(error.message));
 
+async function renderedColor(target: Locator, pseudo = "") {
+  return target.evaluate((el, part) => {
+    const context = document.createElement("canvas").getContext("2d")!;
+    context.fillStyle = getComputedStyle(el, part || null).backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    return Array.from(context.getImageData(0, 0, 1, 1).data);
+  }, pseudo);
+}
+
+async function expectGray(target: Locator, pseudo = "") {
+  await expect.poll(async () => {
+    const [r, g, b, alpha] = await renderedColor(target, pseudo);
+    return alpha > 240 && Math.max(r, g, b) - Math.min(r, g, b) <= 1;
+  }).toBe(true);
+}
+
+async function expectRed(target: Locator, pseudo = "") {
+  await expect.poll(async () => {
+    const [r, g, b, alpha] = await renderedColor(target, pseudo);
+    return alpha > 120 && r > Math.max(g, b) + 4;
+  }).toBe(true);
+}
+
 async function expectVideoChrome(scene: Locator) {
   const overlay = scene.locator(".media-playback-overlay");
   await expect(scene).toHaveCSS("outline-style", "none");
   await expect(scene).toHaveCSS("border-top-width", "0px");
   assert.equal(await scene.locator(".media-player-surface").evaluate(el =>
     getComputedStyle(el, "::after").content), "none");
-  await expect(overlay).toHaveCSS("background-color", "rgba(56, 56, 56, 0.74)");
+  await expectRed(overlay);
   await expect(overlay).toHaveCSS("background-image", "none");
-  await expect(overlay).toHaveCSS("backdrop-filter", "blur(16px) grayscale(1)");
-  assert.equal(await overlay.locator(".player-slider-track").first().evaluate(el =>
-    getComputedStyle(el, "::before").backgroundColor), "rgb(255, 255, 255)");
+  await expect(overlay).toHaveCSS("backdrop-filter", "blur(20px) saturate(1.25)");
+  await expectRed(overlay.locator(".player-slider-track").first(), "::before");
   const player = (await scene.boundingBox())!;
   const bar = (await overlay.boundingBox())!;
   assert.ok(bar.width >= player.width * 0.9 && bar.width <= player.width);
@@ -165,7 +187,7 @@ async function expectCapturedFrame(image: Locator) {
   await expect.poll(() => image.evaluate((el: HTMLImageElement) => [el.naturalWidth, el.naturalHeight])).toEqual([32, 24]);
 }
 
-async function openViewer(target: Locator, label: string) {
+async function openMenu(target: Locator, label: string) {
   await editor.bringToFront();
   await target.scrollIntoViewIfNeeded();
   await editor.evaluate(
@@ -179,6 +201,10 @@ async function openViewer(target: Locator, label: string) {
     menuItem(label),
     `Media context menu for ${(await target.getAttribute("href")) ?? label}`,
   ).toBeVisible();
+}
+
+async function openViewer(target: Locator, label: string) {
+  await openMenu(target, label);
   const [viewer] = await Promise.all([
     app.waitForEvent("window"),
     menuItem(label).click(),
@@ -323,14 +349,51 @@ try {
   const toggleStyle = await audioPlay.evaluate(button => ({
     target: button.getBoundingClientRect().width,
     face: parseFloat(getComputedStyle(button, "::before").width),
-    color: getComputedStyle(button, "::before").backgroundColor,
   }));
-  assert.ok(toggleStyle.target >= 30 && toggleStyle.face <= 26 && toggleStyle.face > 0);
-  assert.equal(toggleStyle.color, "rgb(64, 64, 64)");
+  assert.ok(toggleStyle.target >= 40 && toggleStyle.face >= 34 && toggleStyle.face <= toggleStyle.target);
+  await expectGray(audioPlay, "::before");
   await expect(audioVolume).toHaveAttribute("aria-valuetext", "30%");
   if (process.env.MARDIKOR_CAPTURE_MEDIA_UI) {
     await audioViewer.screenshot({ path: path.join(directory, "audio-window.png") });
   }
+  const nativeAudio = await app.browserWindow(audioViewer);
+  const audioBounds = await nativeAudio.evaluate((win) => win.getBounds());
+  const pin = audioViewer.getByRole("button", { name: "窗口置顶" });
+  await pin.click();
+  await expect.poll(() => nativeAudio.evaluate((win) => win.isAlwaysOnTop())).toBe(true);
+  await audioViewer.getByRole("button", { name: "取消置顶" }).click();
+  await expect.poll(() => nativeAudio.evaluate((win) => win.isAlwaysOnTop())).toBe(false);
+  await audioViewer.getByRole("button", { name: "迷你播放器" }).click();
+  await expect(audioViewer.locator(".media-viewer")).toHaveAttribute("data-compact", "true");
+  // Windows rounds DIP bounds through physical pixels on scaled monitors.
+  await expect.poll(() => nativeAudio.evaluate((win) => win.getBounds().width)).toBeLessThanOrEqual(444);
+  await expect.poll(() => nativeAudio.evaluate((win) => win.isAlwaysOnTop())).toBe(true);
+  await expect(audioPlay).toBeVisible();
+  await expect(audioVolume).toBeVisible();
+  if (process.env.MARDIKOR_CAPTURE_MEDIA_UI)
+    await audioViewer.screenshot({ path: path.join(directory, "audio-mini.png") });
+  await audioViewer.getByRole("button", { name: "恢复常规窗口" }).click();
+  await expect.poll(async () => {
+    const bounds = await nativeAudio.evaluate((win) => win.getBounds());
+    return Math.max(...(["width", "height", "x", "y"] as const).map(key => Math.abs(bounds[key] - audioBounds[key])));
+  }).toBeLessThanOrEqual(4);
+  await expect.poll(() => nativeAudio.evaluate((win) => win.isAlwaysOnTop())).toBe(false);
+  const restored = await nativeAudio.evaluate((win) => win.getBounds());
+  for (let i = 0; i < 3; i++) {
+    await audioViewer.getByRole("button", { name: "迷你播放器" }).click();
+    await audioViewer.getByRole("button", { name: "恢复常规窗口" }).click();
+    await expect.poll(() => nativeAudio.evaluate((win) => win.getBounds())).toEqual(restored);
+  }
+  const timeline = (await audioProgress.locator(".player-slider-track").boundingBox())!;
+  await audioViewer.mouse.move(timeline.x + timeline.width / 4, timeline.y + 2);
+  await audioViewer.mouse.down();
+  await audioViewer.mouse.move(timeline.x + timeline.width / 2, timeline.y + 2, { steps: 8 });
+  await expect(audioProgress).toHaveAttribute("data-dragging", "true");
+  assert.equal(await player.evaluate((el: HTMLAudioElement) => el.currentTime), 0);
+  await audioViewer.mouse.up();
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeCloseTo(6, 1);
+  await audioProgress.press("Home");
+  await audioViewer.mouse.move(4, 4);
   await audioVolume.press("ArrowRight");
   await expect(audioVolume).toHaveAttribute("aria-valuetext", "31%");
   await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.volume)).toBe(0.31);
@@ -350,16 +413,58 @@ try {
   await audioProgress.press("ArrowLeft");
   await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeCloseTo(11.99);
   await audioProgress.press("Home");
+  await app.evaluate(({ powerSaveBlocker }) => {
+    const start = powerSaveBlocker.start.bind(powerSaveBlocker);
+    powerSaveBlocker.start = (kind) => {
+      const id = start(kind);
+      Object.assign(globalThis, { playbackBlocker: id });
+      return id;
+    };
+  });
+  const activeBlocker = () => app.evaluate(({ powerSaveBlocker }) => {
+    const id = (globalThis as typeof globalThis & { playbackBlocker?: number }).playbackBlocker;
+    return id !== undefined && powerSaveBlocker.isStarted(id);
+  });
   await audioPlay.click();
   const audioPause = audioBar.getByRole("button", { name: "暂停", exact: true });
   await expect(audioPause).toBeVisible();
+  await expect.poll(activeBlocker).toBe(true);
+  await expect.poll(() => audioViewer.evaluate(() => navigator.mediaSession.playbackState)).toBe("playing");
   await expect
     .poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime))
     .toBeGreaterThan(0);
   await audioPause.click();
   await expect(audioPlay).toBeVisible();
+  await expect.poll(activeBlocker).toBe(false);
+  await expect.poll(() => audioViewer.evaluate(() => navigator.mediaSession.playbackState)).toBe("paused");
 
   const audioScene = audioViewer.locator(".media-player");
+  await audioScene.press("5");
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBe(6);
+  await audioScene.press("m");
+  await expect(audioVolume).toHaveAttribute("aria-valuetext", "0%");
+  await audioScene.press("m");
+  await audioScene.press("j");
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBe(0);
+  await audioBar.getByRole("button", { name: "前进 10 秒" }).click();
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBe(10);
+  await audioBar.getByRole("button", { name: "显示剩余时间" }).click();
+  await expect(audioBar.locator(".media-playback-time")).toContainText("−0:02");
+  await audioScene.press("2");
+  await audioBar.getByRole("button", { name: "设置复读起点 A" }).click();
+  await audioScene.press("3");
+  await audioScene.press("b");
+  await expect(audioScene.locator(".media-repeat-range")).toHaveAttribute("data-complete", "true");
+  await expect(audioLoop).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeCloseTo(2.4);
+  await player.evaluate((el: HTMLAudioElement) => {
+    el.addEventListener("seeking", () => { el.dataset.looped = String(el.currentTime); }, { once: true });
+  });
+  await audioScene.press("k");
+  await expect(player).toHaveAttribute("data-looped", "2.4");
+  await audioScene.press("k");
+  await audioBar.getByRole("button", { name: "取消 A–B 复读" }).click();
+  await expect(audioScene.locator(".media-repeat-range")).toHaveCount(0);
   await audioProgress.press("Home");
   await audioScene.press("ArrowRight");
   await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBe(5);
@@ -418,6 +523,9 @@ try {
   await audioScene.locator(".media-player-surface").click({ button: "right" });
   await audioViewer.getByRole("menuitem", { name: "音频音效调节", exact: true }).click();
   const audioEffects = audioViewer.getByRole("dialog", { name: "音频音效调节", exact: true });
+  await audioEffects.getByRole("button", { name: "人声", exact: true }).click();
+  await expect(audioEffects.getByRole("slider", { name: "中音", exact: true })).toHaveValue("4");
+  await audioEffects.getByRole("button", { name: "重置", exact: true }).click();
   await audioEffects.getByRole("slider", { name: "低音", exact: true }).fill("6");
   await expect(audioEffects).toContainText("6 dB");
   await audioEffects.getByRole("button", { name: "关闭对话框", exact: true }).click();
@@ -471,6 +579,8 @@ try {
   await expect(seekLyric).toHaveCSS("opacity", "1");
   await seekLyric.click();
   await expect.poll(() => player.evaluate((el: HTMLAudioElement) => el.currentTime)).toBe(8);
+  if (process.env.MARDIKOR_CAPTURE_MEDIA_UI)
+    await audioViewer.screenshot({ path: path.join(directory, "lyrics.png") });
 
   const videoViewer = await openViewer(
     editor.locator(".document-body a").filter({ hasText: "视频样本" }),
@@ -478,7 +588,7 @@ try {
   );
   const videoPlayer = videoViewer.locator("video");
   await expectFirstFrame(videoPlayer);
-  await expect(videoViewer.locator(".media-viewer-titlebar")).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  await expectRed(videoViewer.locator(".media-viewer-titlebar"));
   await expect
     .poll(() => videoPlayer.evaluate((el: HTMLVideoElement) => el.videoWidth))
     .toBe(32);
@@ -512,15 +622,40 @@ try {
   const videoVolume = videoBar.getByRole("slider", { name: "音量" });
   const videoSpeed = videoBar.getByRole("combobox", { name: "播放速度" });
   const videoOverlay = videoScene.locator(".media-playback-overlay");
-  const grayMask = "rgba(40, 40, 40, 0.78)";
   await videoViewer.locator(".media-viewer-titlebar").hover();
   await expect(videoOverlay).toHaveCSS("visibility", "hidden");
-  await expect(videoScene.locator(".media-video-play")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(videoScene.locator(".media-video-play")).toHaveCSS("color", "rgba(255, 255, 255, 0.56)");
+  await expectRed(videoScene.locator(".media-video-play"));
+  await expect(videoScene.locator(".media-video-play")).toHaveCSS("color", "rgb(255, 255, 255)");
   await videoScene.press("ArrowUp");
   await expect.poll(() => videoPlayer.evaluate((el: HTMLVideoElement) => el.volume)).toBe(0.35);
   await expect(videoOverlay).toHaveCSS("visibility", "hidden");
   await videoScene.press("ArrowDown");
+  await videoScene.press("Tab");
+  await expect(videoBar.getByRole("slider", { name: "播放进度" })).toBeFocused();
+  await videoScene.focus();
+  await videoViewer.getByRole("button", { name: "迷你播放器" }).click();
+  await expect(videoViewer.locator(".media-viewer")).toHaveAttribute("data-compact", "true");
+  await videoPlayer.hover({ position: { x: 40, y: 30 } });
+  await expect(videoOverlay).toHaveCSS("opacity", "1");
+  const miniBar = (await videoOverlay.boundingBox())!;
+  const miniVideo = (await videoPlayer.boundingBox())!;
+  assert.ok(miniBar.height < miniVideo.height * 0.35);
+  if (process.env.MARDIKOR_CAPTURE_MEDIA_UI)
+    await videoViewer.screenshot({ path: path.join(directory, "video-mini.png") });
+  await videoScene.press("Shift+F10");
+  const miniMenu = videoViewer.getByRole("menu", { name: "媒体播放菜单", exact: true });
+  await expect(miniMenu).toBeVisible();
+  await videoViewer.keyboard.press("End");
+  const saveItem = miniMenu.getByRole("menuitem", { name: "另存原文件", exact: true });
+  await expect(saveItem).toBeFocused();
+  await expect(saveItem).toBeInViewport({ ratio: 0.95 });
+  await videoViewer.keyboard.press("Escape");
+  await videoScene.press("i");
+  await expect(videoScene.getByRole("button", { name: "展开详情" })).toBeVisible();
+  await videoViewer.keyboard.press("i");
+  await expect(videoScene.getByRole("dialog")).toHaveCount(0);
+  await videoViewer.getByRole("button", { name: "恢复常规窗口" }).click();
+  await expect(videoViewer.locator(".media-viewer")).not.toHaveAttribute("data-compact", "true");
   await videoPlayer.hover({ position: { x: 30, y: 30 } });
   await expect(videoVolume).toBeVisible();
   await expect(videoVolume).toHaveAttribute("aria-valuetext", "30%");
@@ -557,7 +692,7 @@ try {
   await expect(videoViewer.locator(":fullscreen")).toHaveCSS("outline-style", "none");
   await videoSpeed.click();
   const speedOptions = videoViewer.getByRole("listbox");
-  await expect(speedOptions).toHaveCSS("background-color", grayMask);
+  await expectRed(speedOptions);
   assert.equal(await speedOptions.evaluate((el) => !!el.closest(":fullscreen")), true);
   await speedOptions.getByRole("option", { name: "1.25×", exact: true }).click();
   await expect.poll(() => videoPlayer.evaluate((el: HTMLVideoElement) => el.playbackRate)).toBe(1.25);
@@ -565,7 +700,13 @@ try {
   await expect.poll(() => videoPlayer.evaluate((el: HTMLVideoElement) => !el.seeking && el.readyState >= el.HAVE_CURRENT_DATA)).toBe(true);
   await videoPlayer.click({ button: "right" });
   const videoMenu = videoViewer.getByRole("menu", { name: "媒体播放菜单", exact: true });
-  await expect(videoMenu).toHaveCSS("background-color", grayMask);
+  await expectRed(videoMenu);
+  await videoMenu.getByRole("menuitem", { name: "使用灰色配色" }).click();
+  await expectGray(videoScene.locator(".media-playback-toggle"), "::before");
+  await videoPlayer.click({ button: "right" });
+  await videoMenu.getByRole("menuitem", { name: "跟随内容取色" }).click();
+  await expectRed(videoScene.locator(".media-playback-toggle"), "::before");
+  await videoPlayer.click({ button: "right" });
   await videoMenu.getByRole("menuitem", { name: "复制当前视频帧", exact: true }).click();
   await expect.poll(clipboardImageSize).toEqual([32, 24]);
   await videoPlayer.click({ button: "right" });
@@ -582,14 +723,36 @@ try {
   }
   await videoMenu.getByRole("menuitem", { name: "视频色彩调整", exact: true }).click();
   const colors = videoViewer.getByRole("dialog", { name: "视频色彩调整", exact: true });
-  await expect(colors).toHaveCSS("background-color", grayMask);
+  await expectRed(colors);
+  await colors.getByRole("button", { name: "鲜艳" }).click();
+  await expect(videoPlayer).toHaveCSS("filter", /saturate\(1.3\)/);
+  await colors.getByRole("button", { name: "重置" }).click();
+  await expect(videoPlayer).toHaveCSS("filter", "none");
   await colors.getByRole("slider", { name: "亮度", exact: true }).fill("120");
   await expect(videoPlayer).toHaveCSS("filter", /brightness\(1.2\)/);
   await videoScene.press("Escape");
   await expect(colors).toBeHidden();
   await videoPlayer.click({ button: "right" });
   await videoViewer.getByRole("menuitem", { name: "视频统计信息", exact: true }).click();
-  await expect(videoViewer.getByRole("dialog", { name: "视频统计信息", exact: true })).toContainText("32 × 24");
+  const stats = videoViewer.getByRole("dialog", { name: "视频统计信息", exact: true });
+  await expect(stats).toContainText("32 × 24");
+  await expect(stats).toContainText("前向缓冲");
+  await expect(stats).toContainText("丢帧率");
+  const liveFps = stats.locator(".media-stats-highlights > div").first().locator("dd");
+  await expect(liveFps).toHaveText("—");
+  await stats.getByRole("button", { name: "精简显示" }).click();
+  await expect(stats).not.toContainText("总帧数");
+  await stats.getByRole("button", { name: "展开详情" }).click();
+  await videoPlayer.evaluate(async (el: HTMLVideoElement) => { el.currentTime = 0; el.playbackRate = 0.5; await el.play(); });
+  await expect(liveFps).toHaveText(/^\d/);
+  await videoPlayer.evaluate((el: HTMLVideoElement) => el.pause());
+  await expect(liveFps).toHaveText("—");
+  if (process.env.MARDIKOR_CAPTURE_MEDIA_UI)
+    await stats.screenshot({ path: path.join(directory, "statistics.png") });
+  await stats.getByRole("button", { name: "复制统计信息" }).click();
+  await expect.poll(() => app.evaluate(({ clipboard }) => clipboard.readText())).toContain("视频分辨率\t32 × 24");
+  await videoScene.press("i");
+  await expect(stats).toBeHidden();
   const unsupportedViewer = await openViewer(
     editor.locator(".document-body a").filter({ hasText: "不支持的视频" }),
     "查看视频",
@@ -672,6 +835,7 @@ try {
   const videoGroup = inline("视频样本");
   await app.evaluate(({ clipboard }) => clipboard.writeText("Inline video frame smoke test"));
   await inlineVideo.click({ button: "right" });
+  await expectRed(menu);
   await menuItem("复制当前视频帧").click();
   await expect.poll(clipboardImageSize).toEqual([32, 24]);
   const capturedInline = await openViewer(inlineVideo, "查看当前视频帧");
@@ -727,49 +891,72 @@ try {
   if (process.env.MARDIKOR_CAPTURE_MEDIA_UI)
     await issues.screenshot({ path: path.join(directory, "message-center.png") });
   await issues.getByRole("button", { name: "关闭消息中心" }).click();
-  await expect(audioGroup).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  await expectGray(audioGroup);
+  const lightSurface = await renderedColor(audioGroup);
   await editor.evaluate(() => { document.documentElement.dataset.appTheme = "dark"; });
-  await expect(audioGroup).toHaveCSS("background-color", "rgb(32, 32, 32)");
+  await expectGray(audioGroup);
+  assert.ok((await renderedColor(audioGroup))[0] < lightSurface[0] - 100);
   await editor.evaluate(() => { document.documentElement.dataset.appTheme = "warm"; });
-  await expect(audioGroup).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  assert.deepEqual(await renderedColor(audioGroup), lightSurface);
   await editor.evaluate(() => { document.documentElement.dataset.appTheme = "light"; });
   await videoViewer.close();
-  const inlinePopup = await openViewer(inline("视频样本").locator("video"), "打开新窗口播放");
+  await inlineVideo.evaluate((el: HTMLVideoElement) => {
+    el.pause();
+    el.volume = 0.42;
+    el.muted = true;
+    el.playbackRate = 1.5;
+    el.currentTime = 1;
+  });
+  await expect.poll(() => inlineVideo.evaluate((el: HTMLVideoElement) => [el.paused, el.seeking, el.currentTime])).toEqual([true, false, 1]);
+  await openMenu(inlineVideo, "使用灰色配色");
+  await menuItem("使用灰色配色").click();
+  const inlinePopup = await openViewer(inlineVideo, "打开新窗口播放");
+  await expect(inlinePopup.locator(".media-player")).toHaveAttribute("data-color-mode", "gray");
+  await expectGray(inlinePopup.locator(".media-viewer-titlebar"));
   await expect.poll(() => inlinePopup.locator("video").evaluate((el: HTMLVideoElement) => el.videoWidth)).toBe(32);
+  await expect.poll(() => inlinePopup.locator("video").evaluate((el: HTMLVideoElement) =>
+    [el.paused, el.currentTime, el.volume, el.muted, el.playbackRate])).toEqual([true, 1, 0.42, true, 1.5]);
   await inlinePopup.close();
-  console.log("Inline and standalone video covers decode before playback, with neutral playback controls and menus.");
+  await audioGroup.locator("audio").evaluate(async (el: HTMLAudioElement) => {
+    el.currentTime = 3;
+    await el.play();
+  });
+  await controls("音频样本", "打开新窗口播放").click();
+  await expect.poll(() => inlineAudio.evaluate((el: HTMLAudioElement) => el.paused)).toBe(true);
+  await expect.poll(() => player.evaluate((el: HTMLAudioElement) => !el.paused && el.currentTime >= 3 && el.muted)).toBe(true);
+  await audioScene.press("k");
+  console.log("Inline and standalone playback, repeat, compact mode and window transfers passed.");
 
-  for (const [label, input] of [
-    ["原始采样记录", opaqueFile],
-    ["HTML 附件", textFile],
-    ["零字节附件", emptyFile],
+  const previewLink = (name: string) =>
+    editor.locator(".preview-body").getByRole("link", { name, exact: true });
+  const [attachment] = await Promise.all([
+    app.waitForEvent("window"),
+    previewLink("原始采样记录").click(),
+  ]);
+  await expect(attachment.locator(".media-viewer-details")).toContainText(path.basename(opaqueFile));
+  const saved = path.join(directory, "extracted-" + path.basename(opaqueFile));
+  await app.evaluate(({ dialog }, file) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: file });
+  }, saved);
+  await attachment.getByRole("button", { name: "提取原文件", exact: true }).click();
+  await expect(attachment.getByText("已保存原文件。", { exact: true })).toBeVisible();
+  assert.deepEqual(await fs.readFile(saved), await fs.readFile(opaqueFile));
+  await attachment.close();
+
+  for (const { label, file, text } of [
+    { label: "HTML 附件", file: html, text: "<script" },
+    { label: "零字节附件", file: empty, text: "" },
   ]) {
-    const link = editor
-      .locator(".preview-body")
-      .getByRole("link", { name: label });
-    const [attachment] = await Promise.all([
-      app.waitForEvent("window"),
-      link.click(),
-    ]);
-    await expect(attachment.locator(".media-viewer-details")).toContainText(
-      path.basename(input),
-    );
-    if (input === textFile) {
-      await expect(attachment.locator("pre")).toContainText("<script");
-      await expect(attachment.locator("#attachment-code")).toHaveCount(0);
-    }
-    const saved = path.join(directory, "extracted-" + path.basename(input));
-    await app.evaluate(({ dialog }, file) => {
-      dialog.showSaveDialog = async () => ({ canceled: false, filePath: file });
-    }, saved);
-    await attachment
-      .getByRole("button", { name: "提取原文件", exact: true })
-      .click();
-    await expect(
-      attachment.getByText("已保存原文件。", { exact: true }),
-    ).toBeVisible();
-    assert.deepEqual(await fs.readFile(saved), await fs.readFile(input));
-    await attachment.close();
+    const windowCount = app.windows().length;
+    await previewLink(label).click();
+    const code = editor.locator('.monaco-source[data-file="' + file + '"] .view-lines');
+    await expect(code).toBeVisible();
+    if (text) await expect(code).toContainText(text);
+    expect(app.windows()).toHaveLength(windowCount);
+    await expect(editor.locator("#attachment-code")).toHaveCount(0);
+    await editor.getByRole("tab", { name: "文稿目录", exact: true }).click();
+    await editor.locator('.project-tree-row[data-path="markdown/001.md"]').click();
+    await editor.getByRole("tab", { name: "预览", exact: true }).click();
   }
   await editor.bringToFront();
   await editor.getByRole("tab", { name: "整体目录", exact: true }).click();
@@ -791,11 +978,11 @@ try {
   await button("访问保护").click();
   await button("设置访问口令").click();
   await editor
-    .getByLabel("新访问口令", { exact: true })
+    .getByLabel("新访问口令", { exact: true }).and(editor.locator("input"))
     .fill("media viewer test");
   await button("确定").click();
   await editor
-    .getByLabel("确认口令", { exact: true })
+    .getByLabel("确认口令", { exact: true }).and(editor.locator("input"))
     .fill("media viewer test");
   await button("确定").click();
   await expect(button("访问保护")).toHaveAttribute("aria-pressed", "true");
@@ -876,6 +1063,24 @@ try {
   await expect(
     previewViewer.getByRole("img", { name: "测试图片.png" }),
   ).toBeVisible();
+  await fs.writeFile(path.join(directory, "sound.lrc"), "[00:00.00]本地音频歌词\n[00:06.00]第二行");
+  await app.evaluate(({ dialog }, file) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+  }, audioFile);
+  const [localAudio] = await Promise.all([
+    app.waitForEvent("window"),
+    editor.getByRole("button", { name: "打开工程", exact: true }).click(),
+  ]);
+  localAudio.on("pageerror", (error) => pageErrors.push(error.message));
+  await expect(localAudio.locator(".media-viewer[data-kind=audio]")).toBeVisible();
+  await expect(localAudio.locator(".media-lyrics")).toContainText("本地音频歌词");
+  await expect.poll(() => localAudio.evaluate(() => navigator.mediaSession.metadata?.title)).toBe("sound");
+  if (process.env.MARDIKOR_CAPTURE_MEDIA_UI) {
+    await localAudio.evaluate(() => { document.documentElement.dataset.appTheme = "dark"; });
+    await expect(localAudio.locator(".media-playback-toggle")).toHaveCSS("color", "rgb(21, 21, 21)");
+    await localAudio.screenshot({ path: path.join(directory, "audio-dark.png") });
+  }
+  await localAudio.close();
   assert.deepEqual(pageErrors, []);
   console.log("Media viewer smoke check passed.");
 } finally {

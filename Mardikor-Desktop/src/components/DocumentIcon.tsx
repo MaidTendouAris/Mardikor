@@ -7,6 +7,7 @@ const icons: Record<string, string> = {
   "00": defaultIcon,
   "01": bookIcon,
   "02": comicIcon,
+  mdx: markdownIcon,
   markdown: markdownIcon,
 };
 

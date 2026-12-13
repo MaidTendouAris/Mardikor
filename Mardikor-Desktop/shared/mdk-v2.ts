@@ -237,12 +237,16 @@ export function inspectManifest(value: Table) {
     }
     return tokens;
   };
+  const required = read("required"), optional = read("optional");
+  if (name !== "default" && required.includes("mdk.mdx@1"))
+    core("mdk.toml", "features.required", t("只有通用工程支持 MDX 正文，书籍和漫画模式不可启用。"));
+  if (optional.includes("mdk.mdx@1"))
+    core("mdk.toml", "features.optional", t("MDX 正文能力必须在 features.required 中声明。"));
   return {
     mode: latinMode[name as V2Mode],
     projectId: value.project_id,
     metadata,
-    required: read("required"),
-    optional: read("optional"),
+    required, optional,
   };
 }
 
@@ -259,7 +263,7 @@ export interface V2Node extends Table {
   document?: string;
   title?: string;
 }
-export function inspectOutline(raw: Table) {
+export function inspectOutline(raw: Table, mdx = false) {
   const documents = raw.documents ?? [],
     nodes = raw.nodes ?? [];
   if (!Array.isArray(documents) || !Array.isArray(nodes))
@@ -276,7 +280,7 @@ export function inspectOutline(raw: Table) {
       documentById.has(item.id) ||
       typeof item.path !== "string" ||
       !item.path.startsWith("markdown/") ||
-      !item.path.endsWith(".md") ||
+      !(item.path.endsWith(".md") || (mdx && item.path.endsWith(".mdx"))) ||
       paths.has(item.path) ||
       (item.title !== undefined && !title(item.title)) ||
       (item.extensions !== undefined && !isTable(item.extensions))
@@ -375,7 +379,7 @@ export function inspectOutline(raw: Table) {
   };
 }
 
-export function updateOutlineNodes(raw: Table, updates: unknown): Table {
+export function updateOutlineNodes(raw: Table, updates: unknown, mdx = false): Table {
   if (!Array.isArray(updates) || !Array.isArray(raw.nodes))
     throw new Error(t("目录更新格式无效。"));
   const byId = new Map<string, { parent: string | null; order: number }>();
@@ -399,7 +403,7 @@ export function updateOutlineNodes(raw: Table, updates: unknown): Table {
   });
   if (byId.size) throw new Error(t("目录项不存在。"));
   const result = { ...raw, nodes };
-  inspectOutline(result);
+  inspectOutline(result, mdx);
   return result;
 }
 
@@ -408,10 +412,12 @@ export function applyOutline(
   raw: Table,
   entries: MdkEntry[],
   newId: () => string,
+  deletedPaths?: ReadonlySet<string>,
+  mdx = false,
 ): Table {
   if (entries.some(({ position }) => !validOutlinePosition(position)))
     core("contents.toml", "nodes", t("目录位置无效。"));
-  const previous = inspectOutline(raw);
+  const previous = inspectOutline(raw, mdx);
   const documents = new Map(
     previous.documents.map((document) => [document.id, document]),
   );
@@ -471,7 +477,7 @@ export function applyOutline(
       order: BigInt(stable ? oldNodes.get(entry.id)!.order : index + 1),
     }));
   });
-  const result = { ...raw, documents: [...documents.values()], nodes };
-  inspectOutline(result);
+  const result = { ...raw, documents: [...documents.values()].filter(({ path }) => !deletedPaths?.has(path)), nodes };
+  inspectOutline(result, mdx);
   return result;
 }

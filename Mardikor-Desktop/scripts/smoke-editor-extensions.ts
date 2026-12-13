@@ -48,7 +48,8 @@ try {
   await expect(page.locator(".mdk-mermaid-figure img")).toBeVisible();
   await expect(page.locator("math")).toBeVisible();
   await page.getByRole("tab", { name: "源码", exact: true }).click();
-  await expect(page.locator(".source-toolbar")).toHaveCount(0);
+  await expect(page.locator(".source-toolbar")).toBeVisible();
+  await expect(page.locator(".source-toolbar [data-mdx-action]:disabled")).toHaveCount(9);
   const source = page.getByRole("textbox", { name: "源码编辑器", exact: true });
   await source.focus();
   await page.keyboard.press("Shift+F10");
@@ -218,16 +219,13 @@ try {
     reopened.page.getByRole("combobox", { name: "阅读文稿", exact: true }),
     "node-2",
   );
-  await reopened.page
-    .locator(
-      'article[data-entry-id="node-2"] a[data-mdk-link="review.md#survey"]',
-    )
-    .click();
-  await expect(
-    reopened.page.locator(
-      'article[data-entry-id="node-1"] [data-author-fragment="survey"]',
-    ),
-  ).toBeVisible();
+  const [linked] = await Promise.all([
+    reopened.app.waitForEvent("window"),
+    reopened.page.locator('article[data-entry-id="node-2"] a[data-mdk-link="review.md#survey"]').click(),
+  ]);
+  await expect(linked.locator('.preview-body [data-author-fragment="survey"]')).toBeInViewport({timeout:10000});
+  await expect(reopened.page.locator('article[data-entry-id="node-2"]')).toBeVisible();
+  await linked.close();
   console.log(
     "saved project reopened, clean exports match source projection, and the reader resolves a cross-document explicit heading link",
   );

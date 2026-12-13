@@ -1,12 +1,17 @@
 import type { AppTheme } from "./desktop";
 import type { AppLocale } from "./i18n";
+import type { PlaybackSnapshot } from "./playback";
 import { insertionFormat, insertionFormats } from "./resources";
 
 export type PreviewMediaKind = "image" | "video" | "audio";
 export type PlaybackKind = Exclude<PreviewMediaKind, "image">;
 export const defaultMediaVolume = 0.3;
 export type AttachmentViewerKind = PreviewMediaKind | "attachment";
-export type MediaWindowAction = "minimize" | "maximize" | "close";
+export type MediaWindowAction = "minimize" | "maximize" | "close" | "pin" | "compact";
+export interface PlayerWindowState {
+  compact: boolean;
+  pinned: boolean;
+}
 export type VideoFrameAction = "copy" | "view";
 export interface VideoFrame {
   png: Uint8Array;
@@ -20,9 +25,17 @@ export interface MediaTrack {
   title?: string;
   default: boolean;
   text?: boolean;
+  sampleRate?: number;
+  channels?: number;
 }
 
 export interface MediaTrackList {
+  title?: string;
+  artist?: string;
+  album?: string;
+  videoCodec?: string;
+  frameRate?: number;
+  bitRate?: number;
   audio: MediaTrack[];
   subtitles: MediaTrack[];
   tools: "available" | "missing" | "unsupported";
@@ -79,8 +92,7 @@ export function previewMediaMime(path: string) {
 
 export function standaloneMediaKind(file: string) {
   if (/\.svg$/i.test(file)) return;
-  const kind = previewMediaKind(previewMediaMime(file));
-  return kind === "image" || kind === "video" ? kind : undefined;
+  return previewMediaKind(previewMediaMime(file));
 }
 
 export const standaloneMediaExtensions = [
@@ -96,6 +108,8 @@ export interface MediaViewerInfo {
   mime: string;
   src: string | null;
   artwork?: string;
+  playback?: PlaybackSnapshot;
+  restricted?: boolean;
   text?: string;
   truncated?: boolean;
   locale: AppLocale;
@@ -103,11 +117,16 @@ export interface MediaViewerInfo {
 }
 
 export interface MediaViewerApi {
-  info(): Promise<MediaViewerInfo>;
-  window(action: MediaWindowAction): Promise<void>;
+  info(): Promise<MediaViewerInfo | null>;
+  ready(): Promise<void>;
+  present(): Promise<void>;
+  window(action: MediaWindowAction): Promise<PlayerWindowState | undefined>;
+  progress(fraction: number, playing: boolean): Promise<void>;
+  onTransfer(callback: (state: PlaybackSnapshot) => void): () => void;
   onMaximized(callback: (maximized: boolean) => void): () => void;
   save(): Promise<boolean>;
   copyImage(png: Uint8Array): Promise<void>;
+  copyStatistics(text: string): Promise<void>;
   videoFrame(action: VideoFrameAction, frame: VideoFrame): Promise<void>;
   tracks(): Promise<MediaTrackList>;
   subtitle(index: number): Promise<string>;

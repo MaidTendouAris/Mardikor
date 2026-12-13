@@ -48,6 +48,10 @@ import { isDeepStrictEqual } from "node:util";
 import AdmZip from "adm-zip";
 import { inspectMdkInsertionAssets, type InsertionSource } from "./insertion-assets";
 import { createMdkMarkdownParser } from "../shared/markdown-parser";
+import { allowedMdxModule } from "../shared/mdx-runtime";
+import { mdxFeature } from "../shared/workspace";
+import {collectMdx,mappedMetadata,MdxNavigationRequired} from "./mdx-import";
+import {staticMdx, parseMdx, expandMdx, rewriteMdxPaths, mdxTarget } from "../shared/mdx";
 import { allMarkdownFeatures, markdownFeatures as syntaxFeatures, supportsMarkdownFeature } from "../shared/markdown-features";
 import type { MarkdownExtensionEnv } from "../shared/markdown-extensions";
 import { explicitHeadingId, v2HeadingAnchors } from "../shared/mdk-anchors";
@@ -61,6 +65,7 @@ import {
   serializeOutline,
   moveOutline,
   removeOutline,
+  removeOutlineEntries,
 } from "../shared/tree";
 import { splitMarkdownByHeading } from "../shared/markdown";
 import { assertPassiveSvg, classifyResource, detectMediaType, fontDataUrl } from "./media";
@@ -76,7 +81,7 @@ import {
   writeExtractedEntry,
 } from "./resource-files";
 import { isFixedResourceFolder } from "../shared/resources";
-import { numberedManuscriptName } from "../shared/workspace";
+import { canDeleteProjectPath, numberedManuscriptName } from "../shared/workspace";
 import { markdownLinkTokens, rewriteResourceLinks } from "./resource-references";
 import { CONTENTS_MARKDOWN_PATH, entryDisplayName } from "../shared/mdk";
 import {
@@ -341,7 +346,7 @@ function load(file: string, expectedRevision?: string): Document {
   return doc;
 }
 function assertEditable(doc: Document) {
-  if (manifest(doc).required.some((feature) => !supportsMarkdownFeature(feature)))
+  if (manifest(doc).required.some((feature) => !supportsProjectFeature(feature)))
     throw new Error(t("工程需要当前应用未支持的能力，内容只读。"));
 }
 
@@ -397,8 +402,88 @@ function coreTable(doc: Document, name: string) {
 function manifest(doc: Document) {
   return inspectManifest(coreTable(doc, "mdk.toml"));
 }
+const supportsProjectFeature = (token: string) => token === mdxFeature || supportsMarkdownFeature(token);
+const hasMdx = (doc: Document) => manifest(doc).required.includes(mdxFeature);
+const mdxPath = (name: string) => name.startsWith("markdown/") && name.endsWith(".mdx");
+const mdxFiles = (doc: Document) =>
+  doc.zip.getEntries().some((e) => !e.isDirectory && mdxPath(e.entryName));
+
+function assertMdxRemoved(doc: Document) {
+  const inUse = () => new Error(t("仍有 MDX 文稿，不能移除能力声明。"));
+  if (mdxFiles(doc)) throw inUse();
+  const presets = optionalTable(doc, "publication.toml").presets;
+  if (
+    Array.isArray(presets) &&
+    presets.some(
+      (item) => isTable(item) && Array.isArray(item.requires) && item.requires.includes(mdxFeature),
+    )
+  )
+    throw inUse();
+  const features = settings(doc).markdownFeatures;
+  for (const item of doc.zip.getEntries()) {
+    const name = item.entryName;
+    if (item.isDirectory || !name.startsWith("markdown/") || !name.endsWith(".md")) continue;
+    const source = assertUtf8Source(doc, name);
+    const env: MarkdownExtensionEnv = { markdownFeatures: features, allReviewBranches: true };
+    const tokens = markdownParser.parse(source, env);
+    for (const ref of [
+      ...markdownLinkTokens(tokens),
+      ...markdownLinkTokens(env.unrenderedNotes ?? []),
+    ]) {
+      const target = resolveReference(name, ref.url, ref.media);
+      if (target.kind === "local" && mdxPath(target.path)) throw inUse();
+    }
+  }
+}
+
+function legacyMdxPaths(doc: Document) {
+  return doc.zip
+    .getEntries()
+    .filter((item) => !item.isDirectory && mdxPath(item.entryName))
+    .map((item) => item.entryName);
+}
+
+function enableMdx(doc: Document, includeExisting: boolean | "move" = false) {
+  if (doc.mode !== "00") throw new Error(t("只有通用工程支持 MDX 正文，书籍和漫画模式不可启用。"));
+  if (hasMdx(doc)) return;
+  if (includeExisting === "move") {
+    const occupied = new Set(
+      doc.zip.getEntries().map((item) => item.entryName.normalize("NFC").toLowerCase()),
+    );
+    const moves = new Map<string, string>();
+    for (const source of legacyMdxPaths(doc)) {
+      const target = "resources/other/" + source.slice("markdown/".length);
+      validatePath(target);
+      const key = target.normalize("NFC").toLowerCase();
+      if (occupied.has(key)) throw new Error(t("目标路径已存在。") + " " + target);
+      occupied.add(key);
+      moves.set(source, target);
+    }
+    if (moves.size) rewriteMdkPaths(doc, (name) => moves.get(name));
+  }
+  if (!includeExisting && mdxFiles(doc))
+    throw new Error(
+      t("请先在 mdk.toml 中明确启用 mdk.mdx@1，现有 markdown/ 下的 .mdx 附件也将作为正文检查。"),
+    );
+  const raw = coreTable(doc, "mdk.toml");
+  raw.features = {
+    ...(isTable(raw.features) ? raw.features : {}),
+    required: [...manifest(doc).required, mdxFeature],
+  };
+  put(doc, "mdk.toml", stringify(raw));
+}
+
 function contents(doc: Document): MdkContents {
-  const outline = inspectOutline(coreTable(doc, "contents.toml"));
+  const info = manifest(doc);
+  let outline;
+  try {
+    outline = inspectOutline(coreTable(doc, "contents.toml"), info.required.includes(mdxFeature));
+  } catch (error) {
+    const unsupported = info.required.find(token => !supportsProjectFeature(token));
+    if (unsupported) throw new MdkValidationError("core", "unverified", "mdk.capability.unsupported",
+      t("工程需要当前应用未支持的能力：{0}", unsupported));
+    throw error;
+  }
   return {
     schema_version: 2,
     entries: outline.entries,
@@ -454,6 +539,7 @@ function publicationInfo(doc: Document) {
       optionalTable(doc, "publication.toml"),
       style,
       doc.mode,
+      hasMdx(doc),
     );
   } catch (error) {
     const issue: ValidationIssue = {
@@ -532,8 +618,10 @@ function writeSettings(doc: Document, value: MdkSettings) {
   if (next.changed) put(doc, "settings.toml", stringify(next.raw));
 }
 function validateMdkText(doc: Document, name: string, source: string) {
-  if (name === "mdk.toml") inspectManifest(parseCoreSource(source));
-  else if (name === "contents.toml") inspectOutline(parseCoreSource(source));
+  if (name === "mdk.toml") {
+    inspectManifest(parseCoreSource(source));
+  }
+  else if (name === "contents.toml") inspectOutline(parseCoreSource(source), hasMdx(doc));
   else if (name === "settings.toml") {
     const problems = settingsProblems(doc, parseCoreSource(source));
     if (problems.length)
@@ -542,7 +630,7 @@ function validateMdkText(doc: Document, name: string, source: string) {
     const raw = parseCoreSource(source);
     const previous = optionalPreviousTable(doc, "publication.toml");
     const authoredErrors = (value: Table) => {
-      const info = inspectV2Publication(value, {}, doc.mode);
+      const info = inspectV2Publication(value, {}, doc.mode,hasMdx(doc));
       return [
         ...info.issues,
         ...info.presets.flatMap(({ issues }) => issues),
@@ -607,15 +695,15 @@ function project(doc: Document): MdkProject {
         documentCharacters[path] = countDocumentCharacters(source);
     }),
     settings_readonly: settingsInfo(doc).readonly,
-    readonly: info.required.some((feature) => !supportsMarkdownFeature(feature)),
+    readonly: info.required.some((feature) => !supportsProjectFeature(feature)),
     mode: doc.mode,
     contents: control,
     documentCharacters,
     settings: settings(doc),
-    files: projectFiles(doc),
+    files: projectFiles(doc, info.required.includes(mdxFeature)),
   };
 }
-function projectFiles(doc: Document): MdkProject["files"] {
+function projectFiles(doc: Document, mdx = false): MdkProject["files"] {
   return doc.zip.getEntries().map((e) => ({
     path: e.entryName.replace(/\/$/, ""),
     bytes: e.header.size,
@@ -629,7 +717,7 @@ function projectFiles(doc: Document): MdkProject["files"] {
       ? "directory"
       : controlFiles.includes(e.entryName)
         ? "control"
-        : e.entryName.startsWith("markdown/")
+        : e.entryName.startsWith("markdown/") && (!/\.mdx$/i.test(e.entryName) || (mdx && mdxPath(e.entryName)))
           ? "markdown"
           : e.entryName.startsWith("resources/")
             ? "resource"
@@ -671,14 +759,14 @@ function put(doc: Document, name: string, value: string | Buffer) {
   );
 }
 
-function putContents(doc: Document, value: MdkContents) {
+function putContents(doc: Document, value: MdkContents, deletedPaths?: ReadonlySet<string>) {
   const raw = doc.zip.getEntry("contents.toml")
     ? coreTable(doc, "contents.toml")
     : {};
   put(
     doc,
     "contents.toml",
-    stringify(applyOutline(raw, value.entries, randomUUID)),
+    stringify(applyOutline(raw, value.entries, randomUUID, deletedPaths, hasMdx(doc))),
   );
 }
 
@@ -723,7 +811,7 @@ function syncContentsMarkdown(doc: Document, control: MdkContents) {
       let label = position;
       if (entry) {
         const name =
-          entryDisplayName(entry) ?? path.posix.basename(entry.path, ".md");
+          entryDisplayName(entry) ?? path.posix.parse(entry.path).name;
         label +=
           " " +
           name
@@ -760,10 +848,10 @@ function assertWritableText(doc: Document, internalPath: string) {
     );
 }
 
-function orderedMdk(doc: Document, strict = false) {
+function orderedMdk(doc: Document, strict = false, omitGeneratedContents = false) {
   doc.mode = manifest(doc).mode;
   assertEditable(doc);
-  syncContentsMarkdown(doc, contents(doc));
+  if (!omitGeneratedContents) syncContentsMarkdown(doc, contents(doc));
   checkNames(
     doc.zip
       .getEntries()
@@ -804,9 +892,9 @@ function serializeProtected(zip: StoreArchive) {
 function commit(
   file: string,
   doc: Document,
-  options: { overwrite?: boolean; strict?: boolean } = {},
+  options: { overwrite?: boolean; strict?: boolean; omitGeneratedContents?: boolean } = {},
 ) {
-  const zip = orderedMdk(doc, options.strict);
+  const zip = orderedMdk(doc, options.strict, options.omitGeneratedContents);
   const output = doc.access ? serializeProtected(zip) : null;
   try {
     const bytes = doc.access && output
@@ -996,7 +1084,7 @@ function newMdk(mode: string, features?: readonly string[]): Document {
   return doc;
 }
 
-export function createMdkProject(file: string, mode: string, overwrite = true) {
+export function createMdkProject(file: string, mode: string, overwrite = true, initialName = "001") {
   const doc = newMdk(mode);
   const previous = overwrite && fs.existsSync(file) ? load(file) : undefined;
   if (previous) {
@@ -1006,13 +1094,194 @@ export function createMdkProject(file: string, mode: string, overwrite = true) {
     doc.revision = previous.revision;
     doc.access = previous.access;
   }
-  put(doc, "markdown/001.md", "# 001\n\n");
+  const initialPath = `markdown/${initialName}.md`;
+  put(doc, initialPath, `# ${initialName}\n\n`);
   putContents(doc, {
     schema_version: 2,
-    entries: [{ id: randomUUID(), path: "markdown/001.md", position: "1" }],
+    entries: [{ id: randomUUID(), path: initialPath, position: "1" }],
   });
   commit(file, doc, { overwrite: !!previous });
   return openMdkProject(file);
+}
+
+function importMdxSources(doc: Document, bundle: ReturnType<typeof collectMdx>) {
+  enableMdx(doc);
+  const raw = doc.zip.getEntry("contents.toml") ? coreTable(doc, "contents.toml") : {};
+  const documents = (raw.documents ??= []) as Table[];
+  for (const [name, value] of bundle.files) {
+    if (doc.zip.getEntry(name)) throw new Error(t("目标路径已存在。") + " " + name);
+    put(doc, name, value);
+    if (name.startsWith("markdown/") && /\.mdx?$/.test(name))
+      documents.push({ id: randomUUID(), path: name });
+  }
+  put(doc, "contents.toml", stringify(raw));
+}
+
+function convertManuscripts(doc: Document, report: string[], lossy: boolean) {
+  const header = manifest(doc);
+  if (!hasMdx(doc) || header.mode !== "00")
+    throw new Error(t("只有通用工程支持 MDX 正文，书籍和漫画模式不可启用。"));
+  assertEditable(doc);
+  if (header.optional.some((token) => !supportsProjectFeature(token) && token !== "mdk.settings-full@1"))
+    throw new Error(t("工程含未验证扩展，无法确认改名不会破坏关联。"));
+  const raw = coreTable(doc, "contents.toml");
+  const files = doc.zip
+    .getEntries()
+    .filter((item) => !item.isDirectory)
+    .map((item) => item.entryName);
+  const reserved = new Set(
+    [...files, ...(contents(doc).documents ?? []).map((d) => d.path)].map((s) =>
+      s.normalize("NFC").toLowerCase(),
+    ),
+  );
+  const mapping = new Map<string, string>();
+  const generated = new Map<string, ReturnType<typeof staticMdx>>();
+  const features = settings(doc).markdownFeatures;
+  const read = (name: string) => (doc.zip.getEntry(name) ? assertUtf8Source(doc, name) : undefined);
+  const cache = new Map<string, ReturnType<typeof parseMdx>>();
+  for (const name of files.filter(mdxPath).sort()) {
+    const next = uniqueName(
+      doc,
+      path.posix.dirname(name),
+      path.posix.basename(name).slice(0, -1),
+      undefined,
+      undefined,
+      reserved,
+    );
+    reserved.add(next.toLowerCase());
+    mapping.set(name, next);
+    const result = expandMdx(name, read, true, cache);
+    for (const ref of cache.get(name)?.references ?? []) {
+      if (ref.imported && !doc.zip.getEntry(mdxTarget(name, ref.url, true)))
+        throw new Error(t("工程中没有文件：{0}", ref.url));
+    }
+    const output = staticMdx(result, {
+      lossy,
+      compatible: true,
+      footnotes: features.includes(syntaxFeatures.footnotes),
+    });
+    generated.set(name, output);
+    report.push(name + " → " + next);
+    if (result.frontmatter) report.push(name + " · " + t("文件头") + " → ∅");
+    for (const item of result.issues)
+      report.push(
+        item.path + ":" + item.location?.line + ":" + item.location?.column + " · " + item.message,
+      );
+  }
+  for (const name of files) {
+    const converted = generated.get(name);
+    if (!converted && !(name.startsWith("markdown/") && name.endsWith(".md"))) continue;
+    const value = converted?.markdown ?? assertUtf8Source(doc, name);
+    const next = mapping.get(name) ?? name;
+    const updated = rewriteResourceLinks(
+      markdownParser,
+      name,
+      value,
+      (target) => mapping.get(target),
+      next,
+      features,
+      (target, fragment) =>
+        target === name ? undefined : generated.get(target)?.anchors.get("0:" + fragment),
+    );
+    if (converted || value !== updated) put(doc, next, updated);
+    if (converted) doc.zip.deleteFile(name);
+  }
+  for (const item of (raw.documents ?? []) as Table[]) {
+    const next = mapping.get(item.path as string);
+    if (next) {
+      report.push(String(item.id) + " → " + next);
+      item.path = next;
+    }
+  }
+  put(doc, "contents.toml", stringify(raw));
+  const control = coreTable(doc, "mdk.toml");
+  control.project_id = randomUUID();
+  if (doc.zip.getEntry("publication.toml")) {
+    const publication = coreTable(doc, "publication.toml");
+    let changed = false;
+    if (Array.isArray(publication.presets))
+      for (const item of publication.presets) {
+        if (isTable(item) && Array.isArray(item.requires) && item.requires.includes(mdxFeature)) {
+          item.requires = item.requires.filter((token) => token !== mdxFeature);
+          changed = true;
+        }
+      }
+    if (changed) put(doc, "publication.toml", stringify(publication));
+  }
+  const required = header.required.filter((feature) => feature !== mdxFeature);
+  (control.features as Table).required = required;
+  if (required.length) report.push("features.required · " + required.join(", "));
+  put(doc, "mdk.toml", stringify(control));
+  assertMdxRemoved(doc);
+}
+
+export function convertMdx(
+  file: string,
+  options: import("../shared/mdk").MdxConversion,
+  output?: string,
+) {
+  if (!options || !["native", "compatible", "lossy"].includes(options.format) || !options.snapshot)
+    throw new Error(t("草稿无效。"));
+  const report: string[] = [];
+  const lossy = options.format === "lossy";
+  let doc: Document;
+  let base: string;
+  if (/\.mdx$/i.test(file)) {
+    let bundle: ReturnType<typeof collectMdx>;
+    try {
+      bundle = collectMdx(file, [], options.snapshot, lossy, false, options.navigation);
+    } catch (error) {
+      if (
+        error instanceof MdxNavigationRequired &&
+        output === undefined &&
+        Array.isArray(options.navigation)
+      )
+        return { pending: error.targets, report: [error.message], fingerprint: "" };
+      throw error;
+    }
+    base = bundle.fingerprint;
+    report.push(...bundle.report);
+    const syntax: string[] = [syntaxFeatures.footnotes];
+    if (
+      [...bundle.files.values()].some(
+        (value) => typeof value === "string" && /(?:~~~|\x60\x60\x60)\s*mermaid\b/i.test(value),
+      )
+    )
+      syntax.push(syntaxFeatures.mermaid);
+    doc = newMdk("00", syntax);
+    importMdxSources(doc, bundle);
+    putContents(doc, {
+      schema_version: 2,
+      entries: [{ id: randomUUID(), path: bundle.entry, position: "1" }],
+    });
+    if (bundle.frontmatter && options.metadata) {
+      const raw = coreTable(doc, "mdk.toml");
+      try {
+        raw.metadata = mappedMetadata(bundle.frontmatter);
+        inspectManifest(raw);
+        report.push("metadata · " + JSON.stringify(raw.metadata));
+        put(doc, "mdk.toml", stringify(raw));
+      } catch {
+        report.push("YAML → ∅");
+      }
+    }
+  } else {
+    if (options.format === "native" || !/\.mdk$/i.test(file)) throw new Error(t("草稿无效。"));
+    doc = load(file);
+    applySnapshot(doc, options.snapshot);
+    base = doc.revision!;
+  }
+  if (options.format !== "native") convertManuscripts(doc, report, lossy);
+  const fingerprint = createHash("sha256")
+    .update(
+      JSON.stringify([base, options.snapshot, options.format, !!options.metadata, options.navigation]),
+    )
+    .digest("hex");
+  if (output !== undefined) {
+    if (!/\.mdk$/i.test(output) || options.fingerprint !== fingerprint) throw new MdkRevisionError();
+    commit(output, doc, { overwrite: false, strict: true });
+  } else orderedMdk(doc, true);
+  return { report, fingerprint };
 }
 
 export function writeImportedMdk(
@@ -1067,8 +1336,9 @@ export function openMdkProject(file: string): MdkProject {
   }
 }
 // Conversion consumes one immutable, already safety-checked container snapshot.
-export function readMdkPublication(file: string) {
+export function readMdkPublication(file: string, draft?: SaveSnapshot) {
   const doc = load(file);
+  if (draft) applySnapshot(doc,draft);
   return {
     project: project(doc),
     presets: publicationInfo(doc),
@@ -1118,6 +1388,7 @@ export function addMdkEntry(
   revision?: string,
   title?: string,
   formatDuplicate?: (stem: string, sequence: number) => string,
+  includeExisting: boolean | "move" = false,
 ) {
   const doc = load(file, revision),
     control = contents(doc);
@@ -1127,10 +1398,11 @@ export function addMdkEntry(
     while (doc.zip.getEntry(`markdown/${String(i).padStart(3, "0")}.md`)) i++;
     filename = `${String(i).padStart(3, "0")}.md`;
   }
+  if (filename.endsWith(".mdx")) enableMdx(doc,includeExisting);
   const name = uniqueName(
     doc,
     "markdown",
-    filename.endsWith(".md") ? filename : `${filename}.md`,
+    /\.mdx?$/.test(filename) ? filename : `${filename}.md`,
     undefined,
     formatDuplicate,
   );
@@ -1154,16 +1426,103 @@ export function addMdkEntry(
       sibling.position,
       "after",
     );
-  put(doc, name, `# ${title ?? path.posix.basename(name, ".md")}\n\n`);
+  put(doc, name, `# ${title ?? path.posix.parse(name).name}\n\n`);
   putContents(doc, control);
   assertEditable(doc);
   commit(file, doc);
   return project(doc);
 }
 
-export function importMdkMarkdown(file: string, sources: readonly string[], revision: string) {
+type MdxImportOptions = {
+  fragments?: boolean;
+  fingerprint?: string;
+  sourceOnly?: boolean;
+  moveAttachments?: boolean;
+  navigation?: Record<string, string[]>;
+};
+function prepareMdxImport(
+  doc: Document,
+  sources: readonly string[],
+  sourceOnly = false,
+  moveAttachments = false,
+  navigation: Record<string, string[]> = {},
+) {
+  const selected = [...new Set(sources.filter((file) => /\.mdx$/i.test(file)))];
+  if (!selected.length) return;
+  const report: string[] = [];
+  const affected = hasMdx(doc) ? [] : legacyMdxPaths(doc);
+  if (!hasMdx(doc)) {
+    if (affected.length) {
+      if (moveAttachments)
+        report.push(
+          ...affected.map((name) => name + " → resources/other/" + name.slice("markdown/".length)),
+        );
+      else report.push(t("MDX 附件将作为正文检查"), ...affected);
+    }
+    enableMdx(doc, moveAttachments ? "move" : true);
+    report.push("features.required + " + mdxFeature);
+  }
+  const fingerprint = createHash("sha256").update(
+    JSON.stringify([sourceOnly, moveAttachments, affected]),
+  );
+  const names = [
+    ...doc.zip.getEntries().map((e) => e.entryName),
+    ...(contents(doc).documents ?? []).map((d) => d.path),
+  ];
+  const bundles = selected.map((file) => {
+    const bundle = collectMdx(
+      file,
+      names,
+      undefined,
+      false,
+      sourceOnly,
+      navigation[file],
+      settings(doc).markdownFeatures,
+    );
+    names.push(...bundle.files.keys());
+    report.push(file, ...bundle.report);
+    fingerprint.update(bundle.fingerprint);
+    return bundle;
+  });
+  return { bundles, report, affected, fingerprint: fingerprint.digest("hex") };
+}
+export function inspectMdxImport(
+  file: string,
+  sources: readonly string[],
+  revision: string,
+  sourceOnly = false,
+  moveAttachments = false,
+  navigation?: Record<string, string[]>,
+) {
   const doc = load(file, revision);
   assertEditable(doc);
+  const plan = prepareMdxImport(doc, sources, sourceOnly, moveAttachments, navigation);
+  if (!plan) throw new Error(t("请选择 Markdown 文件。"));
+  return { report: plan.report, fingerprint: plan.fingerprint, affected: plan.affected };
+}
+export function importMdkMarkdown(
+  file: string,
+  sources: readonly string[],
+  revision: string,
+  options: MdxImportOptions = {},
+) {
+  const doc = load(file, revision);
+  assertEditable(doc);
+  if (
+    !options.fingerprint &&
+    !hasMdx(doc) &&
+    mdxFiles(doc) &&
+    sources.some((source) => /\.mdx$/i.test(source))
+  )
+    enableMdx(doc);
+  const mdx = prepareMdxImport(
+    doc,
+    sources,
+    options.sourceOnly,
+    options.moveAttachments,
+    options.navigation,
+  );
+  if (options.fingerprint && options.fingerprint !== mdx?.fingerprint) throw new MdkRevisionError();
   const control = contents(doc);
   let position = control.entries.reduce((last, entry) => {
     const top = BigInt(entry.position.split(".")[0]);
@@ -1181,11 +1540,20 @@ export function importMdkMarkdown(file: string, sources: readonly string[], revi
   for (const source of new Set(sources)) {
     archiveCheckpoint();
     const filename = path.basename(source);
-    if (!/\.(?:md|markdown)$/i.test(filename))
-      throw new Error(t("请选择 Markdown 文件。"));
+    if (/\.mdx$/i.test(filename)) {
+      const bundle = mdx!.bundles.shift()!;
+      importMdxSources(doc, bundle);
+      entries.push({ id: randomUUID(), path: bundle.entry, position: String(++position) });
+      continue;
+    }
+    if (!/\.(?:md|markdown)$/i.test(filename)) throw new Error(t("请选择 Markdown 文件。"));
     const name = uniqueName(
-      doc, "markdown", filename.replace(/\.(?:md|markdown)$/i, ".md"),
-      undefined, numberedManuscriptName, usedNames,
+      doc,
+      "markdown",
+      filename.replace(/\.(?:md|markdown)$/i, ".md"),
+      undefined,
+      numberedManuscriptName,
+      usedNames,
     );
     const item = addedFile(filename, source);
     const content = readSourceBytes(item.getData(BUFFERED_ENTRY_LIMIT, t("导入 Markdown")), filename);
@@ -1196,7 +1564,9 @@ export function importMdkMarkdown(file: string, sources: readonly string[], revi
     usedNames.add(name.toLowerCase());
     entries.push({ id: randomUUID(), path: name, position: String(++position) });
   }
-  control.entries = control.entries.concat(entries);
+  control.entries = control.entries.concat(
+    entries.filter((entry) => !options.fragments || !mdxPath(entry.path)),
+  );
   putContents(doc, control);
   return { project: commit(file, doc), entries };
 }
@@ -1272,7 +1642,7 @@ export function renameMdkEntry(
   const name = uniqueName(
     doc,
     path.posix.dirname(entry.path),
-    filename.endsWith(".md") ? filename : `${filename}.md`,
+    filename.endsWith(path.posix.extname(entry.path)) ? filename : filename + path.posix.extname(entry.path),
     entry.path,
   );
   const beforeIssues = new Set(
@@ -1349,6 +1719,7 @@ export function splitMdkEntry(file: string, id: string) {
     control = contents(doc),
     entry = entryById(doc, id);
   assertEditable(doc);
+  if (mdxPath(entry.path)) throw new Error(t("此命令仅适用于 Markdown 文稿。"));
   if (control.entries.filter((item) => item.path === entry.path).length !== 1)
     throw new Error(t("此文稿被多个目录项引用，请先解除重复引用再拆分。"));
   const parts = splitMarkdownByHeading(readText(doc, entry.path));
@@ -1362,7 +1733,7 @@ export function splitMdkEntry(file: string, id: string) {
       const name = uniqueName(
         doc,
         path.posix.dirname(entry.path),
-        `${path.posix.basename(entry.path, ".md")}-${part + 2}.md`,
+        `${path.posix.parse(entry.path).name}-${part + 2}.md`,
       );
       put(doc, name, source);
       return {
@@ -1487,11 +1858,18 @@ function rewriteMdkPaths(
   rename: (source: string) => string | undefined,
 ) {
   if (
-    manifest(doc).optional.some((feature) => feature !== "mdk.settings-full@1" && !supportsMarkdownFeature(feature))
+    manifest(doc).optional.some((feature) => feature !== "mdk.settings-full@1" && !supportsProjectFeature(feature))
   )
     throw new Error(t("工程含未验证扩展，无法确认改名不会破坏关联。"));
   const members = doc.zip.getEntries();
+  const mdx = hasMdx(doc);
   for (const entry of members) {
+    if (mdx && mdxPath(entry.entryName) && !entry.isDirectory) {
+      const original = assertUtf8Source(doc, entry.entryName);
+      const next = rewriteMdxPaths(entry.entryName, original, rename);
+      if (original !== next) put(doc, entry.entryName, next);
+      continue;
+    }
     if (
       entry.isDirectory ||
       !entry.entryName.startsWith("markdown/") ||
@@ -1630,6 +2008,24 @@ export function renameMdkResource(
   commit(file, doc);
   return project(doc);
 }
+export function validateDocumentTarget(file: string, name: string) {
+  validatePath(name);
+  const doc = load(file);
+  const manuscript = name === CONTENTS_MARKDOWN_PATH ||
+    (name.startsWith("markdown/") && name.endsWith(".md")) ||
+    (mdxPath(name) && doc.mode === "00" && hasMdx(doc));
+  const entry = doc.zip.getEntry(name);
+  if (!manuscript || !entry || entry.isDirectory)
+    throw new Error(t("工程中没有文件：{0}", name));
+}
+export function readMdkModule(file:string,name:string){
+  validatePath(name);
+  const doc=load(file);
+  if(doc.mode!=="00" || !hasMdx(doc) || !allowedMdxModule(name,true) || manifest(doc).required.some(token=>!supportsProjectFeature(token)))
+    throw new Error(t("禁止访问该引用：{0}",name));
+  if((doc.zip.getEntry(name)?.header.size??0)>8*1024*1024)throw new Error(t("MDX 展开超过 8 MiB。"));
+  return assertUtf8Source(doc,name);
+}
 export function readMdkTextFile(file: string, internalPath: string) {
   const doc = loadContainer(file);
   const source = sourceFile(doc, internalPath);
@@ -1637,10 +2033,15 @@ export function readMdkTextFile(file: string, internalPath: string) {
 }
 export function readMdkMarkdownReferences(file: string, internalPath: string) {
   const doc = load(file);
-  if (!internalPath.startsWith("markdown/") || !internalPath.endsWith(".md"))
+  if (!internalPath.startsWith("markdown/") || !(internalPath.endsWith(".md") || (mdxPath(internalPath) && hasMdx(doc))))
     throw new Error(t("工程中没有文件：{0}", internalPath));
-  if (manifest(doc).required.some((token) => !supportsMarkdownFeature(token)))
+  if (manifest(doc).required.some((token) => !supportsProjectFeature(token)))
     throw new Error("工程含未支持的必需能力，无法确认活动引用。");
+  if (mdxPath(internalPath)) {
+    const parsed = parseMdx(internalPath,assertUtf8Source(doc,internalPath));
+    if (parsed.issues.length) throw new Error(parsed.issues[0].message);
+    return parsed.references.map(({url,media,imported,location})=>({url,media,imported,location,target:resolveReference(internalPath,url,media)}));
+  }
   const env: MarkdownExtensionEnv = { markdownFeatures: settings(doc).markdownFeatures, allReviewBranches: true };
   const tokens = markdownParser.parse(readText(doc, internalPath), env);
   return [...markdownLinkTokens(tokens), ...markdownLinkTokens(env.unrenderedNotes ?? [])].map(({ url, media }) => ({
@@ -1650,7 +2051,7 @@ export function readMdkMarkdownReferences(file: string, internalPath: string) {
 export function readMdkDocuments(file: string, paths: string[]) {
   const doc = load(file);
   return [...new Set(paths)].map((path) => {
-    if (!path.startsWith("markdown/") || !/\.md$/i.test(path))
+    if (!path.startsWith("markdown/") || !(/\.md$/i.test(path) || (hasMdx(doc) && mdxPath(path))))
       throw new Error(t("工程中没有文件：{0}", path));
     return { path, content: readText(doc, path) };
   });
@@ -1668,7 +2069,9 @@ export function saveMdkTextFile(
   if (existing) assertUtf8Source(doc, internalPath);
   if (typeof content !== "string" || /[\uD800-\uDFFF]/u.test(content) || !isTextData(Buffer.from(content), internalPath))
     throw new Error(t("只能创建 UTF-8 纯文本文件。"));
+  const checkRemoval=internalPath==="mdk.toml"&&hasMdx(doc);
   put(doc, internalPath, content);
+  if(checkRemoval&&!hasMdx(doc))assertMdxRemoved(doc);
   commit(file, doc);
   return { path: internalPath, content };
 }
@@ -1814,7 +2217,8 @@ export function createTextFile(
   const doc = load(file);
   if (doc.zip.getEntry(internalPath) || doc.zip.getEntry(internalPath + "/"))
     throw new Error(t("文件或目录已存在。"));
-  if (internalPath.startsWith("markdown/") && !internalPath.endsWith(".md"))
+  if (mdxPath(internalPath)) enableMdx(doc);
+  else if (internalPath.startsWith("markdown/") && !internalPath.endsWith(".md"))
     throw new Error(t("markdown/ 正文仅支持 .md 文件。"));
   if (!isTextData(Buffer.from(content), internalPath))
     throw new Error(t("只能创建 UTF-8 纯文本文件。"));
@@ -1826,9 +2230,9 @@ export function createTextFile(
 }
 export function addMdkReference(file: string, internalPath: string) {
   validatePath(internalPath);
-  if (!internalPath.startsWith("markdown/") || !internalPath.endsWith(".md"))
-    throw new Error(t("只能将 markdown/ 下的 .md 文稿加入目录。"));
   const doc = load(file);
+  if (!internalPath.startsWith("markdown/") || !(internalPath.endsWith(".md") || (mdxPath(internalPath) && hasMdx(doc))))
+    throw new Error(t("只能将 markdown/ 下的 .md 文稿加入目录。"));
   assertEditable(doc);
   readText(doc, internalPath);
   const control = contents(doc),
@@ -1914,34 +2318,82 @@ export function renameProjectFile(
   commit(file, doc);
   return project(doc);
 }
-export function deleteProjectFile(file: string, internalPath: string) {
-  validatePath(internalPath);
-  if (["mimetype", "mdk.toml", "contents.toml"].includes(internalPath))
+function deletionEntries(doc: Document, paths: string[]) {
+  if (Array.isArray(paths) && paths.some((name) => !canDeleteProjectPath(name)))
     throw new Error(t("不能删除关键工程文件。"));
-  const doc = load(file),
-    control = contents(doc);
-  const removedIds = control.entries
-    .filter(
-      (e) => e.path === internalPath || e.path.startsWith(internalPath + "/"),
-    )
-    .map((e) => e.id);
-  for (const id of removedIds)
-    control.entries = removeOutline(control.entries, id);
-  for (const entry of doc.zip.getEntries())
-    if (
-      entry.entryName === internalPath ||
-      entry.entryName.startsWith(internalPath + "/")
-    )
-      doc.zip.deleteFile(entry.entryName);
-  putContents(doc, control);
+  const entries = selectResourceEntries(doc.zip, paths, false);
+  if (entries.some((entry) => !canDeleteProjectPath(entry.entryName.replace(/\/$/, ""))))
+    throw new Error(t("不能删除关键工程文件。"));
+  return entries;
+}
+
+export function inspectProjectDeletion(file: string, paths: string[], revision?: string) {
+  const doc = load(file, revision);
+  const selected = deletionEntries(doc, paths);
+  const deleted = new Set([...paths, ...selected.map((entry) => entry.entryName.replace(/\/$/, ""))]);
+  const markdownFeatures = settings(doc).markdownFeatures;
+  const references: { source: string; target: string }[] = [];
+  let count = 0;
+  let unchecked = 0;
+  for (const entry of doc.zip.getEntries()) {
+    archiveCheckpoint();
+    const source = entry.entryName;
+    if (entry.isDirectory || !source.startsWith("markdown/") || !(source.endsWith(".md") || (mdxPath(source) && hasMdx(doc))) || deleted.has(source))
+      continue;
+    let tokens: Token[] = [];
+    let refs: ReturnType<typeof parseMdx>["references"] = [];
+    const env: MarkdownExtensionEnv = { markdownFeatures, allReviewBranches: true };
+    try {
+      if (mdxPath(source)) {
+        const parsed = parseMdx(source, assertUtf8Source(doc, source));
+        refs = parsed.references;
+        if (parsed.issues.length || expandMdx(source, name => name === source ? parsed.input : "").issues.length) unchecked++;
+      } else tokens = markdownParser.parse(text(entry.getData()), env);
+    } catch {
+      unchecked++;
+      continue;
+    }
+    const targets = new Set<string>();
+    for (const { url, media } of [
+      ...refs,
+      ...markdownLinkTokens(tokens),
+      ...markdownLinkTokens(env.unrenderedNotes ?? []),
+    ]) {
+      const target = resolveReference(source, url, media);
+      if (target.kind === "local" && deleted.has(target.path)) targets.add(target.path);
+    }
+    count += targets.size;
+    for (const target of targets) {
+      if (references.length >= 12) break;
+      references.push({ source, target });
+    }
+  }
+  return { count, references, unchecked };
+}
+
+export function deleteProjectFiles(file: string, paths: string[], revision?: string) {
+  const doc = load(file, revision);
   assertEditable(doc);
-  commit(file, doc);
+  const selected = deletionEntries(doc, paths);
+  const deleted = new Set(selected.map((entry) => entry.entryName));
+  const control = contents(doc);
+  const removed = new Set(control.entries.filter((entry) => deleted.has(entry.path)).map((entry) => entry.id));
+  if (removed.size || control.documents?.some(({ path }) => deleted.has(path))) {
+    control.entries = removeOutlineEntries(control.entries, removed);
+    putContents(doc, control, deleted);
+  }
+  for (const entry of selected) doc.zip.deleteFile(entry.entryName);
+  commit(file, doc, { omitGeneratedContents: deleted.has(CONTENTS_MARKDOWN_PATH) });
   return project(doc);
+}
+
+export function deleteProjectFile(file: string, internalPath: string) {
+  return deleteProjectFiles(file, [internalPath]);
 }
 
 export function validateCleanMdkManuscript(file: string, path: string, content: string) {
   const doc = load(file);
-  if (manifest(doc).required.some((token) => !supportsMarkdownFeature(token)))
+  if (manifest(doc).required.some((token) => !supportsProjectFeature(token)))
     throw new Error("工程含未支持的必需能力。");
   if (!path.startsWith("markdown/") || !path.endsWith(".md") || !doc.zip.getEntry(path))
     throw new Error("找不到指定的工程文稿。");
@@ -1951,6 +2403,8 @@ export function validateCleanMdkManuscript(file: string, path: string, content: 
 
 function referenceIssues(doc: Document, onText?: (path: string, source: string) => void, selected?: { path: string; content: string }): ValidationIssue[] {
   const markdownFeatures = settings(doc).markdownFeatures;
+  const mdx = hasMdx(doc);
+  const cached = new Map<string, ReturnType<typeof parseMdx>>();
   const issues: ValidationIssue[] = [],
     used = new Set<string>();
   const files = new Set(
@@ -2017,12 +2471,16 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
       if (fragment) {
         if (
           target.path.startsWith("markdown/") &&
-          target.path.endsWith(".md")
+          (target.path.endsWith(".md") || (mdx && mdxPath(target.path)))
         ) {
           let found = false;
           try {
             const anchor = decodeURIComponent(fragment);
             let anchors = headings.get(target.path);
+            if (!anchors && mdxPath(target.path)) {
+              anchors = new Set(parseMdx(target.path, readText(doc, target.path)).headings.values());
+              headings.set(target.path, anchors);
+            }
             if (!anchors) {
               const tokens = markdownParser.parse(
                 selected?.path === target.path ? selected.content : readText(doc, target.path),
@@ -2184,6 +2642,47 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
       locateMarkdownIssues(entry.entryName, source, tokens, problems, markdownParser.normalizeLink);
     }
   }
+  if (mdx && !selected) {
+    const seen = new Set<string>();
+    const read = (name: string) => {
+      try {
+        return assertUtf8Source(doc, name);
+      } catch {
+        return undefined;
+      }
+    };
+    for (const name of files) {
+      if (!mdxPath(name)) continue;
+      archiveCheckpoint();
+      const result = expandMdx(name, read, true, cached);
+      const parsed = cached.get(name);
+      if (parsed) {
+        onText?.(name, parsed.input);
+        for (const ref of parsed.references) {
+          const before = issues.length;
+          if (ref.imported) {
+            try {
+              mdxTarget(name, ref.url, true);
+            } catch (error) {
+              issues.push({
+                severity: "error",
+                code: "E_REFERENCE_UNSAFE",
+                path: name,
+                message: String(error),
+              });
+            }
+          }
+          check(name, ref.url, ref.media);
+          for (let i = before; i < issues.length; i++) issues[i].location = ref.location;
+        }
+      }
+      for (const issue of result.issues) {
+        const key = JSON.stringify(issue);
+        if (!seen.has(key)) issues.push(issue);
+        seen.add(key);
+      }
+    }
+  }
   for (const name of files)
     if (name.startsWith("resources/") && !used.has(name))
       issues.push({
@@ -2218,7 +2717,7 @@ function diagnostics(doc: Document, onText?: (path: string, source: string) => v
       message: t("目录指向的文稿缺失；允许保存未完成工程，交付前需恢复文件或删除条目。"),
     });
   }
-  for (const field of header.required.filter((feature) => !supportsMarkdownFeature(feature)))
+  for (const field of header.required.filter((feature) => !supportsProjectFeature(feature)))
     issues.push({
       scope: "core",
       status: "unverified",
@@ -2228,7 +2727,7 @@ function diagnostics(doc: Document, onText?: (path: string, source: string) => v
       field: "features.required",
       message: t("工程需要当前应用未支持的能力：{0}", field),
     });
-  for (const feature of header.optional.filter((feature) => !supportsMarkdownFeature(feature)))
+  for (const feature of header.optional.filter((feature) => !supportsProjectFeature(feature)))
     issues.push({
       scope: "presentation",
       status: "unverified",
@@ -2257,6 +2756,7 @@ function diagnostics(doc: Document, onText?: (path: string, source: string) => v
       message: t("当前展示器未实现此设置：{0}", field),
     });
   for (const item of referenceIssues(doc, onText)) {
+    if (item.scope === "content") { issues.push(item); continue; }
     const status =
       item.status ??
       (item.code === "E_EXTERNAL_MEDIA" ? "unverified" : undefined);
@@ -2405,9 +2905,11 @@ export function validateBareMdk(bytes: Buffer): ValidationReport {
   return report;
 }
 
-export function validateMdk(file: string): ValidationReport {
+export function validateMdk(file: string,draft?:SaveSnapshot): ValidationReport {
   try {
-    return validateDocument(load(file));
+    const doc=load(file);
+    if(draft)applySnapshot(doc,draft);
+    return validateDocument(doc);
   } catch (error) {
     const issue: ValidationIssue =
       error instanceof MdkValidationError
@@ -2489,9 +2991,11 @@ function filterDelivery(doc: Document, selection: DeliverySelection) {
 export function planMdkExport(
   file: string,
   selection: DeliverySelection = {},
+  draft?:SaveSnapshot,
 ): ExportPlan {
-  const doc = load(file),
-    meta = filterDelivery(doc, selection),
+  const doc = load(file);
+  if(draft)applySnapshot(doc,draft);
+  const meta = filterDelivery(doc, selection),
     issues = diagnostics(doc);
   return {
     revision: doc.revision!,
@@ -2519,8 +3023,9 @@ export function exportMdk(
   output: string,
   confirmedRevision = "",
   selection: DeliverySelection = {},
+  draft?:SaveSnapshot,
 ) {
-  const plan = planMdkExport(file, selection);
+  const plan = planMdkExport(file, selection,draft);
   if (plan.confirmation_required && !confirmedRevision)
     throw new Error(t("请先确认本次交付剔除的文件。"));
   if (confirmedRevision && confirmedRevision !== plan.revision)
@@ -2532,6 +3037,7 @@ export function exportMdk(
   const doc = load(file);
   if (doc.revision !== plan.revision)
     throw new Error(t("交付预检后源工程已变化，请重新预检。"));
+  if(draft)applySnapshot(doc,draft);
   filterDelivery(doc, selection);
   commit(output, doc, {
     overwrite: false,
@@ -2572,6 +3078,8 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
   const canRewriteAnchors = markdownFeatures.includes(syntaxFeatures.headings) &&
     declarations.optional.every((token) => token === "mdk.settings-full@1" || supportsMarkdownFeature(token));
   const aliasUpdates = new Map<string, Map<string, string>>();
+  // Resolve the new capability set before validating an outline in the same transaction.
+  texts.sort((a,b)=>Number(b.path==="mdk.toml")-Number(a.path==="mdk.toml"));
   for (const { path: internalPath, content } of texts) {
     validatePath(internalPath);
     assertWritableText(doc, internalPath);
@@ -2595,10 +3103,10 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
   if (aliasUpdates.size && settings(doc).markdownFeatures.includes(syntaxFeatures.headings)) {
     for (const entry of doc.zip.getEntries()) {
       const name = entry.entryName;
-      if (entry.isDirectory || !name.startsWith("markdown/") || !name.endsWith(".md")) continue;
+      if (entry.isDirectory || !name.startsWith("markdown/") || !(name.endsWith(".md") || (mdxPath(name) && hasMdx(doc)))) continue;
       const original = readText(doc, name);
       if (!original.includes("#")) continue;
-      const updated = rewriteResourceLinks(markdownParser, name, original, () => undefined, name,
+      const updated = mdxPath(name) ? rewriteMdxPaths(name, original, () => undefined, (path, fragment) => aliasUpdates.get(path)?.get(fragment)) : rewriteResourceLinks(markdownParser, name, original, () => undefined, name,
         markdownFeatures, (path, fragment) => aliasUpdates.get(path)?.get(fragment));
       if (updated !== original) {
         put(doc, name, updated);
@@ -2612,7 +3120,7 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
     if (snapshot.positions && snapshot.outline)
       throw new Error(t("目录更新格式无效。"));
     if (snapshot.outline)
-      put(doc, "contents.toml", stringify(updateOutlineNodes(coreTable(doc, "contents.toml"), snapshot.outline)));
+      put(doc, "contents.toml", stringify(updateOutlineNodes(coreTable(doc, "contents.toml"), snapshot.outline, hasMdx(doc))));
     else updatePositions(doc, snapshot.positions!);
   }
   if (snapshot.settings) {
@@ -2620,6 +3128,7 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
       throw new Error(t("设置源码与设置表单存在冲突。"));
     writeSettings(doc, snapshot.settings);
   }
+  if(declarations.required.includes(mdxFeature)&&!hasMdx(doc))assertMdxRemoved(doc);
   return synchronizedHeadingLinks.length ? synchronizedHeadingLinks : undefined;
 }
 export function saveMdkSnapshot(
@@ -2677,7 +3186,8 @@ export function applyMdkBatch(
   const writtenIds = new Set(batch.writes.map(({ id }) => id));
   for (const item of batch.newEntries) {
     validatePath(item.path);
-    if (!item.path.startsWith("markdown/") || !item.path.endsWith(".md"))
+    if (mdxPath(item.path)) enableMdx(doc);
+    else if (!item.path.startsWith("markdown/") || !item.path.endsWith(".md"))
       throw new Error(t("只能将 markdown/ 下的 .md 文稿加入目录。"));
     if (paths.has(item.path))
       throw new Error(t("目标路径已存在。") + " " + item.path);
@@ -2696,7 +3206,7 @@ export function applyMdkBatch(
         path: entry.path,
         content:
           item.markdown ??
-          `# ${item.title ?? path.posix.basename(entry.path, ".md")}\n\n`,
+          `# ${item.title ?? path.posix.parse(entry.path).name}\n\n`,
       });
   }
   const byId = new Map(control.entries.map((entry) => [entry.id, entry]));
@@ -2739,7 +3249,7 @@ export function insertMdkResources(
     throw new Error(t("工程版本已变化，请重新拖入；原文和资源未修改。"));
   if (
     !insertion.text?.path.startsWith("markdown/") ||
-    !insertion.text.path.endsWith(".md") ||
+    !(insertion.text.path.endsWith(".md") || (hasMdx(doc) && mdxPath(insertion.text.path))) ||
     typeof insertion.text.content !== "string"
   )
     throw new Error(t("只能向 Markdown 文稿插入资源。"));
@@ -2823,7 +3333,7 @@ export function checkMdkDirectory(directory: string) {
     return parseCoreSource(text(fs.readFileSync(file)));
   }
   const manifest = inspectManifest(readControl("mdk.toml", MAX_MANIFEST_BYTES));
-  inspectOutline(readControl("contents.toml", MAX_FILE));
+  inspectOutline(readControl("contents.toml", MAX_FILE), manifest.required.includes(mdxFeature));
   return manifest.mode;
 }
 

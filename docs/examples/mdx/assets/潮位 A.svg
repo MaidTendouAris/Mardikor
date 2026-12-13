@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="144" viewBox="0 0 480 144">
+  <title>白沙湾水尺 A · 四次潮位观测</title>
+  <desc>从左到右依次为 84、126、162、108 厘米，虚线为均值 120 厘米。</desc>
+  <rect width="480" height="144" rx="12" fill="#eff6f8"/>
+  <path d="M36 18V126 M172 18V126 M308 18V126 M444 18V126" stroke="#c5dce0" stroke-width="1.5"/>
+  <path d="M36 112L172 70L308 34L444 88V126H36Z" fill="#bce7e3"/>
+  <path d="M16 76H464" stroke="#416880" stroke-width="2" stroke-dasharray="6 5"/>
+  <path d="M36 112L172 70L308 34L444 88" fill="none" stroke="#0a7277" stroke-width="3.5" stroke-linejoin="round"/>
+  <g stroke="#fff" stroke-width="2" fill="#0a7277">
+    <circle cx="36" cy="112" r="5"/>
+    <circle cx="172" cy="70" r="5"/>
+    <circle cx="308" cy="34" r="7" fill="#d05a21"/>
+    <circle cx="444" cy="88" r="5"/>
+  </g>
+</svg>

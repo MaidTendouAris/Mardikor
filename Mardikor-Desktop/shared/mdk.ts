@@ -125,7 +125,7 @@ export interface ProjectFile {
 
 export interface MdkProject {
   protected?: boolean;
-  format?: "mdk" | "markdown" | "text";
+  format?: "mdk" | "mdx" | "markdown" | "text";
   encoding?: string;
   revision: string;
   projectId?: string;
@@ -134,6 +134,7 @@ export interface MdkProject {
   mode: MdkMode;
   contents: MdkContents;
   documentCharacters?: Record<string, number>;
+  sourceRevisions?: Record<string, string>;
   synchronizedHeadingLinks?: string[];
   settings: MdkSettings;
   files: ProjectFile[];
@@ -142,10 +143,18 @@ export interface MdkProject {
   readonly: boolean;
 }
 
+export interface MdxConversion {
+  navigation?: string[];
+  format:"native"|"compatible"|"lossy";
+  metadata?:boolean;
+  snapshot:SaveSnapshot;
+  fingerprint?:string;
+}
+
 export interface SaveSnapshot {
   revision: string;
-  text?: { path: string; content: string };
-  texts?: { path: string; content: string }[];
+  text?: { path: string; content: string; revision?: string };
+  texts?: { path: string; content: string; revision?: string }[];
   positions?: EntryPositionUpdate[];
   outline?: OutlineNodeUpdate[];
   settings?: MdkSettings;
@@ -157,7 +166,7 @@ export interface OutlineNodeUpdate {
   order: number;
 }
 export interface ResourceInsertion extends SaveSnapshot {
-  text: { path: string; content: string };
+  text: { path: string; content: string;revision?:string };
   marker: string;
 }
 export interface ResourceInsertionResult {
@@ -190,9 +199,16 @@ export interface EntryContent {
 }
 
 export interface TextFileContent {
+  revision?: string;
   path: string;
   content: string;
   encoding?: string;
+}
+
+export interface ProjectDeletionReferences {
+  count: number;
+  references: { source: string; target: string }[];
+  unchecked: number;
 }
 
 export interface EntryPositionUpdate {

@@ -4,6 +4,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
+  type ReactNode,
 } from "react";
 
 export function PlayerSlider({
@@ -14,7 +15,9 @@ export function PlayerSlider({
   step,
   disabled = false,
   onChange,
+  onScrub,
   onHover,
+  children,
 }: {
   label: string;
   value: number;
@@ -23,14 +26,15 @@ export function PlayerSlider({
   step: number;
   disabled?: boolean;
   onChange: (value: number) => void;
+  onScrub?: (value: number | null) => void;
   onHover?: (fraction: number | null) => void;
+  children?: ReactNode;
 }) {
   const track = useRef<HTMLSpanElement>(null);
   const [dragging, setDragging] = useState(false);
 
-  function update(value: number) {
-    if (value >= max) onChange(max);
-    else onChange(Math.max(0, Math.min(max, Math.round(value / step) * step)));
+  function rounded(value: number) {
+    return value >= max ? max : Math.max(0, Math.min(max, Math.round(value / step) * step));
   }
 
   function pointerFraction(event: PointerEvent<HTMLSpanElement>) {
@@ -40,11 +44,6 @@ export function PlayerSlider({
         0,
         Math.min(1, (event.clientX - bounds.left) / bounds.width),
       );
-  }
-
-  function updateFromPointer(event: PointerEvent<HTMLSpanElement>) {
-    const fraction = pointerFraction(event);
-    if (fraction !== undefined) update(fraction * max);
   }
 
   function adjustWithKeyboard(event: KeyboardEvent<HTMLSpanElement>) {
@@ -76,7 +75,7 @@ export function PlayerSlider({
     }
     event.preventDefault();
     event.stopPropagation();
-    update(next);
+    onChange(rounded(next));
   }
 
   return (
@@ -98,17 +97,26 @@ export function PlayerSlider({
         event.currentTarget.focus({ preventScroll: true });
         event.currentTarget.setPointerCapture(event.pointerId);
         setDragging(true);
-        updateFromPointer(event);
+        const fraction = pointerFraction(event);
+        if (fraction !== undefined) (onScrub ?? onChange)(rounded(fraction * max));
       }}
       onPointerMove={(event) => {
         if (disabled) return;
-        if (event.currentTarget.hasPointerCapture(event.pointerId))
-          updateFromPointer(event);
-        if (event.pointerType !== "touch")
-          onHover?.(pointerFraction(event) ?? null);
+        const fraction = pointerFraction(event);
+        if (fraction !== undefined && event.currentTarget.hasPointerCapture(event.pointerId))
+          (onScrub ?? onChange)(rounded(fraction * max));
+        if (event.pointerType !== "touch") onHover?.(fraction ?? null);
+      }}
+      onPointerUp={(event) => {
+        if (disabled || !onScrub || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+        const fraction = pointerFraction(event);
+        if (fraction !== undefined) onChange(rounded(fraction * max));
       }}
       onPointerLeave={() => onHover?.(null)}
-      onLostPointerCapture={() => setDragging(false)}
+      onLostPointerCapture={() => {
+        setDragging(false);
+        onScrub?.(null);
+      }}
     >
       <span
         ref={track}
@@ -117,7 +125,7 @@ export function PlayerSlider({
           { "--slider-position": `${(value / max) * 100}%` } as CSSProperties
         }
         aria-hidden="true"
-      />
+      >{children}</span>
     </span>
   );
 }

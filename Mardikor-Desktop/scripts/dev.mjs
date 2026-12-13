@@ -1,3 +1,4 @@
+import "./build-mdx-sandbox.mjs";
 import { spawn } from "node:child_process";
 import { createServer } from "vite";
 import { context } from "esbuild";

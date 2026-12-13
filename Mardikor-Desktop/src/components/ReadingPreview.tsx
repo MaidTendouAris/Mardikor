@@ -36,6 +36,7 @@ export function ReadingPreview({
   style,
   onOpen,
   onLayout,
+  onInitialPosition,
   onError,
   heading,
   initialFragment,
@@ -52,6 +53,7 @@ export function ReadingPreview({
   style: CSSProperties;
   onOpen: (path: string, fragment?: string) => void;
   onLayout: () => void;
+  onInitialPosition: (ratio: number) => void;
   onError: (error: string) => void;
   heading?: { path: string; index: number; key: number };
   initialFragment?: string;
@@ -119,16 +121,24 @@ export function ReadingPreview({
     onLayout();
   }, [path, html]);
   const initialJump = useRef(false);
+  const recordPosition = useRef(onInitialPosition);
+  recordPosition.current = onInitialPosition;
   useEffect(() => {
-    if (!path || !initialFragment || initialJump.current) return;
-    let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => {
-        if (content.current) scrollToFragment(content.current, initialFragment);
-        initialJump.current = true;
-      });
+    const viewport = host.current;
+    if (!path || !initialFragment || !viewport || initialJump.current) return;
+    // Wait for a measurable window, including one opened from a preloaded renderer.
+    // Store the anchor position before the parent's resize callback can restore 0.
+    const observer = new ResizeObserver(() => {
+      if (!viewport.clientHeight || !content.current?.getClientRects().length) return;
+      if (!scrollToFragment(content.current, initialFragment)) return;
+      const distance = viewport.scrollHeight - viewport.clientHeight;
+      recordPosition.current(distance > 0 ? viewport.scrollTop / distance : 0);
+      initialJump.current = true;
+      observer.disconnect();
     });
-    return () => cancelAnimationFrame(frame);
-  }, [path, initialFragment]);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [path, initialFragment, html]);
   useEffect(() => {
     if (!heading || heading.path !== path || !content.current) return;
     scrollToFragment(content.current, "mdk-heading-" + (heading.index + 1));

@@ -35,6 +35,10 @@ import {
 } from "./RichEditor";
 import { Select } from "./Select";
 import { ProjectSettings } from "./ProjectSettings";
+import {MdxEnvironment, MdxOptions} from "./MdxRuntime";
+import {sandboxDefaults, type SandboxSettings} from "../../shared/mdx-runtime";
+import { MdxPreview,useMdx } from "./MdxPreview";
+import type { MdxAction, MdxResult } from "../../shared/mdx";
 import { ReadingPreview } from "./ReadingPreview";
 import { DocumentReader, type DocumentReaderHandle } from "./DocumentReader";
 import {
@@ -75,7 +79,7 @@ import {
 } from "../services/use-mapped-find";
 import type { PreviewArgs } from "../services/preview-page";
 import { followPreviewLink } from "../services/document-links";
-import { resolveReference } from "../../shared/references";
+import { relativeReference,resolveReference } from "../../shared/references";
 import { isManuscript, isStandaloneFile } from "../../shared/workspace";
 import {
   requiresSourceMode,
@@ -134,6 +138,7 @@ import {
   browserFormatKeys, extensionShortcuts, shortcutFromEvent, shortcutKey, visualShortcuts,
   type ShortcutOverrides,
 } from "../../shared/shortcuts";
+import { SourceToolbar } from "./SourceToolbar";
 import type { RichToolbarHandle } from "./RichToolbar";
 
 const SourceEditor = lazy(async () => {
@@ -186,6 +191,10 @@ interface Props {
   execute: (work: () => Promise<unknown>) => Promise<void>;
   saveDocument: () => void;
   openFile: (path: string, fragment?: string) => Promise<void>;
+  sandboxSettings?: SandboxSettings;
+  onZoomWheel: (delta:number) => void;
+  chooseMdxRoot?:()=>void;
+  onMdxDiagnostics?: (issues?: MdxResult["issues"]) => void;
   revealSearch: (hit: SearchHit, view: EditorTab) => boolean;
   onFindState: (results?: SearchResults, hit?: SearchHit) => void;
   changeTab: (tab: EditorTab) => Promise<boolean>;
@@ -238,6 +247,9 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       execute,
       saveDocument,
       openFile,
+      sandboxSettings = sandboxDefaults, onZoomWheel,
+      chooseMdxRoot,
+      onMdxDiagnostics,
       revealSearch,
       onFindState,
       changeTab,
@@ -265,8 +277,9 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       reveal: headingReveal,
       heading: previewHeading,
     } = group;
-    const isMarkdown = !!buffer && isManuscript(project, buffer.path);
     const fileKind = editorFileKind(project, activePath);
+    const isMdx = fileKind === "mdx";
+    const isMarkdown = !!buffer && !isMdx && isManuscript(project, buffer.path);
     const sourceEncoding = buffer?.encoding ?? project?.encoding;
     const legacyEncoding = !!sourceEncoding && sourceEncoding !== "UTF-8";
     const readOnly = legacyEncoding || !!project?.readonly || !!project?.files.find((item) => item.path === activePath)?.readonly;
@@ -302,7 +315,63 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
     useEffect(() => {
       if (tab !== selectedTab) patch({ tab, outlinePath: undefined });
     }, [selectedTab, tab]);
+    const [modeOverride,setModeOverride] = useState<boolean>();
+    const interactiveMdx = modeOverride ?? sandboxSettings.interactive;
+    useEffect(()=>setModeOverride(undefined),[file, sandboxSettings.interactive]);
     const [splitPreview, setSplitPreview] = useState(false);
+    const [sourceSelected, setSourceSelected] = useState(false);
+    const [sourceLine, setSourceLine] = useState<{ line: number }>();
+    const showMdxSplit = isMdx && (group.mdxSplit ?? splitPreview);
+    const mdxState = useMdx(
+      file,
+      isMdx && tab !== "reader" ? activePath : "",
+      buffers,
+      project?.revision,
+      standalone,
+    );
+    const diagnostics = mdxState?.diagnostics;
+    useEffect(() => {
+      if (!onMdxDiagnostics || !diagnostics) return;
+      onMdxDiagnostics(diagnostics);
+      return () => onMdxDiagnostics(undefined);
+    }, [onMdxDiagnostics, diagnostics]);
+    async function mdxCommand(action: MdxAction) {
+      if(mdxState?.stale)return;
+      let input:string|null="";
+      if(action==="include"){
+        const options=new Set(project?.files.filter(item=>item.is_text && item.path!==activePath && item.path.endsWith(".mdx") && (standalone||item.path.startsWith("markdown/"))).map(f=>f.path));
+        if(standalone)for(const item of await desktop().invoke("listMdxFragments",file,activePath)) options.add(item);
+        input=await ask({title:t("引用文稿"),initial:"./part.mdx",input:true,suggestions:[...options].map(name=>{
+          const ref=relativeReference(activePath,name);return ref.startsWith("../")?ref:"./"+ref;
+        })});
+      }else if(action==="rename")input=await ask({title:t("重命名标签"),input:true});
+      if(input===null)return;
+      await sourceEditor.current?.mdxAction(action, input, async (candidate) => {
+        const { expandMdx } = await import("../../shared/mdx");
+        const sources = new Map([[activePath, candidate]]);
+        for (;;) {
+          const needed = new Set<string>();
+          const result = expandMdx(
+            activePath,
+            (name) => {
+              if (!sources.has(name)) needed.add(name);
+              return sources.get(name);
+            },
+            !standalone,
+          );
+          if (!needed.size) {
+            const error = result.issues.find((issue) => issue.code !== "app.mardikor.mdx.unsupported");
+            if (error) throw new Error(error.message);
+            return;
+          }
+          for (const name of needed)
+            sources.set(
+              name,
+              buffers[name]?.content ?? (await desktop().invoke("readText", file, name)).content,
+            );
+        }
+      });
+    }
     const [richEditor, setRichEditorInstance] = useState<Editor | null>(null);
     const [dropLine, setDropLine] = useState<ReturnType<typeof richFileDropPosition>>();
     useEffect(() => {
@@ -342,6 +411,21 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       [headings],
     );
     const host = useRef<HTMLElement>(null);
+    const wheelZoom = useRef(onZoomWheel);
+    wheelZoom.current = onZoomWheel;
+    useEffect(() => {
+      const element = host.current;
+      if (!element) return;
+      const wheel = (event: WheelEvent) => {
+        if (!(event.ctrlKey || event.metaKey) || !(event.target instanceof Element) ||
+          !event.target.closest(".document-canvas,.rich-toolbar-container")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.deltaY) wheelZoom.current(event.deltaY);
+      };
+      element.addEventListener("wheel", wheel, { capture: true, passive: false });
+      return () => element.removeEventListener("wheel", wheel, true);
+    }, []);
     useEffect(() => {
       if (!host.current || !file) return;
       return watchTableLayouts(host.current, activePath, (change) =>
@@ -394,7 +478,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       if (tab === "settings") find.close();
     }, [tab]);
     function openFind(target?: Element | null) {
-      if (!project || tab === "settings" || (standalone && !isMarkdown))
+      if (!project || tab === "settings" || (standalone && !isMarkdown && !isMdx))
         return false;
       if (!find.anchor) {
         const focused = target ?? document.activeElement;
@@ -446,7 +530,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         tab === "source"
           ? ".inline-preview"
           : tab === "preview"
-            ? ".reading-preview"
+            ? ".reading-preview,.mdx-page"
             : ".document-canvas";
       if (origin !== "source" && origin?.matches(".paged-preview-viewport"))
         return;
@@ -462,7 +546,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         if (!find.hit) scrollTo(getScrollProgress());
         if (tab === "preview") {
           const viewport = host.current?.querySelector<HTMLElement>(
-            ".reading-preview,.paged-preview-viewport",
+            ".reading-preview,.mdx-page,.paged-preview-viewport",
           );
           if (viewport) followViewport(viewport);
         }
@@ -566,9 +650,16 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
         notify(desktopErrorMessage(error), true);
       }
     }
+    function openLinkedWindow(path: string, fragment?: string, line?:number, column?:number) {
+      void desktop().openDocumentWindow({path,fragment,line,column}).catch(error=>notify(desktopErrorMessage(error),true));
+    }
     function openPreviewTarget(target: string, fragment?: string) {
+      if (/\.mdx?$/i.test(target) && (target !== activePath || tab === "reader")) {
+        openLinkedWindow(target, fragment);
+        return;
+      }
       const kind = editorFileKind(project, target);
-      if (standalone || kind === "markdown" || kind === "text" ||
+      if (standalone || kind === "mdx" || kind === "markdown" || kind === "text" ||
         target === CONTENTS_MARKDOWN_PATH ||
         project?.contents.documents?.some(({ path }) => path === target) ||
         project?.contents.entries.some(({ path }) => path === target)) {
@@ -1526,6 +1617,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
       </div>
     );
     return (
+      <MdxEnvironment.Provider value={{settings:sandboxSettings,zoom:group.zoom,wheel:onZoomWheel}}>
       <section
         ref={host}
         className={"editor-group " + (active ? "active-editor-group" : "")}
@@ -1572,7 +1664,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             !(node instanceof HTMLElement) ||
             (paged && node.matches(".paged-inline")) ||
             !node.matches(
-              ".document-canvas,.reading-preview,.inline-preview",
+              ".document-canvas,.reading-preview,.inline-preview,.mdx-page",
             ) ||
             node.scrollHeight <= node.clientHeight
           )
@@ -1645,7 +1737,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
               { id: "source", name: t("源码"), icon: Braces },
               { id: "write", name: t("编辑"), icon: Pencil },
               { id: "preview", name: t("预览"), icon: Eye },
-              ...(readingAvailable
+              ...(readingAvailable || isMdx
                 ? [{ id: "reader", name: t("阅读"), icon: BookOpen }]
                 : []),
               { id: "settings", name: t("工程设置"), icon: Settings2 },
@@ -1657,7 +1749,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                 aria-selected={tab === item.id}
                 tabIndex={tab === item.id ? 0 : -1}
                 title={
-                  item.id === "write" && isMarkdown && !visualAvailable
+                  item.id==="write" && isMdx ? t("MDX 文稿暂不支持可视化编辑") : item.id === "write" && isMarkdown && !visualAvailable
                     ? t("此文稿可使用源码编辑或分页预览")
                     : undefined
                 }
@@ -1689,9 +1781,11 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             ))}
           </div>
           <div className="document-view-actions">
+            {((isMdx&&(tab==="preview"||(tab==="source"&&showMdxSplit))) ||
+             (tab==="reader"&&project?.mode==="00"&&project.features?.required.includes("mdk.mdx@1")))&&<MdxOptions active={interactiveMdx} change={setModeOverride}/>}
             {project &&
               tab !== "settings" &&
-              (isMarkdown || !standalone) && (
+              (isMarkdown || isMdx || !standalone) && (
                 <button
                   type="button"
                   className="icon-button"
@@ -1704,12 +1798,12 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                   <Search size={16} />
                 </button>
               )}
-            {tab === "source" && isMarkdown && (
+            {tab === "source" && (isMarkdown || isMdx) && (
               <button
                 aria-label={t("切换源码与预览分栏")}
                 title={t("源码与预览分栏")}
-                className={`icon-button ${splitPreview ? "selected" : ""}`}
-                onClick={() => setSplitPreview(!splitPreview)}
+                className={`icon-button ${(isMdx?showMdxSplit:splitPreview) ? "selected" : ""}`}
+                onClick={() => isMdx ? patch({mdxSplit:!showMdxSplit}) : setSplitPreview(!splitPreview)}
               >
                 <Columns2 size={16} />
               </button>
@@ -1744,7 +1838,10 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                 {t("切换到源码")}
               </button>
             )}
-            {tab !== "reader" && (
+            {tab==="source"&&isMdx&&<button type="button" className="icon-button" title={t("定位预览")} aria-label={t("定位预览")} onClick={()=>{
+              patch({mdxSplit:true});setSourceLine({line:lastSourceLine.current?.line??1});
+            }}><Eye size={15}/></button>}
+            {tab !== "reader" && !isMdx && (
               <PageNavigation
                 key={activePath}
                 page={paged ? page : 0}
@@ -1810,10 +1907,23 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
             }}
           />
         )}
+        {tab === "source" && (isMarkdown || isMdx) && buffer && (
+          <SourceToolbar
+            disabled={readOnly || editingBlocked || busy}
+            mdx={isMdx}
+            stale={!!(mdxState?.stale || mdxState?.error || diagnostics?.some(issue=>issue.status==="fail" && issue.path===activePath))}
+            pending={mdxState?.source !== buffer.content}
+            groups={mdxState?.groups}
+            cursor={{...group.cursor, selected:sourceSelected}}
+            onFormat={action=>sourceEditor.current?.formatMarkdown(action)}
+            onMdx={action=>void mdxCommand(action).catch(error=>notify(desktopErrorMessage(error),true))}
+            onImport={()=>void importResources().catch(error=>notify(String(error),true))}
+          />
+        )}
         <div
           className={`document-canvas ${tab === "source" ? "source-canvas" : ""} ${tab === "reader" ? "reader-canvas" : ""}`}
           onPasteCapture={(event) => {
-            if (!isMarkdown || !["source", "write"].includes(tab)) return;
+            if ((!isMarkdown && !isMdx) || !["source", "write"].includes(tab)) return;
             if (tab === "write" && !richEditor) return;
             const image = Array.from(event.clipboardData.files).find((file) =>
               file.type.startsWith("image/"),
@@ -1829,13 +1939,13 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           {codeBuffer &&
             (tab === "source" || (!large && sourceEditor.current)) && (
               <div
-                className={`source-workspace ${splitPreview && isMarkdown ? "split-preview" : ""}`}
+                className={`source-workspace ${(showMdxSplit || (splitPreview && isMarkdown)) ? "split-preview" : ""}`}
                 hidden={tab !== "source" || !buffer}
               >
                 <section
                   className="source-pane"
                   data-document-drop-zone={
-                    isMarkdown && tab === "source" ? "source" : undefined
+                    (isMarkdown || isMdx) && !readOnly && !editingBlocked && tab === "source" ? "source" : undefined
                   }
                   data-document-path={buffer?.path}
                 >
@@ -1884,6 +1994,8 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                             }
                           : undefined
                       }
+                      mdxEnabled={isMdx || (activePath.endsWith(".toml") && project?.mode === "00" && project.features?.required.includes("mdk.mdx@1"))}
+                      mdxIssues={diagnostics}
                       diagnostic={group.diagnostic}
                       reveal={headingReveal}
                       findReveal={searchReveal.current}
@@ -1904,8 +2016,9 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                         (directoryDirty && codeBuffer.path === "contents.toml")
                       }
                       onChange={updateContent}
-                      onPosition={(line, column) => {
+                      onPosition={(line, column, selected) => {
                         if (tab !== "source") return;
+                        if (isMdx) setSourceSelected(selected);
                         sourceCursorMoved.current = Date.now();
                         lastSourceLine.current = { path: activePath, line };
                         setCursor({ line, column });
@@ -1916,13 +2029,36 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
                 </section>
               </div>
             )}
-          {tab === "reader" && project ? (
+          {isMdx && (tab==="preview" || (tab==="source"&&showMdxSplit)) ? (
+            <div className={tab==="source"?"inline-preview mdx-page":"mdx-page"}>
+              <article className="preview-body document-paper" style={style}>
+                <MdxPreview state={mdxState} file={file} path={activePath} standalone={standalone}
+                  interactive={interactiveMdx} onRoot={chooseMdxRoot} findMatches={documentMatches} findHit={find.hit?.path===activePath?find.hit:undefined}
+                  heading={previewHeading} fragment={group.mdxFragment??initialFragment}
+                  sourceLine={tab==="source"?sourceLine:undefined}
+                  mermaid={standalone||interpretedFeatures.includes(markdownFeatures.mermaid)}
+                  onOpen={openPreviewTarget} onError={message=>notify(message,true)}
+                  onSource={async (target,location)=>{
+                    if(target!==activePath)return openLinkedWindow(target,undefined,location?.line??1,location?.column);
+                    patch({tab:"source",mdxSplit:showMdxSplit,diagnostic:location?{...location}:undefined});
+                  }}/>
+              </article>
+            </div>
+          ) : tab === "reader" && project ? (
             <DocumentReader
+              zoom={group.zoom}
+              interactiveMdx={interactiveMdx}
+              onMdxSource={async (target, location, origin) => {
+                if (target !== origin) return openLinkedWindow(target,undefined,location?.line??1,location?.column);
+                await openFile(target);
+                patch({ tab: "source", diagnostic: location ? { ...location } : undefined });
+              }}
               ref={reader}
               file={file}
               revision={project.revision}
               activePath={activePath}
               activeEntryId={group.entryId}
+              buffers={buffers}
               projectSettings={settings}
               comic={project.mode === "02"}
               value={reading}
@@ -2025,6 +2161,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
               entry={activeEntry}
               reservedSections={reserved.get(activeEntry?.position ?? "")}
               onLayout={viewportReady}
+              onInitialPosition={onScroll}
               file={file}
               mode={project.mode}
               standalone={standalone}
@@ -2109,6 +2246,7 @@ export const EditorGroup = forwardRef<EditorGroupHandle, Props>(
           )}
         </div>
       </section>
+      </MdxEnvironment.Provider>
     );
   },
 );

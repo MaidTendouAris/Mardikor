@@ -1,6 +1,8 @@
-import { t } from "../shared/i18n";
+import { CancellationError, CancellationToken } from "builder-util-runtime";
 import type { AppUpdater } from "electron-updater";
-import { releasePage, repositoryUrl, type UpdateStatus } from "../shared/updates";
+import type { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor";
+import { t } from "../shared/i18n";
+import { releasePage, repositoryUrl, type AutomaticUpdateCheck, type UpdateStatus } from "../shared/updates";
 
 export const updateInterval = 24 * 60 * 60 * 1000;
 export interface UpdateStore {
@@ -19,11 +21,64 @@ type Client = Pick<
   | "downloadUpdate"
   | "quitAndInstall"
 >;
+type UpdateResponse = Electron.IncomingMessage & { destroy(error?: Error): void };
+
+function trackDownloadRequests(client: Client, token: CancellationToken) {
+  // The pinned updater does not register every installer/range request with its token.
+  const executor = (client as Client & { httpExecutor?: ElectronHttpExecutor }).httpExecutor;
+  if (!executor) return;
+  const createRequest = executor.createRequest;
+  const active = new Map<Electron.ClientRequest, UpdateResponse | undefined>();
+  const cancel = (request: Electron.ClientRequest) => {
+    const response = active.get(request);
+    if (!active.delete(request)) return;
+    const error = new CancellationError();
+    request.abort();
+    response?.destroy(error);
+    if (request.listenerCount("error")) request.emit("error", error);
+  };
+  executor.createRequest = function (options, onResponse) {
+    const forget = () => active.delete(request);
+    const request = createRequest.call(this, options, (response: UpdateResponse) => {
+      if (!active.has(request)) {
+        response.destroy();
+        return;
+      }
+      active.set(request, response);
+      // The outgoing request can close before the response body arrives.
+      response.once("end", forget);
+      response.once("aborted", forget);
+      response.once("error", forget);
+      onResponse(response);
+    });
+    active.set(request, undefined);
+    request.once("error", forget);
+    request.once("redirect", forget);
+    if (token.cancelled) queueMicrotask(() => cancel(request));
+    return request;
+  };
+  token.once("cancel", () => { for (const request of active.keys()) cancel(request); });
+  return () => { executor.createRequest = createRequest; };
+}
+
+type CheckResult = Partial<UpdateStatus> & Pick<AutomaticUpdateCheck, "phase" | "message">;
+
+function byteCount(value: number | undefined) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : undefined;
+}
+
+function failure(error: unknown): CheckResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return { phase: "error", message: t("更新操作失败：{0}", message.slice(0, 1200)) };
+}
 
 export class UpdateService {
   private value: UpdateStatus;
   private checking?: Promise<UpdateStatus>;
   private downloading?: Promise<UpdateStatus>;
+  private downloadToken?: CancellationToken;
   private installing = false;
   private downloadedVersion?: string;
   constructor(
@@ -34,7 +89,6 @@ export class UpdateService {
     private broadcast: (status: UpdateStatus) => void,
     private now = Date.now,
   ) {
-    // Checking may run automatically. Downloads and installs never do.
     client.autoDownload = false;
     client.autoInstallOnAppQuit = false;
     client.allowPrerelease = false;
@@ -43,55 +97,30 @@ export class UpdateService {
       phase: "idle",
       currentVersion: version,
       lastChecked: store.lastChecked(),
-      percent: 0,
       message: t("尚未检查更新。"),
       releaseNotes: "",
       releaseUrl: releasePage,
       canInstall,
     };
-    client.on("update-available", (info) => {
-      const notes =
-        typeof info.releaseNotes === "string"
-          ? info.releaseNotes
-          : info.releaseNotes?.find((note) => note.version === info.version)?.note ?? "";
-      const downloaded = this.downloadedVersion === info.version;
+    client.on("download-progress", (info) => {
+      if (!this.downloadToken || this.downloadToken.cancelled || this.value.phase !== "downloading") return;
+      const total = byteCount(info.total) || undefined;
+      const transferred = byteCount(info.transferred) ?? 0;
+      const percent = total ? transferred / total * 100 : info.percent;
       this.set({
-        phase: downloaded ? "downloaded" : "available",
-        latestVersion: info.version,
-        releaseUrl: `${repositoryUrl}/releases/tag/v${encodeURIComponent(info.version)}`,
-        releaseNotes: notes.slice(0, 12000),
-        message: downloaded
-          ? t("更新已下载，等待手动安装。")
-          : t("发现新版本 {0}，请手动下载。", info.version),
+        progress: {
+          transferred,
+          total,
+          bytesPerSecond: byteCount(info.bytesPerSecond),
+          percent: Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : undefined,
+        },
       });
     });
-    client.on("update-not-available", () =>
-      this.set({
-        phase: "current",
-        latestVersion: undefined,
-        releaseNotes: "",
-        releaseUrl: releasePage,
-        message: t("当前已是最新版本。"),
-      }),
-    );
-    client.on("download-progress", (info) =>
-      this.set({
-        phase: "downloading",
-        percent: Math.max(0, Math.min(100, info.percent)),
-        message: t("正在下载更新。"),
-      }),
-    );
-    client.on("update-downloaded", () => {
-      this.downloadedVersion = this.value.latestVersion;
-      this.set({
-        phase: "downloaded",
-        percent: 100,
-        message: t(
-          "更新已下载。点击安装并重启后，将沿用当前安装设置并自动重启。",
-        ),
-      });
+    client.on("error", (error) => {
+      // Requested operations report their promise rejection after the updater has cleaned up.
+      if (this.value.phase !== "checking" && !this.downloadToken)
+        this.set(failure(error));
     });
-    client.on("error", (error) => this.fail(error));
   }
   status() {
     return { ...this.value };
@@ -99,13 +128,6 @@ export class UpdateService {
   private set(value: Partial<UpdateStatus>) {
     this.value = { ...this.value, ...value };
     this.broadcast(this.status());
-  }
-  private fail(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    this.set({
-      phase: "error",
-      message: t("更新操作失败：{0}", message.slice(0, 1200)),
-    });
   }
   async automatic() {
     const last = this.store.lastChecked(),
@@ -115,35 +137,60 @@ export class UpdateService {
       (last > 0 && last <= now && now - last < updateInterval)
     )
       return this.status();
-    return this.check();
+    return this.check(true);
   }
-  check(): Promise<UpdateStatus> {
+  check(automatic = false): Promise<UpdateStatus> {
     if (this.checking) return this.checking;
-    if (["downloading", "preparing"].includes(this.value.phase))
+    if (this.downloadToken || this.installing || this.value.phase === "preparing")
       return Promise.resolve(this.status());
     this.checking = (async () => {
       const at = this.now();
+      let result: CheckResult;
       try {
         this.store.checked(at);
         this.set({
           phase: "checking",
           lastChecked: at,
           latestVersion: undefined,
+          targetBytes: undefined,
+          progress: undefined,
           releaseNotes: "",
           releaseUrl: releasePage,
           message: t("正在检查 GitHub Releases…"),
         });
-        const result = await this.client.checkForUpdates();
-        if (!result)
-          this.set({
+        const checked = await this.client.checkForUpdates();
+        if (!checked) {
+          result = {
             phase: "idle",
-            message: t(
-              "当前运行环境不支持在线检查，请在正式安装版中检查更新。",
-            ),
-          });
+            message: t("当前运行环境不支持在线检查，请在正式安装版中检查更新。"),
+          };
+        } else if (!checked.isUpdateAvailable) {
+          result = { phase: "current", message: t("当前已是最新版本。") };
+        } else {
+          const info = checked.updateInfo;
+          const notes = typeof info.releaseNotes === "string"
+            ? info.releaseNotes
+            : info.releaseNotes?.find((note) => note.version === info.version)?.note ?? "";
+          const downloaded = this.downloadedVersion === info.version;
+          result = {
+            phase: downloaded ? "downloaded" : "available",
+            latestVersion: info.version,
+            targetBytes: byteCount(info.files?.find((file) => /\.exe(?:[?#]|$)/i.test(file.url))?.size) || undefined,
+            releaseUrl: `${repositoryUrl}/releases/tag/v${encodeURIComponent(info.version)}`,
+            releaseNotes: notes.slice(0, 12000),
+            message: downloaded ? t("更新已下载，等待手动安装。") : t("发现新版本 {0}，请手动下载。", info.version),
+          };
+        }
       } catch (error) {
-        this.fail(error);
+        result = failure(error);
       }
+      this.set({
+        ...result,
+        lastChecked: at,
+        automaticCheck: automatic
+          ? { at, phase: result.phase, message: result.message }
+          : this.value.automaticCheck,
+      });
       return this.status();
     })().finally(() => {
       this.checking = undefined;
@@ -154,27 +201,49 @@ export class UpdateService {
     if (this.downloading) return this.downloading;
     if (!this.value.canInstall)
       throw new Error(t("此版本请从发布页下载对应安装包或便携版。"));
-    if (
-      !this.value.latestVersion ||
-      !["available", "error"].includes(this.value.phase)
-    )
+    const version = this.value.latestVersion;
+    if (!version || !["available", "error"].includes(this.value.phase))
       throw new Error(t("请先检查并选择可用更新。"));
+    const token = new CancellationToken();
+    this.downloadToken = token;
     this.set({
       phase: "downloading",
-      percent: 0,
+      progress: { transferred: 0 },
       message: t("正在下载更新。"),
     });
-    this.downloading = (async () => {
+    this.downloading = Promise.resolve().then(async () => {
+      const restoreTransport = trackDownloadRequests(this.client, token);
       try {
-        await this.client.downloadUpdate();
+        if (!token.cancelled) await this.client.downloadUpdate(token);
+        if (!token.cancelled) {
+          this.downloadedVersion = version;
+          this.set({
+            phase: "downloaded",
+            progress: undefined,
+            message: t("更新已下载。点击安装并重启后，将沿用当前安装设置并自动重启。"),
+          });
+        }
       } catch (error) {
-        this.fail(error);
+        if (!token.cancelled) this.set({ ...failure(error), progress: undefined });
+      } finally {
+        if (token.cancelled) {
+          this.set({ phase: "available", progress: undefined, message: t("已停止下载更新。") });
+        }
+        restoreTransport?.();
+        token.dispose();
+        this.downloadToken = undefined;
+        this.downloading = undefined;
       }
       return this.status();
-    })().finally(() => {
-      this.downloading = undefined;
     });
     return this.downloading;
+  }
+  cancelDownload() {
+    const token = this.downloadToken;
+    if (!token || token.cancelled) return this.status();
+    this.set({ phase: "cancelling", message: t("正在停止下载…") });
+    token.cancel();
+    return this.status();
   }
   async install(prepare: () => Promise<boolean>) {
     if (this.installing) return this.status();

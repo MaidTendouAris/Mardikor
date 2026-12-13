@@ -6,6 +6,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import * as Primitive from "@radix-ui/react-select";
@@ -61,6 +62,7 @@ export function Select({
   className = "",
   onCloseFocus,
   popupClassName,
+  popupStyle,
   popupContainer,
   ...props
 }: {
@@ -74,6 +76,7 @@ export function Select({
   "aria-invalid"?: boolean;
   onCloseFocus?: () => void;
   popupClassName?: string;
+  popupStyle?: CSSProperties;
   popupContainer?: Element;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
@@ -109,6 +112,7 @@ export function Select({
         container={popupContainer ?? trigger.current?.closest("dialog") ?? undefined}
       >
         <Primitive.Content
+          style={popupStyle}
           className={popupClassName ? `select-content ${popupClassName}` : "select-content"}
           position="popper"
           align="start"

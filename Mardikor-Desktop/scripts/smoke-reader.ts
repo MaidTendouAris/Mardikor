@@ -137,7 +137,8 @@ async function apply(page: Page) {
 
 async function expectHeadingSizes(body: ReturnType<Page["locator"]>, fontSize: number) {
   await expect(body.getByText("正文。", { exact: true })).toHaveCSS("font-size", `${fontSize}px`);
-  for (const [index, scale] of [1.65, 1.48, 1.27, 1.17, 1.1, 1.05].entries()) {
+  // The screen stylesheet supplies the default scales. This fixture only overrides H2.
+  for (const [index, scale] of [2, 1.48, 1.6, 1.4, 1.2, 1.1].entries()) {
     const heading = body.getByRole("heading", { level: index + 1 });
     const size = Number((scale * fontSize).toFixed(2));
     await expect(heading).toHaveCSS("font-size", `${size}px`);
@@ -205,10 +206,16 @@ try {
   await bookReader
     .getByRole("button", { name: "下一文稿", exact: true })
     .click();
-  await bookReader.getByRole("link", { name: "回到小节 40" }).click();
-  await expect(
-    bookReader.getByRole("heading", { name: "小节 40", exact: true }),
-  ).toBeInViewport();
+  const [sectionWindow] = await Promise.all([
+    app.waitForEvent("window"),
+    bookReader.getByRole("link", { name: "回到小节 40" }).click(),
+  ]);
+  await expect(sectionWindow.locator(".preview-body").getByRole("heading", { name: "小节 40", exact: true }))
+    .toBeInViewport({timeout:10000});
+  await expect(bookReader.getByRole("heading", { name: "下一章" })).toBeInViewport();
+  await sectionWindow.close();
+  await bookReader.getByRole("button", { name: "上一文稿", exact: true }).click();
+  await expect(bookReader.getByRole("heading", {name:"阅读测试"})).toHaveCount(1);
 
   await showSettings(bookPage);
   await panel(bookPage).getByRole("checkbox", { name: "隐藏侧边栏" }).check();
