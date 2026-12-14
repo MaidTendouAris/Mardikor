@@ -154,6 +154,9 @@ monaco.languages.registerCompletionItemProvider("toml", {
 });
 function language(path: string, mdx = false) {
   if (/\.mdx$/i.test(path)) return mdx ? "mdx" : "plaintext";
+  if(/\.tsx?$/.test(path))return "typescript";
+  if(/\.(?:jsx?|mjs)$/.test(path))return "javascript";
+  if(path.endsWith(".css"))return "css";
   const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
   const languages = monaco.languages.getLanguages();
   const exact = languages.find((entry) =>
@@ -252,6 +255,7 @@ export const SourceEditor = forwardRef<
     zoom: number;
     largeDocument?: boolean;
     mdkV2Mode?: string;
+    modules?:Set<string>;packaged?:boolean;goModule?:(name:string)=>void;
     mdxEnabled?:boolean;
     mdxIssues?:ValidationIssue[];
     resumeCursor?: { line: number; column: number };
@@ -273,6 +277,7 @@ export const SourceEditor = forwardRef<
     theme,
     zoom,
     largeDocument,
+    modules,packaged,goModule,
     mdxEnabled,mdxIssues,
     mdkV2Mode,
     resumeCursor,
@@ -346,6 +351,27 @@ export const SourceEditor = forwardRef<
     editor.revealPositionInCenterIfOutsideViewport(to);
     editor.focus();
   }
+  useEffect(()=>{
+    if(!modules)return;
+    let live=true;
+    const timer=setTimeout(async()=>{
+      const {analyzeModule}=await import("../../shared/mdx-graph");
+      const model=instance.current?.getModel();
+      if(!live||!model)return;
+      try{
+        analyzeModule(path,value,!!packaged,p=>modules.has(p));
+        monaco.editor.setModelMarkers(model,"module",[]);
+      }catch(err){
+        if(path.endsWith(".mdx"))return;
+        const e=err as {loc?:{line:number;column:number};line?:number;column?:number};
+        const line=e.loc?.line??e.line??1,column=e.loc?e.loc.column+1:e.column??1;
+        monaco.editor.setModelMarkers(model,"module",[{message:String(err),severity:monaco.MarkerSeverity.Error,startLineNumber:line,endLineNumber:line,startColumn:column,endColumn:column+1}]);
+      }
+    },220);
+    return ()=>{live=false;clearTimeout(timer)};
+  },[modules,path,packaged,value]);
+  const jumpImport=useRef({modules,packaged,goModule});
+  jumpImport.current={modules,packaged,goModule};
   const callbacks = useRef({
     onChange,
     onPosition,
@@ -571,6 +597,18 @@ export const SourceEditor = forwardRef<
     });
     instance.current = editor;
     const closeTag=closeMdxTag(editor);
+    const followImport=editor.onMouseDown(async({event,target})=>{
+      const {modules,packaged,goModule}=jumpImport.current;
+      const model=editor.getModel();
+      if(!modules||!(event.ctrlKey||event.metaKey)||!target.position||!model)return;
+      const pos=model.getOffsetAt(target.position);
+      const source=model.getValue(),file=callbacks.current.path;
+      try{
+        const {analyzeModule}=await import("../../shared/mdx-graph");
+        const link=analyzeModule(file,source,!!packaged,p=>modules.has(p)).links.find(l=>l.start<=pos&&pos<l.end);
+        if(model===editor.getModel()&&link?.target&&modules.has(link.target))goModule?.(link.target);
+      }catch{/* Diagnostic markers remain available while editing. */}
+    });
     const change = editor.onDidChangeModelContent((event) => {
       if (updating.current) return;
       const model = editor.getModel();
@@ -641,6 +679,7 @@ export const SourceEditor = forwardRef<
         );
     });
     return () => {
+      followImport.dispose();
       closeTag.dispose();
       change.dispose();
       cursor.dispose();

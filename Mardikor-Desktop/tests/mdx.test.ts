@@ -1,3 +1,5 @@
+import {MdxTrust,identity,normalizeGrant} from "../electron/mdx-trust";
+import {safeGrant} from "../shared/mdx-trust";
 import { compileMdxModule } from "../src/services/mdx-compile";
 import { AppState } from "../electron/state";
 import { formatSource } from "../src/services/source-format";
@@ -26,7 +28,7 @@ import {
 } from "../shared/mdx";
 import { inspectManifest, inspectOutline } from "../shared/mdk-v2";
 import { isMdxManuscript, mdxFeature } from "../shared/workspace";
-import { editorFileKind, editorView } from "../src/services/editor-groups";
+import { documentDestination, editorFileKind, editorView } from "../src/services/editor-groups";
 import * as mdk from "../electron/mdk";
 import { withAccess } from "../electron/access-session";
 import {
@@ -106,11 +108,13 @@ test("source toolbar preserves Markdown selections and derives tab ranges from t
   assert.equal(single(updated).issues.length, 0);
 });
 
-test("new document windows only accept existing MDK manuscripts", () => {
+test("MDK links stay in the workspace, including unlisted fragments, with no disk fallback", () => {
   const file = at("windows.mdk");
   const first = mdk.createMdkProject(file, "00").contents.entries[0].path;
   mdk.addMdkEntry(file, "second.mdx");
-  for (const target of [first, "markdown/second.mdx"]) mdk.validateDocumentTarget(file, target);
+  const project = mdk.createTextFile(file, "markdown/_part.mdx", "Fragment");
+  for (const target of [first, "markdown/second.mdx", "markdown/_part.mdx"])
+    assert.equal(documentDestination(project, first, target), "pane");
   for (const target of [
     "mdk.toml",
     "markdown/../mdk.toml",
@@ -118,7 +122,13 @@ test("new document windows only accept existing MDK manuscripts", () => {
     "markdown/no.mdx",
     "C:/test.md",
   ])
-    assert.throws(() => mdk.validateDocumentTarget(file, target));
+    assert.equal(documentDestination(project, first, target), undefined);
+  const main = at("standalone.mdx");
+  fs.writeFileSync(main, "# Standalone");
+  const standalone = openMarkdownFile(main);
+  assert.equal(documentDestination(standalone, "standalone.mdx", "standalone.mdx"), "pane");
+  assert.equal(documentDestination(standalone, "standalone.mdx", "second.md"), "window");
+  assert.equal(documentDestination(standalone, "standalone.mdx", "_part.mdx"), "window");
 });
 
 test("MDX properties keep typed YAML data and fall back on aliases, invalid and non-map documents", () => {
@@ -523,7 +533,7 @@ test("legacy attachment activation is explicit and an imported fragment is regis
     mdk.saveMdkTextFile(
       file,
       "mdk.toml",
-      mdk.readMdkTextFile(file, "mdk.toml").content.replace('"mdk.mdx@1"', ""),
+      mdk.readMdkTextFile(file, "mdk.toml").content.replace('"mdk.mdx@2"', ""),
     ),
   );
 });
@@ -652,14 +662,14 @@ test("mode switch stays blocked while references or presets require MDX and succ
   const main = project.contents.entries[0].path;
   mdk.saveMdkTextFile(file, main, "[link](target.mdx)");
   mdk.deleteProjectFiles(file, ["markdown/target.mdx"]);
-  const manifest = mdk.readMdkTextFile(file, "mdk.toml").content.replace('"mdk.mdx@1"', "");
+  const manifest = mdk.readMdkTextFile(file, "mdk.toml").content.replace('"mdk.mdx@2"', "");
   assert.throws(() => mdk.saveMdkTextFile(file, "mdk.toml", manifest));
   mdk.saveMdkTextFile(file, main, "# Clean");
   const presets =
-    '[[presets]]\nid="pdf"\nformat="pdf"\nrequires=["mdk.mdx@1"]\n[presets.pdf]\nlayout="flow"\n';
+    '[[presets]]\nid="pdf"\nformat="pdf"\nrequires=["mdk.mdx@2"]\n[presets.pdf]\nlayout="flow"\n';
   mdk.saveMdkTextFile(file, "publication.toml", presets);
   assert.throws(() => mdk.saveMdkTextFile(file, "mdk.toml", manifest));
-  mdk.saveMdkTextFile(file, "publication.toml", presets.replace('"mdk.mdx@1"', ""));
+  mdk.saveMdkTextFile(file, "publication.toml", presets.replace('"mdk.mdx@2"', ""));
   mdk.saveMdkTextFile(file, "mdk.toml", manifest);
   assert.equal(mdk.setMdkMode(file, "book").mode, "01");
 });
@@ -737,6 +747,7 @@ test("MDX module resolution accepts only scoped source and never evaluates a mod
     mdk.saveMdkTextFile(project, "resources/other/module.ts", "export const answer=42");
     assert.throws(() => mdk.readMdkModule(project, "resources/other/module.ts"));
     if (allowed) {
+      mdk.saveMdkTextFile(project,"mdk.toml",mdk.readMdkTextFile(project,"mdk.toml").content.replace("[features]",'[features]\nrequired=["mdk.mdx@1"]'));
       mdk.addMdkEntry(project, "page.mdx");
       assert.match(mdk.readMdkModule(project, "resources/other/module.ts"), /answer/);
       assert.throws(() => mdk.readMdkModule(project, "mdk.toml"));
@@ -768,4 +779,151 @@ test("a dynamic sibling does not block targeted commands, illegal summaries fail
       JSON.stringify(issues),
     );
   }
+});
+
+test("v1 migration is revision guarded and rewrites both ends of imports without touching examples",()=>{
+  const file=at("migration.mdk");
+  mdk.createMdkProject(file,"00");
+  mdk.saveMdkTextFile(file,"markdown/Old.tsx","import {n} from '../resources/other/n'\nexport default function Old(){return <b>{n}</b>}");
+  mdk.saveMdkTextFile(file,"resources/other/n.ts","export const n:number=9");
+  mdk.saveMdkTextFile(file,"meta/keep.txt","opaque");
+  mdk.saveMdkTextFile(file,"mdk.toml",mdk.readMdkTextFile(file,"mdk.toml").content.replace("[features]",'[features]\nrequired=["mdk.mdx@1"]'));
+  mdk.addMdkEntry(file,"entry.mdx");
+  const name="markdown/entry.mdx";
+  mdk.saveMdkTextFile(file,name,"\uFEFFimport Old from './Old.tsx'\r\n\r\n<Old />\r\n\r\n~~~js\nimport Foo from './Old.tsx'\n~~~");
+  assert.throws(()=>mdk.saveMdkTextFile(file,"markdown/new.ts",""));
+  const rev=mdk.fileRevision(file);
+  const before=fs.readFileSync(file);
+  assert.equal(mdk.mdxChanges(file,rev,"plan").moves["markdown/Old.tsx"],"mdx/components/Old.tsx");
+  const {project}=mdk.mdxChanges(file,rev,"backup");
+  assert.deepEqual(fs.readFileSync(file+".mdx-v1.bak"),before);
+  assert.ok(project.features?.required.includes(mdxFeature));
+  assert.match(mdk.readMdkModule(file,name),/^\uFEFFimport Old from "\.\.\/mdx\/components\/Old.tsx"\r\n[\s\S]+import Foo from '\.\/Old.tsx'/);
+  assert.match(mdk.readMdkModule(file,"mdx/components/Old.tsx"),/\.\.\/lib\/n.ts/);
+  assert.throws(()=>mdk.mdxChanges(file,rev,"move","mdx/lib/n.ts","mdx/lib/m.ts"));
+  mdk.mdxChanges(file,project.revision,"move","mdx/lib/n.ts","mdx/lib/m.ts");
+  assert.match(mdk.readMdkModule(file,"mdx/components/Old.tsx"),/\.\.\/lib\/m.ts/);
+  assert.equal(mdk.inspectProjectDeletion(file,["mdx/lib/m.ts"]).count,1);
+  assert.equal(mdk.readMdkTextFile(file,"meta/keep.txt").content,"opaque");
+  assert.throws(()=>mdk.saveMdkTextFile(file,"markdown/trick.txt",""));
+  // Upgrading a legacy project containing an unmoved sibling with an invalid static import should still succeed.
+  const mixedLegacy = at("legacy-with-invalid-sibling.mdk");
+  mdk.createMdkProject(mixedLegacy, "00");
+  mdk.saveMdkTextFile(mixedLegacy, "markdown/Old.tsx", "export default function Old(){return <b/>}");
+  mdk.saveMdkTextFile(mixedLegacy, "mdk.toml", mdk.readMdkTextFile(mixedLegacy, "mdk.toml").content.replace("[features]", '[features]\nrequired=["mdk.mdx@1"]'));
+  mdk.addMdkEntry(mixedLegacy, "good.mdx");
+  mdk.addMdkEntry(mixedLegacy, "bad.mdx");
+  mdk.saveMdkTextFile(mixedLegacy, "markdown/good.mdx", "import Old from './Old.tsx'\n\n<Old />");
+  mdk.saveMdkTextFile(mixedLegacy, "markdown/bad.mdx", "import Secret from '../mdk.toml'\n\n{String(Secret)}");
+  const upgraded = mdk.mdxChanges(mixedLegacy, mdk.fileRevision(mixedLegacy), "upgrade");
+  assert.ok(upgraded.project.features?.required.includes(mdxFeature));
+  assert.match(mdk.readMdkModule(mixedLegacy, "markdown/good.mdx"), /\.\.\/mdx\/components\/Old\.tsx/);
+  assert.match(mdk.readMdkModule(mixedLegacy, "markdown/bad.mdx"), /\.\.\/mdk\.toml/);
+});
+test("v2 module paths, separate associated files and native imports",()=>{
+  const choices=new Set(["mdx/components/A.jsx","mdx/components/A.tsx"]);
+  assert.equal(modulePath("markdown/entry.mdx","@components/A",true,p=>choices.has(p)),"mdx/components/A.tsx");
+  assert.throws(()=>modulePath("markdown/entry.mdx","@components/../../state/a.ts",true));
+  assert.throws(()=>modulePath("markdown/entry.mdx","@parts/%2e%2e/x.mdx",true));
+  assert.equal(mdxTarget("markdown/x.mdx","@parts/A",true),"markdown/parts/A.mdx");
+  fs.writeFileSync(at("native.mdx"),"import Chart from './Chart'\n\n<Chart />");
+  fs.writeFileSync(at("Chart.tsx"),"import './theme.css'; export default function Chart(){return <b/>}");
+  fs.writeFileSync(at("theme.css"),".chart{}");
+  const linked=openMarkdownFile(at("native.mdx"));
+  assert.equal(editorFileKind(linked,"Chart.tsx"),"mdx-component");
+  assert.equal(editorFileKind(linked,"theme.css"),"mdx-style");
+  const file=at("native-target.mdk");
+  const initial=mdk.createMdkProject(file,"00");
+  const result=mdk.importMdkMarkdown(file,[at("native.mdx")],initial.revision);
+  assert.equal(editorFileKind(result.project,"mdx/components/Chart.tsx"),"mdx-component");
+  assert.match(mdk.readMdkModule(file,"mdx/components/Chart.tsx"),/\.\.\/styles\/theme.css/);
+  assert.equal(editorFileKind(result.project,"mdx/styles/theme.css"),"mdx-style");
+});
+
+test("trust binds real path + project ID + executable bytes; external changes revoke network",()=>{
+ const file=at("local-trust.mdk");
+ mdk.createMdkProject(file,"00");
+ mdk.addMdkEntry(file,"trust.mdx");
+ const raw=mdk.readMdkTextFile(file,"mdk.toml").content;
+ const ext='\n[extensions."mdk.mdx"]\nrecommended_level="L3"\nrequested_capabilities=["core","network"]\nrequested_network_hosts=["example.com"]';
+ mdk.saveMdkTextFile(file,"mdk.toml",raw+ext);
+ assert.throws(()=>mdk.saveMdkTextFile(file,"mdk.toml",raw+ext+'\nauto_trust=true'));
+ assert.throws(()=>mdk.saveMdkTextFile(file,"mdx/mdx.config.toml","granted=true"));
+ const dir=at("trust");
+ const trust=new MdxTrust(dir);
+ const i=mdk.mdxArchive(file).current;
+ assert.deepEqual(i.requirements,["L3","core","network","example.com"]);
+ assert.equal(trust.status("window",i).level,1);
+ const partial=trust.grant("window",i,{...safeGrant,level:3},true);
+ assert.deepEqual(partial.hosts,[]);
+ assert.equal(new MdxTrust(dir).status("other",i).level,3);
+ const clone=at("copy.mdk");
+ fs.copyFileSync(file,clone);
+ assert.equal(trust.status("window",mdk.mdxArchive(clone).current).level,1);
+ mdk.saveMdkTextFile(file,"mdx/lib/source.ts","export const SECRET_TEXT=1");
+ const j=mdk.mdxArchive(file).current;
+ assert.notEqual(i.digest,j.digest);
+ trust.refresh("window",i,j);
+ assert.equal(trust.status("window",j).level,3);
+ trust.grant("window",j,{...safeGrant,level:3,hosts:["example.com"]},true);
+ mdk.saveMdkTextFile(file,"mdx/styles/new.css","p{color:red}");
+ const k=mdk.mdxArchive(file).current;
+ assert.equal(trust.status("window",k).changed,3);
+ assert.equal(trust.status("window",k).level,1);
+ assert.equal(new MdxTrust(dir).status("window",j).level,1);
+ assert.doesNotMatch(fs.readFileSync(path.join(dir,"trust-store.json"),"utf8"),/SECRET_TEXT/);
+});
+test("directory trust, session scope and protected release never persist protected permissions",()=>{
+ const file=at("protected-entry.mdx");
+ fs.writeFileSync(file,"# hi");
+ const i=identity(root);
+ const trust=new MdxTrust(at("protected-state"));
+ const l4={...safeGrant,level:4 as const};
+ assert.throws(()=>normalizeGrant(l4,false));
+ assert.throws(()=>normalizeGrant({...l4,hosts:["localhost"]},true));
+ assert.equal(trust.grant("one",i,l4,false).level,4);
+ assert.equal(trust.status("two",i).level,1);
+ trust.release("one");
+ assert.equal(trust.status("one",i).level,1);
+ const p=identity(file,"archive","sha",true);
+ const grant=trust.grant("one",p,{...safeGrant,level:3,storage:true},true);
+ assert.equal(grant.remember,false);
+ assert.equal(grant.storage,false);
+ trust.release("one");
+ assert.equal(trust.list().length,0);
+ assert.equal(trust.status("one",p).level,1);
+});
+
+test("MDX deletion review includes provider, global styles and vendor map entries",()=>{
+ const file=at("delete-config.mdk");
+ mdk.createMdkProject(file,"00");
+ mdk.addMdkEntry(file,"page.mdx");
+ mdk.saveMdkTextFile(file,"mdx/components/P.tsx","export default {}");
+ mdk.saveMdkTextFile(file,"mdx/styles/a.css","body{}");
+ mdk.saveMdkTextFile(file,"mdx/vendor/x.mjs","export default 1");
+ mdk.saveMdkTextFile(file,"mdx/mdx.config.toml",'provider_components="mdx/components/P.tsx"\nglobal_styles=["mdx/styles/a.css"]');
+ mdk.saveMdkTextFile(file,"mdx/import-map.json",'{"imports":{"x":"./vendor/x.mjs"}}');
+ assert.equal(mdk.inspectProjectDeletion(file,["mdx/components/P.tsx","mdx/styles/a.css","mdx/vendor/x.mjs"]).count,3);
+});
+
+test("directory pack rejects embedded trust before publication and preserves opaque namespaces",()=>{
+ const pkg=at("trust-pack.mdk");
+ mdk.createMdkProject(pkg,"00");
+ mdk.addMdkEntry(pkg,"page.mdx");
+ const dir=at("trust-pack-src");
+ mdk.unpackMdk(pkg,dir);
+ fs.mkdirSync(path.join(dir,"mdx"),{recursive:true});
+ const output=at("packed-self-grant.mdk");
+ for(const key of ["granted_capabilities","trustedLevel","auto-grant","isTrusted"]){
+   fs.writeFileSync(path.join(dir,"mdx/mdx.config.toml"),"[security]\n"+key+" = true\n");
+   assert.throws(()=>mdk.packMdk(dir,output),/不能记录授权/);
+   assert.equal(fs.existsSync(output),false);
+ }
+ fs.writeFileSync(path.join(dir,"mdx/mdx.config.toml"),'requested_capabilities=["L3-Core"]');
+ fs.writeFileSync(path.join(dir,"mdx/opaque.js"),"unrecognized");
+ mdk.packMdk(dir,output);
+ const {assets,current}=mdk.mdxArchive(output);
+ assert.ok(!assets.has("mdx/opaque.js"));
+ assert.ok(current.requirements.includes("L3-Core"));
+ assert.equal(mdk.readMdkTextFile(output,"mdx/opaque.js").content,"unrecognized");
 });

@@ -1,3 +1,8 @@
+import fs from "node:fs";
+import { analyzeModule,rewriteImports } from "../shared/mdx-graph";
+import { assetPath } from "../shared/workspace";
+import { assetTypes } from "../shared/mdx-runtime";
+import {resolveLocalMarkdownPath} from "./markdown-file";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { parseDocument } from "yaml";
@@ -42,6 +47,7 @@ export function collectMdx(
   features: readonly string[] = [markdownFeatures.footnotes],
 ) {
   const entry = markdownEntry(file);
+  const exists=(p:string)=>{try{return fs.lstatSync(resolveLocalMarkdownPath(file,p)).isFile()}catch{return false}};
   const edits = new Map(
     [...(draft?.texts ?? []), ...(draft?.text ? [draft.text] : [])].map((item) => [item.path, item]),
   );
@@ -82,6 +88,15 @@ export function collectMdx(
     bytes += Buffer.byteLength(value);
     if (bytes > 256 * 1024 * 1024) throw new Error("mdk.limit.exceeded");
     fingerprint.update(name).update(current.revision).update(value);
+    if(assetTypes.test(name)){
+      allocate(name,assetPath(path.posix.basename(name)));
+      const graph=analyzeModule(name,value,false,exists);
+      if(graph.dynamic)throw Error("无法确定模块导入路径 · "+name);
+      for(const ref of graph.links)if(ref.target)queue.add(ref.target);
+      documents.set(name,value);
+      links.set(name,[]);
+      continue;
+    }
     allocate(name, "markdown/" + name.replace(/\.(?:mdx?|markdown)$/i, mdx ? ".mdx" : ".md"));
     if (sourceOnly) {
       documents.set(name, value);
@@ -91,10 +106,13 @@ export function collectMdx(
     if (mdx) {
       if (Buffer.byteLength(value) > mdxLimits.bytes)
         throw new Error(name + " · " + t("MDX 展开超过 8 MiB。"));
-      const parsed = parseMdx(name, value);
+      const parsed = parseMdx(name, value,false,exists);
+      const graph=analyzeModule(name,value,false,exists);
+      const importsAssets=graph.links.some(ref=>ref.target&&assetTypes.test(ref.target));
+      for(const ref of graph.links)if(ref.target)queue.add(ref.target);
       if (
         !parsed.tree ||
-        parsed.issues.some((item) => !lossy || item.code !== "app.mardikor.mdx.unsupported")
+        parsed.issues.some((item) => (!lossy&&!importsAssets) || item.code !== "app.mardikor.mdx.unsupported")
       )
         throw new Error(name + " · " + parsed.issues.map((issue) => issue.message).join("\n"));
       if (name === entry) frontmatter = parsed.tree.children?.find((n) => n.type === "yaml")?.value;
@@ -112,7 +130,7 @@ export function collectMdx(
     documents.set(name, value);
     for (const ref of refs) {
       if (ref.imported) {
-        queue.add(mdxTarget(name, ref.url, false));
+        queue.add(mdxTarget(name,ref.url,false,exists));
         continue;
       }
       const target = resolveReference(name, ref.url, ref.media);
@@ -144,8 +162,8 @@ export function collectMdx(
       continue;
     }
     const map = (p: string) => mapping.get(p);
-    const rewritten = /\.mdx$/i.test(name)
-      ? rewriteMdxPaths(name, value, map, undefined, lossy)
+    const rewritten = assetTypes.test(name)?rewriteImports(name,value,map,exists,false):/\.mdx$/i.test(name)
+      ? rewriteImports(name,rewriteMdxPaths(name,value,map,undefined,true,true,exists),map,exists,false)
       : rewriteResourceLinks(parser, name, value, map, mapping.get(name)!, features);
     if (rewritten !== value)
       report.push(

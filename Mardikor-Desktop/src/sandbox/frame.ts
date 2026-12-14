@@ -45,6 +45,8 @@ function measureHeight() {
   post("height", { height, contentHeight, viewport: doc.clientHeight });
   if (awaitingHeight && Array.from(document.images).every((img) => img.complete)) {
     awaitingHeight = false;
+    document.documentElement.dataset.entry=bundle.modules[0]?.name;
+    document.documentElement.dataset.printReady="true";
     post("ready");
   }
 }
@@ -429,6 +431,7 @@ window.addEventListener("message", function init(e) {
       run = data.run;
       config = data.settings;
       try {
+        document.documentElement.dataset.printReady="false";
         start(data.bundle);
       } catch (error) {
         fail(error);

@@ -52,5 +52,19 @@
     "version": "1.0.0",
     "file": "woff2sfnt-sfnt2woff-1.0.0.LICENSE.txt",
     "url": "https://github.com/digi3colin/woff2sfnt-sfnt2woff/blob/master/index.js"
+  },
+  {
+    "name": "rehype-katex",
+    "version": "7.0.1",
+    "file": "remark-math.LICENSE.txt",
+    "url": "https://github.com/remarkjs/remark-math/blob/main/license",
+    "blob": "3417d98476571ae11b141d1af0e4bce4233a71a1"
+  },
+  {
+    "name": "remark-math",
+    "version": "6.0.0",
+    "file": "remark-math.LICENSE.txt",
+    "url": "https://github.com/remarkjs/remark-math/blob/main/license",
+    "blob": "3417d98476571ae11b141d1af0e4bce4233a71a1"
   }
 ]

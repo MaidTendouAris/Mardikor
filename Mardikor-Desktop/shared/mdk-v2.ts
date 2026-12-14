@@ -1,3 +1,4 @@
+import {checkDeclaration} from "./mdx-trust";
 import { t } from "./i18n";
 import type { MdkEntry } from "./mdk";
 import { comparePosition } from "./outline";
@@ -218,6 +219,9 @@ export function inspectManifest(value: Table) {
       }
     }
   }
+  if(isTable(value.extensions)){
+    try{checkDeclaration(value.extensions["mdk.mdx"])}catch(e){core("mdk.toml","extensions.mdk.mdx",String(e))}
+  }
   const features = value.features;
   if (features !== undefined && !isTable(features))
     core("mdk.toml", "features", t("features 必须为表。"));
@@ -238,9 +242,9 @@ export function inspectManifest(value: Table) {
     return tokens;
   };
   const required = read("required"), optional = read("optional");
-  if (name !== "default" && required.includes("mdk.mdx@1"))
+  if (name !== "default" && required.some(token => token.startsWith("mdk.mdx@")))
     core("mdk.toml", "features.required", t("只有通用工程支持 MDX 正文，书籍和漫画模式不可启用。"));
-  if (optional.includes("mdk.mdx@1"))
+  if (optional.some(token => token.startsWith("mdk.mdx@")))
     core("mdk.toml", "features.optional", t("MDX 正文能力必须在 features.required 中声明。"));
   return {
     mode: latinMode[name as V2Mode],

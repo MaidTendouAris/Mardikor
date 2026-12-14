@@ -17,10 +17,13 @@ import { resolveReference } from "../../shared/references";
 import type { Buffers } from "./MdxPreview";
 
 export const MdxEnvironment = createContext<{
+  paths?:Set<string>;
   settings: SandboxSettings;
   zoom: number;
   wheel?: (delta: number) => void;
 }>({ settings: sandboxDefaults, zoom: 100 });
+
+export type MdxRunMode = "static" | "sandbox" | "web" | "local";
 
 export function MdxOptions({
   active,
@@ -45,6 +48,43 @@ export function MdxOptions({
     >
       <option value="static">{t("安全静态预览")}</option>
       <option value="sandbox">{t("沙箱交互运行")}</option>
+    </Select>
+  );
+}
+
+export function MdxModeSelect({
+  mode,
+  change,
+  allowWeb = true,
+  allowLocal = false,
+  label = t("MDX 运行配置"),
+  disabled,
+}: {
+  mode: MdxRunMode;
+  change: (next: MdxRunMode) => void;
+  allowWeb?: boolean;
+  allowLocal?: boolean;
+  label?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <Select
+      aria-label={label}
+      title={label}
+      className="mdx-mode"
+      popupClassName="mdx-mode-popup"
+      value={mode}
+      onValueChange={(next) => change(next as MdxRunMode)}
+      disabled={disabled}
+    >
+      <option value="static">{t("安全静态预览")}</option>
+      <option value="sandbox">{t("沙箱交互运行")}</option>
+      <option value="web" disabled={!allowWeb}>
+        {t("完整 Web 运行")}
+      </option>
+      <option value="local" disabled={!allowWeb || !allowLocal}>
+        {t("本地工具链")}
+      </option>
     </Select>
   );
 }
@@ -77,7 +117,7 @@ async function compileBundle(
   standalone: boolean,
   mermaid: boolean,
   settings: SandboxSettings,
-  signal: AbortSignal,
+  signal: AbortSignal,paths?:Set<string>,
 ) {
   const { default: Compiler } = await import("../services/mdx-compile.worker?worker&inline");
   signal.throwIfAborted();
@@ -121,7 +161,7 @@ async function compileBundle(
           },
           { once: true },
         );
-        worker.postMessage({ entry, name, source: content, packaged: !standalone, locale: appLocale() });
+        worker.postMessage({ entry, name,paths,source: content, packaged: !standalone, locale: appLocale() });
       });
       modules.set(name, result);
       let maxDepth = 0;
@@ -192,7 +232,7 @@ interface RuntimeProps {
 }
 export function MdxRuntime(props: RuntimeProps) {
   const { path, file, buffers, source, standalone, revision } = props;
-  const { settings, wheel, zoom } = useContext(MdxEnvironment);
+  const { settings, wheel, zoom, paths } = useContext(MdxEnvironment);
   const mermaid = props.mermaid && settings.mermaid;
   const onWheel = useRef(wheel);
   onWheel.current = wheel;
@@ -342,7 +382,7 @@ export function MdxRuntime(props: RuntimeProps) {
       finish(path + " · MDX timeout");
     }, settings.timeout * 1000);
     if (port)
-      void compileBundle(path, file, buffers, source, standalone, mermaid, settings, controller.signal)
+      void compileBundle(path, file, buffers, source, standalone, mermaid, settings, controller.signal,paths)
         .then((compiled) => {
           if (controller.signal.aborted) return;
           const previous = live.current;
@@ -378,7 +418,7 @@ export function MdxRuntime(props: RuntimeProps) {
       clearTimeout(deadline.current);
       controller.abort();
     };
-  }, [port, path, file, buffers, source, standalone, revision, mermaid, settings]);
+  }, [port, path, file, buffers, source, standalone, revision, mermaid, settings,paths]);
   useEffect(() => {
     if (phase === "ready") port?.postMessage({ kind: "jump", jump: JSON.parse(jump) });
   }, [port, jump, phase]);

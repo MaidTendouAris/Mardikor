@@ -122,6 +122,10 @@ window.addEventListener("blur", () => reportDrag(null));
 window.addEventListener("dragend", () => reportDrag(null), true);
 
 const api: DesktopApi = {
+  mdxTools:request=>ipcRenderer.invoke("app:mdx-tools",request),
+  mdxWeb:request=>ipcRenderer.invoke("app:mdx-web",request),
+  mdxTrust:request=>ipcRenderer.invoke("app:mdx-trust",request),
+  onMdxReset:callback=>{const listener=()=>callback();ipcRenderer.on("app:mdx-reset",listener);return ()=>ipcRenderer.removeListener("app:mdx-reset",listener)},
   inspectEnvelope: (file) => ipcRenderer.invoke("app:inspect-envelope", file),
   envelope: (file, action) => ipcRenderer.invoke("app:envelope", file, action),
   lockEnvelope: (file) => ipcRenderer.invoke("app:lock-envelope", file),

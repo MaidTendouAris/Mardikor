@@ -252,7 +252,7 @@ export function AppSettings({
         </label>
         <div className="setting-row">
           <span>
-            <strong>{t("MDX 沙箱配置")}</strong>
+            <strong>信任与沙箱管理</strong>
             <small>{t("设置默认预览模式、组件渲染与离线运行上限。")}</small>
           </span>
           <button type="button" className="button small" ref={sandboxButton} onClick={() => setShowSandbox(true)}>

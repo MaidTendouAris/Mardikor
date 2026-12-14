@@ -28,6 +28,7 @@ export function compileMdxModule(
   name: string,
   source: string,
   packaged: boolean,
+  files?:Set<string>,
 ): MdxModule {
   const images = new Map<string, string>(),
     links = new Map<string, string>(),
@@ -102,7 +103,7 @@ export function compileMdxModule(
     if (!("source" in stmt) || !stmt.source) continue;
     const spec = String(stmt.source.value);
     if (mdxBuiltins.has(spec)) continue;
-    imports.set(spec, modulePath(name, spec, packaged));
+    imports.set(spec, modulePath(name, spec, packaged, files && (p=>files.has(p))));
   }
   // No dynamic imports, implicit disk resolution, or import.meta fallback.
   const pending: unknown[] = [tree];

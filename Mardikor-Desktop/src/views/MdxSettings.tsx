@@ -1,3 +1,4 @@
+import {TrustManager} from "../components/MdxPermissions";
 import "../styles/mdx.css";
 import { useState } from "react";
 import { ArrowLeft, Check, RotateCcw, ShieldCheck } from "lucide-react";
@@ -97,19 +98,18 @@ export function MdxSettings({
           </button>
         </div>
       </header>
+      <TrustManager/>
       <section className="settings-card">
         <header>
           <h2>
-            <ShieldCheck size={17} /> {t("离线运行与隔离")}
+            <ShieldCheck size={17} /> L2 · {t("离线运行与隔离")}
           </h2>
         </header>
         <div className="setting-row">
           <span>
             <strong>{t("默认运行模式")}</strong>
             <small>
-              {t(
-                "启用交互后，打开 MDX 会自动在隔离沙箱中运行本地代码。仅对可信文稿启用。出版与转换始终按静态源码预检。",
-              )}
+              仅用于重新打开已记住 L2 授权的工程。陌生工程始终从 L1 开始。
             </small>
           </span>
           <MdxOptions

@@ -130,3 +130,7 @@ The CLI and desktop app share a write lock. Run `mardikor unlock "novel.mdk"` af
 `mardikor clean project.mdk markdown/text.md --review suggested` writes clean Markdown to standard output after applying proposed changes. Use `--review original` to keep the original wording. A branch is required when changes are pending. Use `extract` to keep the original review markup.
 
 `mardikor references project.mdk markdown/text.md --json` lists active references in both review branches and footnotes. `mardikor rename-resource project.mdk resources/image/before.png after.png --if-revision REVISION` renames the resource and updates known references in one snapshot.
+
+## MDX projects
+
+Creating the first MDX manuscript in a default project enables `mdk.mdx@2`. Use `mdx-plan PROJECT --json` to review legacy paths before running `mdx-upgrade PROJECT --if-revision REVISION`. Migration keeps a sibling `.mdx-v1.bak` and refuses to overwrite an existing backup. Use `write-file` for sources in `mdx/components`, `mdx/lib` and `mdx/styles`. Use `mdx-move PROJECT OLD_PATH NEW_PATH --if-revision REVISION` to update imports. The CLI only inspects source and never launches project code.

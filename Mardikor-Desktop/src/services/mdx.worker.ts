@@ -8,6 +8,7 @@ self.onmessage = ({
   data,
 }: MessageEvent<{
   sequence: number;
+  paths?:Set<string>;
   outline?: string;
   path: string;
   packaged: boolean;
@@ -40,7 +41,7 @@ self.onmessage = ({
         return files.get(name);
       },
       data.packaged,
-      parsed,
+      parsed, data.paths && (p=>data.paths!.has(p)),
     );
     if (missing.size) self.postMessage({ sequence, read: [...missing] });
     else {
@@ -51,7 +52,7 @@ self.onmessage = ({
         if (!doc) return [];
         const targets = new Map(doc.runtimeImports);
         for (const ref of doc.references) {
-          if (ref.imported) targets.set(mdxTarget(path, ref.url, data.packaged), ref.location);
+          if (ref.imported) targets.set(mdxTarget(path, ref.url, data.packaged,data.paths && (p=>data.paths!.has(p))), ref.location);
         }
         return Array.from(targets).filter(([target]) => !expanded.has(target));
       });

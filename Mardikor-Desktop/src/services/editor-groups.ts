@@ -1,10 +1,22 @@
-import type { MdkProject, SaveSnapshot, SourceLocation } from "../../shared/mdk";
+import { CONTENTS_MARKDOWN_PATH, type MdkProject, type SaveSnapshot, type SourceLocation } from "../../shared/mdk";
 import type { DocumentPosition } from "../../shared/document-position";
-import { isMdxManuscript, isManuscript, isStandaloneFile } from "../../shared/workspace";
+import { mdxEnabled,legacyModule,isMdxManuscript, isManuscript, isStandaloneFile, isStandaloneManuscript } from "../../shared/workspace";
 import { canEditVisually } from "./document-size";
 import type { DocumentPages } from "./document-pages";
 
 export type EditorTab = "source" | "write" | "preview" | "reader" | "settings";
+export type DocumentLink =
+  | { view: "preview"; fragment?: string }
+  | { view: "source"; location?: SourceLocation; split: boolean };
+
+// An archive-relative path must never fall through to a file on the host.
+export function documentDestination(project: MdkProject | null, current: string, target: string) {
+  if (!project || !isStandaloneManuscript(target)) return;
+  if (isStandaloneFile(project)) return current === target ? "pane" : "window";
+  if ((target === CONTENTS_MARKDOWN_PATH || isManuscript(project, target)) &&
+      project.files.some(file => file.path === target && file.is_text))
+    return "pane";
+}
 export function supportsReadingMode(project: MdkProject | null) {
   return (
     !!project &&
@@ -19,6 +31,12 @@ export function editorFileKind(project: MdkProject | null, path: string) {
   if (file?.kind === "directory") return;
   if (file && !file.is_text) return "media";
   if (isMdxManuscript(project, path)) return "mdx";
+  if(file?.is_text&&mdxEnabled(project)&&(project?.format==="mdx"||path.startsWith("mdx/")||legacyModule.test(path))){
+    if(/\.[jt]sx$/.test(path))return "mdx-component";
+    if(/\.(?:[jt]s|mjs)$/.test(path))return "mdx-script";
+    if(path.endsWith(".css"))return "mdx-style";
+    if(/\.(?:toml|json)$/.test(path))return "mdx-config";
+  }
   if (file?.is_text) return isManuscript(project, path) ? "markdown" : "text";
   if (
     project &&
@@ -58,7 +76,7 @@ export interface EditorGroupState {
   entryId?: string;
   keepVisual?: boolean;
   mdxSplit?:boolean;
-  mdxFragment?:string;
+  linkFragment?: string;
   revision: number;
   zoom: number;
   cursor: { line: number; column: number };

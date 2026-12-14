@@ -135,10 +135,12 @@ mardikor validate "小说.mdk" --json
 
 ## 通用工程中的 MDX
 
-CLI 与桌面端共享 [MDX 工程规则](<MDX Desktop Integration Proposal.md>)。在 `default` 工程执行 `mardikor add 教程.mdk guide.mdx --if-revision "<修订号>"`，首次创建会同时声明 `features.required = ["mdk.mdx@1"]`，并保留已有能力。如果已有待确认的同后缀附件，先在桌面端确认。批量 `apply` 的 `newEntries[].path` 也可指定 `markdown/guide.mdx`。书籍和漫画工程禁止启用或登记 MDX，不影响普通附件。
+CLI 与桌面端共享 [MDX 工程规则](<MDX Desktop Integration Proposal.md>)。在 `default` 工程执行 `mardikor add 教程.mdk guide.mdx --if-revision "<修订号>"`，首次创建会同时声明 `features.required = ["mdk.mdx@2"]`，并保留已有能力。如果已有待确认的同后缀附件，先在桌面端确认。批量 `apply` 的 `newEntries[].path` 也可指定 `markdown/guide.mdx`。书籍和漫画工程禁止启用或登记 MDX，不影响普通附件。
 
 - `list`、`read`、`write` 和 `edit` 使用原有文稿身份与修订规则。`references` 列出静态文稿导入、链接和图片。`clean` 只支持 Markdown。
 - `pack` 按目录中的能力声明封装，允许保存未完成的正文。`validate --json` 还检查草稿、未编排片段、隐藏标签和折叠区，基础交付未通过时返回 1。`unpack` 和 `extract` 保留源文件字节。
+- 用 `mardikor mdx-plan 教程.mdk --json` 核对旧脚本映射，再用 `mardikor mdx-upgrade 教程.mdk --if-revision "<修订号>"` 原子迁移。旁边会保留 `教程.mdk.mdx-v1.bak`，重名时不覆盖。已存在的 `@1` 包可以继续读取。
+- 用 `mardikor write-file 教程.mdk mdx/components/Chart.tsx --from Chart.tsx --if-revision "<修订号>"` 新建或更新源码。脚本和样式分别放在 `mdx/lib/` 和 `mdx/styles/`。用 `mardikor mdx-move 教程.mdk mdx/components/Chart.tsx mdx/components/Plot.tsx --if-revision "<修订号>"` 同步改写导入。无法确定的动态路径会中止移动。
 - CLI 不执行 JSX、表达式、模块或站点构建。独立 MDX 的打包、兼容副本和出版在桌面端操作。
 
 ## Markdown 扩展与审阅稿

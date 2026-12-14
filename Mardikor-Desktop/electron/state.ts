@@ -1,3 +1,4 @@
+import {MdxTrust} from "./mdx-trust";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
@@ -71,7 +72,9 @@ export class AppState {
   private tableWidths = new Map<string, [string, TableLayoutUpdate]>();
   private positions = new Map<string, DocumentPosition>();
   private recoveryClaims = new Map<string, string>();
+  readonly mdxTrust:MdxTrust;
   constructor(directory: string) {
+    this.mdxTrust=new MdxTrust(directory);
     this.file = path.join(directory, "workspace.json");
     this.value = {
       recent: [],

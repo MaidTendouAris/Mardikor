@@ -1,7 +1,11 @@
 import { t } from "../../shared/i18n";
 import { MAX_OUTLINE_DEPTH } from "../../shared/mdk-v2";
 import { displayArchivePath } from "../../shared/schema";
-import { canDeleteProjectPath } from "../../shared/workspace";
+import {
+  canDeleteProjectPath,
+  legacyModule,
+  mdxFolders,
+} from "../../shared/workspace";
 import {
   createContext,
   memo,
@@ -15,13 +19,21 @@ import {
 import { Tree, type NodeRendererProps, type TreeApi } from "react-arborist";
 import { useDragDropManager } from "react-dnd";
 import {
+  AlertTriangle,
+  Atom,
+  Blocks,
+  BookOpen,
   ChevronDown,
   ChevronRight,
-  FileCode2,
   File,
+  FileCode,
+  FileCode2,
+  FileCog,
   Folder,
   FolderOpen,
   MoreHorizontal,
+  Palette,
+  Puzzle,
 } from "lucide-react";
 import {
   buildFileTree,
@@ -47,6 +59,7 @@ interface TreeItem {
   name: string;
   path?: string;
   position?: string;
+  count?: number;
   entry?: MdkEntry;
   directory: boolean;
   exists?: boolean;
@@ -54,6 +67,8 @@ interface TreeItem {
 }
 interface TreeActions {
   menu: (item: TreeItem, x: number, y: number) => void;
+  upgrade?: () => void;
+  mdx?: boolean;
   busy: boolean;
   resourceProject?: string;
   selection?: ReadonlyMap<string, { checked: boolean; mixed: boolean }>;
@@ -70,21 +85,26 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
     data = node.data;
   const children = !!data.children?.length;
   const selection = actions.selection?.get(data.id);
-  const resource = actions.resourceProject && data.exists && !data.directory &&
+  const resource =
+    actions.resourceProject &&
+    data.exists &&
+    !data.directory &&
     data.path?.startsWith("resources/")
-    ? { project: actions.resourceProject, path: data.path }
-    : undefined;
+      ? { project: actions.resourceProject, path: data.path }
+      : undefined;
   const showMenu = (event: React.MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
     actions.menu(data, event.clientX, event.clientY);
   };
+  const isSection = data.id.startsWith("section:");
   return (
     <div
       ref={resource ? undefined : dragHandle}
       style={style as CSSProperties}
       draggable={resource ? true : undefined}
-      className={`project-tree-row ${node.isSelected ? "selected" : ""} ${node.willReceiveDrop ? "drop-target" : ""}`}
+      title={data.path && data.path !== data.name ? displayArchivePath(data.path) : undefined}
+      className={`project-tree-row ${isSection ? "section-header" : ""} ${node.isSelected ? "selected" : ""} ${node.willReceiveDrop ? "drop-target" : ""}`}
       data-entry-id={data.entry?.id}
       data-path={data.path}
       data-find-match={
@@ -105,11 +125,18 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
       onDoubleClick={() => {
         if (node.isInternal) node.toggle();
       }}
-      onDragStart={resource ? (event) => {
-        event.stopPropagation();
-        event.dataTransfer.effectAllowed = "copy";
-        event.dataTransfer.setData(packagedResourceDragType, JSON.stringify(resource));
-      } : undefined}
+      onDragStart={
+        resource
+          ? (event) => {
+              event.stopPropagation();
+              event.dataTransfer.effectAllowed = "copy";
+              event.dataTransfer.setData(
+                packagedResourceDragType,
+                JSON.stringify(resource),
+              );
+            }
+          : undefined
+      }
       onContextMenu={showMenu}
     >
       <button
@@ -140,12 +167,32 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
           onChange={() => actions.toggleSelection?.(data)}
         />
       )}
-      {data.directory ? (
+      {isSection ? (
+        data.id === "section:read" ? (
+          <BookOpen size={14} className="tree-section-icon" />
+        ) : data.id === "section:parts" ? (
+          <Puzzle size={14} className="tree-section-icon" />
+        ) : data.id === "section:legacy" ? (
+          <AlertTriangle size={14} className="tree-section-icon legacy" />
+        ) : (
+          <Blocks size={14} className="tree-section-icon" />
+        )
+      ) : data.directory ? (
         node.isOpen ? (
           <FolderOpen size={15} />
         ) : (
           <Folder size={15} />
         )
+      ) : actions.mdx && data.path?.endsWith(".mdx") ? (
+        <FileCode size={16} color="#14867e" />
+      ) : actions.mdx && /\.[jt]sx$/.test(data.path ?? "") ? (
+        <Atom size={16} color="#3698ba" />
+      ) : actions.mdx && data.path?.endsWith(".css") ? (
+        <Palette size={16} color="#9763c0" />
+      ) : actions.mdx && /\.(?:[jt]s|mjs)$/.test(data.path ?? "") ? (
+        <FileCode2 size={16} color="#407ed1" />
+      ) : actions.mdx && /\.(toml|json)$/.test(data.path ?? "") ? (
+        <FileCog size={16} />
       ) : /\.mdx?$/i.test(data.path ?? "") ? (
         <DocumentIcon mode="markdown" size={16} />
       ) : data.entry || /\.(toml|json)$/i.test(data.path ?? "") ? (
@@ -154,6 +201,20 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
         <File size={15} />
       )}
       <span className="tree-item-name">{displayArchivePath(data.name)}</span>
+      {data.id === "section:legacy" && actions.upgrade && (
+        <button
+          type="button"
+          className="tree-section-action"
+          disabled={actions.busy}
+          onClick={(event) => {
+            event.stopPropagation();
+            actions.upgrade?.();
+          }}
+        >
+          {t("迁移")}
+        </button>
+      )}
+      {data.count !== undefined && <small className="tree-section-count">{data.count}</small>}
       {data.position && <small>{data.position}</small>}
       <button
         className="icon-button tree-item-menu"
@@ -175,6 +236,14 @@ function Row({ node, style, dragHandle }: NodeRendererProps<TreeItem>) {
   );
 }
 export type TreeAction =
+  | "mdx-upgrade"
+  | "mdx-component"
+  | "mdx-script"
+  | "mdx-style"
+  | "mdx-move"
+  | "mdx-fragment"
+  | "mdx-folder"
+  | "mdx-import"
   | "open-side"
   | "split-by-heading"
   | "child"
@@ -204,7 +273,10 @@ export const ProjectTree = memo(function ProjectTree({
   findPath,
   busy,
   readOnly = false,
-  mdxEnabled=false,
+  mdxEnabled = false,
+  legacy = false,
+  standaloneMdx = false,
+  onLocate,
   showResources = false,
   splitByHeading = false,
   resourceProject,
@@ -226,7 +298,10 @@ export const ProjectTree = memo(function ProjectTree({
   findPath?: string;
   busy: boolean;
   readOnly?: boolean;
-  mdxEnabled?:boolean;
+  mdxEnabled?: boolean;
+  legacy?: boolean;
+  standaloneMdx?: boolean;
+  onLocate?: () => void;
   showResources?: boolean;
   splitByHeading?: boolean;
   resourceProject?: string;
@@ -261,7 +336,10 @@ export const ProjectTree = memo(function ProjectTree({
         id: node.entry?.id ?? "position:" + node.position,
         name: node.entry
           ? (entryDisplayName(node.entry) ??
-            node.entry.path.split("/").pop()!.replace(/\.mdx?$/, ""))
+            node.entry.path
+              .split("/")
+              .pop()!
+              .replace(/\.mdx?$/, ""))
           : t("{0}（无文稿）", node.position),
         path: node.entry?.path || undefined,
         entry: node.entry,
@@ -272,7 +350,7 @@ export const ProjectTree = memo(function ProjectTree({
     return outline(buildNodeOutline(entries));
   }, [view, entries]);
   const fileData = useMemo(() => {
-    if (view !== "files") return [];
+    if (view !== "files" && !mdxEnabled) return [];
     const present = new Set(files.map(({ path }) => path));
     const physical = (nodes: FileNode[]): TreeItem[] =>
       nodes.map((node) => ({
@@ -300,9 +378,110 @@ export const ProjectTree = memo(function ProjectTree({
               is_text: false,
             }))
         : [];
-    return physical(buildFileTree([...files, ...roots]));
-  }, [view, files, showResources]);
-  const data = view === "outline" ? outlineData : fileData;
+    if (mdxEnabled && !standaloneMdx)
+      for (const path of mdxFolders)
+        if (!present.has(path))
+          roots.push({ path, kind: "directory", is_text: false, bytes: 0 });
+    return physical(buildFileTree([...files, ...roots], mdxEnabled));
+  }, [view, files, showResources, mdxEnabled, standaloneMdx]);
+  const data = useMemo(() => {
+    if (view === "files") return fileData;
+    if (!mdxEnabled) return outlineData;
+    function section(
+      id: string,
+      name: string,
+      children: TreeItem[],
+      path?: string,
+      count?: number,
+    ): TreeItem {
+      return { id: "section:" + id, name, children, directory: true, path, count };
+    }
+    const indexed = new Set(entries.map((e) => e.path));
+    const list = (
+      test: (path: string) => boolean,
+      label: (path: string) => string = (p) => p,
+    ) =>
+      files
+        .filter(
+          (f) => f.kind !== "directory" && !indexed.has(f.path) && test(f.path),
+        )
+        .map(({ path }) => ({
+          id: path,
+          path,
+          name: label(path),
+          exists: true,
+          directory: false,
+        }));
+    const fragments = list(
+      (p) => /\.mdx$/i.test(p) && (standaloneMdx || p.startsWith("markdown/")),
+      (p) => (standaloneMdx ? p : p.replace(/^markdown\//, "")),
+    );
+    const modules = standaloneMdx
+      ? list((p) => /\.(?:[jt]sx?|mjs|json|css)$/.test(p))
+      : (fileData.find((item) => item.path === "mdx")?.children ?? []);
+    const moduleCount = files.filter(
+      (f) =>
+        f.kind !== "directory" &&
+        (standaloneMdx
+          ? !indexed.has(f.path) && /\.(?:[jt]sx?|mjs|json|css)$/.test(f.path)
+          : f.path.startsWith("mdx/")),
+    ).length;
+    const legacyFiles = legacy
+      ? files.filter(
+          (f) =>
+            f.kind !== "directory" &&
+            !indexed.has(f.path) &&
+            legacyModule.test(f.path),
+        )
+      : [];
+    const buildSubTree = (nodes: FileNode[]): TreeItem[] =>
+      nodes.map((node) => ({
+        id: node.directory ? "legacy:" + node.path : node.path,
+        name: node.name,
+        path: node.path,
+        directory: node.directory,
+        exists: !node.directory,
+        ...(node.directory ? { children: buildSubTree(node.children) } : {}),
+      }));
+    const old = legacyFiles.length
+      ? buildSubTree(buildFileTree(legacyFiles, false))
+      : [];
+    return [
+      section(
+        "read",
+        standaloneMdx ? t("入口与关联文件") : t("阅读目录"),
+        outlineData,
+        undefined,
+        entries.length,
+      ),
+      ...(!standaloneMdx || fragments.length
+        ? [section("parts", t("复用片段"), fragments, undefined, fragments.length)]
+        : []),
+      ...(!standaloneMdx || moduleCount
+        ? [
+            section(
+              "modules",
+              t("组件与模块"),
+              modules,
+              standaloneMdx ? undefined : "mdx",
+              moduleCount,
+            ),
+          ]
+        : []),
+      ...(old.length
+        ? [section("legacy", t("待迁移旧脚本"), old, undefined, legacyFiles.length)]
+        : []),
+    ];
+  }, [
+    view,
+    fileData,
+    outlineData,
+    mdxEnabled,
+    entries,
+    files,
+    legacy,
+    standaloneMdx,
+  ]);
   const selection = useMemo(() => {
     if (view !== "files" || !fileSelection) return undefined;
     const states = new Map<string, { checked: boolean; mixed: boolean }>();
@@ -347,15 +526,39 @@ export const ProjectTree = memo(function ProjectTree({
     change(item);
     onFileSelection?.(next);
   }
+  const indexedId =
+    entries.find((e) => e.id === selectedEntryId && e.path === selected)?.id ??
+    entries.find((e) => e.path === selected)?.id;
+  const logical =
+    mdxEnabled &&
+    !!selected &&
+    (standaloneMdx ||
+      selected.startsWith("mdx/") ||
+      /^markdown\/.+\.mdx$/.test(selected) ||
+      (legacy && legacyModule.test(selected)));
   const selectedId =
     view === "files"
       ? selected
-      : (selectedEntryId ?? entries.find((e) => e.path === selected)?.id);
+      : (indexedId ?? (logical ? selected : undefined));
+  useEffect(() => {
+    const api = tree.current;
+    if (!selectedId || !api || !mdxEnabled) return;
+    api.openParents(selectedId);
+    const frame = requestAnimationFrame(() => {
+      api.select(selectedId, { focus: false });
+      void api.scrollTo(selectedId, "auto");
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [selectedId, data, query, view, mdxEnabled]);
   const actions: TreeActions = {
+    mdx: mdxEnabled,
     busy,
-    resourceProject: view === "files" && showResources && !busy && !readOnly
-      ? resourceProject
-      : undefined,
+    upgrade:
+      legacy && !readOnly ? () => onAction("mdx-upgrade", "") : undefined,
+    resourceProject:
+      view === "files" && showResources && !busy && !readOnly
+        ? resourceProject
+        : undefined,
     findPaths,
     findPath,
     selection,
@@ -369,13 +572,24 @@ export const ProjectTree = memo(function ProjectTree({
   };
   return (
     <div className="project-tree" ref={host}>
+      {mdxEnabled && view === "outline" && selected && !selectedId && (
+        <button type="button" className="mdx-locate" onClick={onLocate} title={selected}>
+          <span className="mdx-locate-path">{t("整体目录")} · {selected}</span>
+          <span className="mdx-locate-go">{t("定位")}</span>
+        </button>
+      )}
       <Actions.Provider value={actions}>
         <Tree
           dndManager={dndManager}
           key={view}
           ref={tree}
           data={data}
-          height={height}
+          height={
+            height -
+            (mdxEnabled && view === "outline" && selected && !selectedId
+              ? 30
+              : 0)
+          }
           width="100%"
           rowHeight={30}
           indent={16}
@@ -396,20 +610,29 @@ export const ProjectTree = memo(function ProjectTree({
             busy ||
             readOnly ||
             view === "files" ||
+            (mdxEnabled &&
+              !parentNode?.data.entry &&
+              parentNode?.id !== "section:read") ||
             (!!parentNode?.data.position &&
               parentNode.data.position.split(".").length +
                 Math.max(...dragNodes.map((n) => maxDepth(n.data))) >
                 MAX_OUTLINE_DEPTH)
           }
           onMove={({ dragIds, parentId, parentNode, index }) => {
-            const siblings = parentNode?.children ?? tree.current?.root.children;
-            if (dragIds[0]) onMove(dragIds[0], parentId, siblings?.[index]?.data.entry?.id ?? null);
+            const siblings =
+              parentNode?.children ?? tree.current?.root.children;
+            if (dragIds[0])
+              onMove(
+                dragIds[0],
+                parentId === "section:read" ? null : parentId,
+                siblings?.[index]?.data.entry?.id ?? null,
+              );
           }}
           onActivate={(node) => {
             if (busy) return;
             if (selection?.has(node.data.id)) toggleSelection(node.data);
             else if (node.data.path && !node.data.directory)
-              onOpen(node.data.path, view === "outline" ? node.id : undefined);
+              onOpen(node.data.path, node.data.entry?.id);
             else node.toggle();
           }}
         >
@@ -433,7 +656,12 @@ export const ProjectTree = memo(function ProjectTree({
           <div
             className="entry-menu project-context-menu"
             role="menu"
-            style={{ left: menu.x, top: menu.y, maxHeight: window.innerHeight - menu.y - 8, overflowY: "auto" }}
+            style={{
+              left: menu.x,
+              top: menu.y,
+              maxHeight: window.innerHeight - menu.y - 8,
+              overflowY: "auto",
+            }}
           >
             {selectedPaths.length &&
             (selection?.get(menu.item.id)?.checked ||
@@ -450,77 +678,130 @@ export const ProjectTree = memo(function ProjectTree({
               </button>
             ) : null}
             {!!deletableSelection.length &&
-              (selection?.get(menu.item.id)?.checked || selection?.get(menu.item.id)?.mixed) && (
-                <button role="menuitem" className="danger-text" disabled={busy || readOnly} onClick={() => {
-                  setMenu(null);
-                  onDeleteSelection?.(deletableSelection);
-                }}>
+              (selection?.get(menu.item.id)?.checked ||
+                selection?.get(menu.item.id)?.mixed) && (
+                <button
+                  role="menuitem"
+                  className="danger-text"
+                  disabled={busy || readOnly}
+                  onClick={() => {
+                    setMenu(null);
+                    onDeleteSelection?.(deletableSelection);
+                  }}
+                >
                   {t("删除所选项（{0}）", deletableSelection.length)}
                 </button>
               )}
-            {(view === "outline"
-              ? [
-                  ...(menu.item.path ? [["open-side", t("在旁侧打开")]] : []),
-                  ["child", t("新建子文稿")],
-                  ["group", t("新建分组")],
-                  ["rename", t("重命名")],
-                  ...(splitByHeading && menu.item.path
-                    ? [["split-by-heading", t("按标题拆分")]] : []),
-                  ["up", t("上移")],
-                  ["down", t("下移")],
-                  ["indent", t("增加层级")],
-                  ["outdent", t("减少层级")],
-                  ...(menu.item.path ? [["delete-document", t("删除文稿")]] : []),
-                  ["delete", t("删除目录项")],
-                ]
-              : [
-                  ...(!menu.item.directory
-                    ? [["open-side", t("在旁侧打开")]]
-                    : []),
-                  ...(showResources &&
-                  menu.item.path &&
-                  !isResourcePath(menu.item.path) &&
-                  !menu.item.directory
-                    ? [["extract-file", t("提取文件")]]
-                    : []),
-                  ...(!menu.item.directory &&
-                  menu.item.path?.startsWith("markdown/") &&
-                  (menu.item.path.endsWith(".md") || (mdxEnabled && menu.item.path.endsWith(".mdx")))
+            {(menu.item.id === "section:read"
+              ? [["group", t("新建分组")]]
+              : menu.item.id === "section:parts"
+                ? [["mdx-fragment", t("新建复用片段")]]
+                : menu.item.id === "section:legacy"
+                  ? [["mdx-upgrade", t("升级为 mdk.mdx@2 并整理目录")]]
+                  : view === "outline" && menu.item.entry
                     ? [
-                        [
-                          "index",
-                          entries.some((entry) => entry.path === menu.item.path)
-                            ? t("新增目录引用")
-                            : t("加入文稿目录"),
-                        ],
+                        ...(menu.item.path
+                          ? [["open-side", t("在旁侧打开")]]
+                          : []),
+                        ["child", t("新建子文稿")],
+                        ["group", t("新建分组")],
+                        ["rename", t("重命名")],
+                        ...(splitByHeading && menu.item.path
+                          ? [["split-by-heading", t("按标题拆分")]]
+                          : []),
+                        ["up", t("上移")],
+                        ["down", t("下移")],
+                        ["indent", t("增加层级")],
+                        ["outdent", t("减少层级")],
+                        ...(menu.item.path
+                          ? [["delete-document", t("删除文稿")]]
+                          : []),
+                        ["delete", t("删除目录项")],
                       ]
-                    : []),
-                  ...(showResources &&
-                  menu.item.path &&
-                  isResourcePath(menu.item.path)
-                    ? [
-                        ...(menu.item.directory
+                    : [
+                        ...(mdxEnabled &&
+                        !standaloneMdx &&
+                        menu.item.path &&
+                        (menu.item.path === "mdx" ||
+                          menu.item.path.startsWith("mdx/"))
+                          ? legacy
+                            ? [["mdx-upgrade", t("升级为 mdk.mdx@2 并整理目录")]]
+                            : [
+                                ...(menu.item.directory
+                                  ? [
+                                      ["mdx-component", t("新建组件")],
+                                      ["mdx-script", t("新建脚本")],
+                                      ["mdx-style", t("新建样式")],
+                                      ["mdx-import", t("导入模块")],
+                                      ...(menu.item.path !== "mdx"
+                                        ? [["mdx-folder", t("新建文件夹")]]
+                                        : []),
+                                    ]
+                                  : []),
+                                ...(!mdxFolders.includes(menu.item.path)
+                                  ? [["mdx-move", t("重命名或移动")]]
+                                  : []),
+                                ...(menu.item.directory &&
+                                files.some((f) =>
+                                  f.path.startsWith(menu.item.path + "/"),
+                                )
+                                  ? [["extract-file", t("提取目录")]]
+                                  : []),
+                              ]
+                          : []),
+                        ...(!menu.item.directory
+                          ? [["open-side", t("在旁侧打开")]]
+                          : []),
+                        ...(showResources &&
+                        menu.item.path &&
+                        !isResourcePath(menu.item.path) &&
+                        !menu.item.directory
+                          ? [["extract-file", t("提取文件")]]
+                          : []),
+                        ...(!menu.item.directory &&
+                        menu.item.path?.startsWith("markdown/") &&
+                        (menu.item.path.endsWith(".md") ||
+                          (mdxEnabled && menu.item.path.endsWith(".mdx")))
                           ? [
-                              ["new-folder", t("新建文件夹")],
-                              ["import-files", t("导入资源文件")],
-                              ["import-folders", t("导入资源文件夹")],
+                              [
+                                "index",
+                                entries.some(
+                                  (entry) => entry.path === menu.item.path,
+                                )
+                                  ? t("新增目录引用")
+                                  : t("加入文稿目录"),
+                              ],
                             ]
                           : []),
-                        [
-                          "extract-resources",
-                          menu.item.directory
-                            ? t("提取资源目录")
-                            : t("提取资源文件"),
-                        ],
-                        ...(!isFixedResourceFolder(menu.item.path)
-                          ? [["rename", t("重命名")]]
+                        ...(showResources &&
+                        menu.item.path &&
+                        isResourcePath(menu.item.path)
+                          ? [
+                              ...(menu.item.directory
+                                ? [
+                                    ["new-folder", t("新建文件夹")],
+                                    ["import-files", t("导入资源文件")],
+                                    ["import-folders", t("导入资源文件夹")],
+                                  ]
+                                : []),
+                              [
+                                "extract-resources",
+                                menu.item.directory
+                                  ? t("提取资源目录")
+                                  : t("提取资源文件"),
+                              ],
+                              ...(!isFixedResourceFolder(menu.item.path)
+                                ? [["rename", t("重命名")]]
+                                : []),
+                            ]
+                          : []),
+                        ...(showResources &&
+                        menu.item.path &&
+                        !(mdxEnabled && mdxFolders.includes(menu.item.path)) &&
+                        canDeleteProjectPath(menu.item.path)
+                          ? [["delete-file", t("删除")]]
                           : []),
                       ]
-                    : []),
-                  ...(showResources && menu.item.path && canDeleteProjectPath(menu.item.path)
-                    ? [["delete-file", t("删除")]]
-                    : []),
-                ]
             ).map(([action, label]) => (
               <button
                 key={action}
@@ -530,8 +811,7 @@ export const ProjectTree = memo(function ProjectTree({
                   (readOnly &&
                     action !== "open-side" &&
                     action !== "extract-resources" &&
-                    action !== "extract-file") ||
-                  (view === "outline" && !menu.item.entry)
+                    action !== "extract-file")
                 }
                 className={action.startsWith("delete") ? "danger-text" : ""}
                 onClick={() => {

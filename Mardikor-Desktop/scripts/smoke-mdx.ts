@@ -8,6 +8,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import AdmZip from "adm-zip";
 import {
   createMdkProject,
+  createTextFile,
   addMdkEntry,
   saveMdkEntry,
   readMdkTextFile,
@@ -65,7 +66,7 @@ async function check(target: string, mode?: string) {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     MARDIKOR_USER_DATA: profile,
-    MARDIKOR_HEADLESS: "1",
+    MARDIKOR_HEADLESS: "offscreen",
   };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.VITE_DEV_SERVER_URL;
@@ -356,6 +357,10 @@ async function check(target: string, mode?: string) {
       return;
     }
     if (mode === "probe") {
+      await expect(page.getByRole("button",{name:"MDX 权限"})).toContainText("L1");
+      await page.getByRole("button",{name:"MDX 权限"}).click();
+      await expect(page.locator(".mdx-permissions")).toContainText("probe.tsx");
+      await page.locator(".mdx-permissions").getByRole("button",{name:"关闭"}).click();
       await page.locator(".mdx-frontmatter summary").click();
       await expect(page.locator(".mdx-frontmatter pre")).toHaveText("- raw-only");
       await expect(page.locator(".mdx-property-toggle")).toHaveCount(0);
@@ -384,6 +389,9 @@ async function check(target: string, mode?: string) {
       await settings.getByLabel("允许基础 SVG 图形").uncheck();
       await settings.getByLabel("模块数量（含入口）").fill("1");
       await saveSettings();
+      await expect(page.locator("iframe.mdx-runtime")).toHaveCount(0);
+      await page.locator('.document-view-actions [aria-label="MDX 运行配置"]').click();
+      await page.locator(".mdx-mode-popup [data-value=sandbox]").click();
       await expect(page.locator(".mdx-stage[data-phase=failed] [role=alert]")).toContainText(
         "模块数量上限",
       );
@@ -416,6 +424,8 @@ async function check(target: string, mode?: string) {
         timeout: 5,
         modules: 65,
       });
+      await page.locator('.document-view-actions [aria-label="MDX 运行配置"]').click();
+      await page.locator(".mdx-mode-popup [data-value=static]").click();
       const frame = await run();
       await expect(frame.locator("output")).toHaveText("TSX-42 isolated blocked");
       const panel = frame.locator("div[aria-label=card]");
@@ -466,6 +476,11 @@ async function check(target: string, mode?: string) {
         }),
       ).toEqual([true, true, true, true]);
       await expectFittedFrame(frame, "TSX and SVG");
+      const snapshotPdf=path.join(dir,"projection.pdf");
+      await app.evaluate(({dialog},out)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:out})},snapshotPdf);
+      await page.getByRole("button",{name:"运行态快照 PDF"}).click();
+      await expect(page.getByText("已保存当前文稿运行态 PDF")).toBeVisible();
+      expect((await fs.readFile(snapshotPdf)).subarray(0,5).toString()).toBe("%PDF-");
       await frame.getByRole("button", { name: "Throw" }).press("Enter");
       await expect(page.getByRole("alert").filter({ hasText: "probe.tsx:" })).toContainText(
         "Component failure",
@@ -480,6 +495,25 @@ async function check(target: string, mode?: string) {
         timeout: 12000,
       });
       await expect(page.locator(".mdx-content")).toContainText("Probe");
+      await page.locator('.project-tree-row[data-path="probe.tsx"]').click();
+      await expect(page.locator('.project-tree-row.selected[data-path="probe.tsx"]')).toBeInViewport();
+      await page.getByRole("button",{name:"预览引用文稿"}).click();
+      const modeControl=page.locator('.active-editor-group [aria-label="MDX 运行配置"]');
+      await modeControl.waitFor();
+      if((await modeControl.innerText()).includes("安全静态预览")){
+        await modeControl.click();
+        await page.locator('.mdx-mode-popup [data-value=sandbox]').click();
+      }
+      const preview=page.frameLocator("iframe.mdx-runtime");
+      await expect(preview.locator("output")).toHaveText("TSX-42 isolated blocked");
+      const code=page.locator('.monaco-source[data-file="probe.tsx"]').getByRole("textbox",{name:"源码编辑器",exact:true});
+      await code.press("Control+a");
+      await page.keyboard.insertText("export default function Probe(){return <output>Hot buffer</output>}");
+      await expect(preview.locator("output")).toHaveText("Hot buffer");
+      expect(await fs.readFile(path.join(dir,"probe.tsx"),"utf8")).not.toContain("Hot buffer");
+      await code.press("Control+z");
+      await app.evaluate(({app})=>app.exit(0));
+      console.log("Associated source and unsaved side preview passed");
       console.log("Local TSX, hooks, network/parent/storage isolation and watchdog passed");
       return;
     }
@@ -662,9 +696,10 @@ async function check(target: string, mode?: string) {
       await expect(panel.locator("details")).toContainText("10:00 · 162 cm");
       await expect(panel.locator("details span").last()).toBeVisible();
       expect(await expectFittedFrame(frame, "sample list")).toBeGreaterThan(listClosed);
-      await frame.getByRole("button", { name: "下一条" }).click();
+      await frame.getByRole("button", { name: "下一条" }).evaluate(el=>el.scrollIntoView({block:"center"}));
+      await frame.getByRole("button", { name: "下一条" }).press("Enter");
       await expect(frame.locator("output")).toHaveText("08:00 · 126 cm");
-      await frame.getByRole("button", { name: "复位" }).click();
+      await frame.getByRole("button", { name: "复位" }).press("Enter");
       await expect(frame.locator("output")).toHaveText("06:00 · 84 cm");
       await expect(panel.locator("details span").last()).toBeVisible();
       await expectFittedFrame(frame, "component reset");
@@ -680,7 +715,7 @@ async function check(target: string, mode?: string) {
             .evaluateAll((items) => items.every((i) => (i as HTMLImageElement).naturalWidth > 0)),
         )
         .toBeTruthy();
-      await frame.getByText("定位签名", { exact: true }).last().click();
+      await frame.getByText("定位签名", { exact: true }).last().press("Enter");
       await expect(frame.locator("details[open]").filter({ hasText: "R-04" })).toHaveCount(1);
       await expect(page.getByText("有未保存的更改", { exact: true })).toHaveCount(0);
       expect(errors).toEqual([]);
@@ -734,31 +769,67 @@ async function check(target: string, mode?: string) {
       await expect(page.getByLabel("新建 MDX 文稿")).toHaveCount(mode === "00" ? 1 : 0);
       if (mode === "00") {
         await publish("epub");
+        const modules=page.locator('.project-tree-row[data-path="mdx/components/Chart.tsx"]');
+        await modules.click();
+        await expect(modules).toHaveClass(/selected/);
+        await expect(page.locator(".module-outline")).toContainText("Chart");
+        await page.locator('.project-tree-row[data-path="markdown/001.md"]').first().click();
+        await page.getByRole("tab",{name:"预览",exact:true}).click();
         await publish("pdf");
-        const chapter = await openChild(page.getByRole("link", { name: "Go to chapter" }));
-        await expect(chapter.locator(".mdx-content")).toContainText("Read me");
-        await expect(chapter.locator(".document-title")).toContainText("chapter.mdx");
-        await chapter.close();
+        const windowCount = app.windows().length;
+        const chapterLink = page.getByRole("link", { name: "Go to chapter" });
+        const returnLink = page.getByRole("link", { name: "Return to 001" });
+        const fragmentSource = page.locator(".monaco-source[data-file='markdown/_preparation.mdx']");
+        const editor = fragmentSource.getByRole("textbox", { name: "源码编辑器", exact: true });
+        const dirty = page.getByText("有未保存的更改", { exact: true });
+        await chapterLink.click();
+        await expect(page.locator(".document-title")).toContainText("chapter.mdx");
+        await expect(page.locator(".mdx-content")).toContainText("Read me");
+        await page.locator(".mdx-inclusion").click();
+        await expect(fragmentSource).toBeVisible();
+        await expect(page.locator('.project-tree-row.selected[data-path="markdown/_preparation.mdx"]')).toBeInViewport();
+        await expect(fragmentSource.locator(".view-lines")).toContainText("Read me");
+        await editor.press("Control+End");
+        await page.keyboard.insertText("-draft");
+        await expect(dirty).toHaveCount(1);
+        await page.locator('.project-tree-row[data-path="markdown/chapter.mdx"]').first().click();
+        await page.getByRole("tab", { name: "预览", exact: true }).click();
+        await expect(page.locator(".mdx-content")).toContainText("Read me-draft");
+        await returnLink.click();
+        await expect(page.locator(".document-title")).toContainText("001.md");
+        await expect(page.locator('.reading-preview [data-fragment="h-返回位置"]')).toBeInViewport();
         await page.getByRole("tab", { name: "阅读", exact: true }).click();
-        await page.getByLabel("下一文稿", { exact: true }).click();
-        await expect(page.locator(".reader-manuscript .mdx-content")).toContainText("Read me", {
-          timeout: 10000,
-        });
-        await expect(page.locator(".document-reader .mdx-frontmatter")).toHaveCount(0);
-        await wheel(page.locator(".reader-manuscript .mdx-content"));
-        const first = await openChild(
-          page.locator(".reader-manuscript .mdx-content").getByRole("link", { name: "Return to 001" }),
-        );
-        await expect(first.locator(".document-title")).toContainText("001");
-        await first.close();
-        await expect(page.locator(".reader-manuscript .mdx-content")).toContainText("Read me");
+        await chapterLink.click();
+        const reader = page.locator(".document-reader");
+        await expect(reader.locator(".mdx-content")).toContainText("Read me", { timeout: 10000 });
+        await expect(reader.locator(".mdx-frontmatter")).toHaveCount(0);
+        await wheel(reader.locator(".mdx-content"));
+        await returnLink.click();
+        const anchor = reader.locator('[data-source-path="markdown/001.md"] [data-fragment="h-返回位置"]');
+        await expect(anchor).toBeInViewport();
+        await chapterLink.click();
+        await expect(reader.locator(".mdx-content")).toContainText("Read me");
         const frame = await run();
-        await expect(frame.locator("body")).toContainText("Read me");
-        await expect(page.locator(".document-reader .mdx-frontmatter")).toHaveCount(0);
-        const next = await openChild(frame.getByRole("link", { name: "Return to 001" }));
-        await expect(next.locator(".document-title")).toContainText("001");
-        await next.close();
-        await expect(frame.locator("body")).toContainText("Read me");
+        await expect(frame.locator("body")).toContainText("Read me-draft");
+        await expect(reader.locator(".mdx-frontmatter")).toHaveCount(0);
+        await frame.getByRole("link", { name: "Return to 001" }).press("Enter");
+        await expect(anchor).toBeInViewport();
+        await chapterLink.click();
+        await frame.locator("button.source").first().press("Enter");
+        await expect(fragmentSource).toBeVisible();
+        await expect(fragmentSource.locator(".view-lines")).toContainText("Read me-draft");
+        await expect(dirty).toHaveCount(1);
+        expect(readMdkTextFile(target, "markdown/_preparation.mdx").content).toBe("Read me");
+        await editor.press("Control+a");
+        await page.keyboard.insertText("Read me");
+        await expect(dirty).toHaveCount(0);
+        await expect(page.getByRole("tab", { name: "源码", exact: true })).toHaveAttribute("aria-selected", "true");
+        const denied = await page.evaluate(() =>
+          window.mardikor!.openDocumentWindow({ path: "markdown/chapter.mdx" }).then(() => false, () => true),
+        );
+        expect(denied).toBe(true);
+        expect(app.windows()).toHaveLength(windowCount);
+        expect(errors).toEqual([]);
       }
       console.log("MDK", mode, "passed");
       return;
@@ -1013,15 +1084,20 @@ for (const mode of ["00", "01", "02"]) {
   createMdkProject(archive, mode);
   if (mode === "00") {
     const result = addMdkEntry(archive, "chapter.mdx");
-    saveMdkEntry(archive, result.contents.entries[0].id, "# First\n\n[Go to chapter](./chapter.mdx)\n");
+    createTextFile(archive, "markdown/_preparation.mdx", "Read me");
+    createTextFile(archive,"mdx/components/Chart.tsx","export function Chart(){return <b>Chart</b>}");
+    createTextFile(archive,"mdx/lib/tool.ts","export const answer=42");
+    saveMdkEntry(
+      archive,
+      result.contents.entries[0].id,
+      "# First\n\n[Go to chapter](./chapter.mdx)\n\n" + "Example line\n\n".repeat(40) + "## 返回位置\n",
+    );
     saveMdkEntry(
       archive,
       result.contents.entries[1].id,
       "---\ntitle: Reader example\n---\n\n" +
-        content
-          .replace("import Preparation from './_preparation.mdx'", "")
-          .replace("<Preparation />", "Read me") +
-        "\n\n[Return to 001](./001.md)\n",
+        content +
+        "\n\n[Return to 001](./001.md#h-返回位置)\n",
     );
     const manifest = readMdkTextFile(archive, "mdk.toml").content;
     saveMdkTextFile(
@@ -1038,7 +1114,7 @@ for (const mode of ["00", "01", "02"]) {
     command("pack", packed, unpacked);
     expect(JSON.parse(command("validate", packed, "--json")).valid).toBeTruthy();
     expect(command("list", packed)).toContain("chapter.mdx");
-    expect(command("read", packed, result.contents.entries[1].id)).toContain("Read me");
+    expect(command("read", packed, result.contents.entries[1].id)).toContain("<Preparation />");
     expect(spawnSync(process.execPath, [cli, "clean", packed, "markdown/chapter.mdx"]).status).not.toBe(
       0,
     );

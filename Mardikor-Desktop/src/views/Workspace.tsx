@@ -1,3 +1,6 @@
+import {useMdxTrust} from "../components/MdxPermissions";
+import {useMdxSymbols} from "../services/mdx-symbols";
+import {mdxEnabled,isMdxFeature,assetPath} from "../../shared/workspace";
 import { appLocale, t } from "../../shared/i18n";
 import {
   forwardRef,
@@ -89,6 +92,7 @@ import {
   newEditorGroup,
   supportsReadingMode,
   textSnapshot,
+  type DocumentLink,
   type EditorGroupState,
   type EditorTab as Tab,
   type TextBuffer as Buffer,
@@ -207,10 +211,17 @@ export const Workspace = forwardRef<
     displayProject(entries ? { ...loaded, contents: { ...loaded.contents, entries } } : loaded);
   }
   const standalone = isStandaloneFile(project);
+  const mdxControl=useMdxTrust(file,mdxEnabled(project),project?.revision);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const publicationRef = useRef<PublicationHandle>(null);
   const [publicationDirty, setPublicationDirty] = useState(false);
   const [publicationBusy, setPublicationBusy] = useState(false);
+  const treeFiles=useMemo(()=>{
+    if(!project)return emptyFiles;
+    if(project.mode==="01"||project.mode==="02")
+      return project.files.filter(item=>item.path!=="mdx"&&!item.path.startsWith("mdx/"));
+    return project.files;
+  },[project]);
   const issueFiles = useMemo(() => new Set(project?.files.filter((entry) => entry.kind !== "directory").map((entry) => entry.path)), [project]);
   const deliveryButton = useRef<HTMLButtonElement>(null);
   const closeDelivery = () => {
@@ -377,7 +388,7 @@ export const Workspace = forwardRef<
   const locked = useRef(false);
   const navigating = useRef(false);
   const queuedNavigation = useRef(
-    new Map<string, { path: string; entryId?: string; fragment?: string; fromDirectory?: boolean }>(),
+    new Map<string, { path: string; entryId?: string; link?: DocumentLink; fromDirectory?: boolean }>(),
   );
   const pendingSave = useRef<Promise<boolean> | null>(null);
   const dirtyBuffers = Object.values(buffers).filter(
@@ -496,6 +507,13 @@ export const Workspace = forwardRef<
         : undefined,
     );
   }, [currentFind, outlinePath, outlineSource, headings]);
+  const moduleInfo=useMdxSymbols(project,file,activePath,buffers);
+  const related=[...new Set(moduleInfo?.uses.map(item=>item.name).filter(p=>p.endsWith(".mdx")))];
+  function openRelated(p:string){
+    const other=splitEditor();
+    void selectFile(p,other,undefined,{view:"preview"});
+  }
+  useEffect(()=>{if(mdxEnabled(project))setQuery("")},[activePath,activeId]);
   const groupPaths = groups.map((group) => group.path).join("\0");
   useEffect(() => {
     const open = new Set(groupPaths.split("\0"));
@@ -781,7 +799,7 @@ export const Workspace = forwardRef<
     if (item?.kind === "directory") return;
     const kind = editorFileKind(loaded, path);
     let current: Buffer | undefined = buffersRef.current[path];
-    if (kind === "markdown" || kind === "mdx" || kind === "text") {
+    if (kind && kind !== "media") {
       if (!current || (!reuse && current.content === current.saved)) {
         const { content, encoding, revision } = item || kind === "mdx"
           ? await desktop().invoke("readText", file, path)
@@ -835,7 +853,7 @@ export const Workspace = forwardRef<
       path,
       entryId,
       mdxSplit: kind==="mdx" && view==="write" && loaded.format==="mdx",
-      mdxFragment: kind==="mdx"?fragment:undefined,
+      linkFragment: fragment,
       keepVisual: undefined,
       tab:
         tab === "write" &&
@@ -860,11 +878,12 @@ export const Workspace = forwardRef<
     loaded: MdkProject,
     from?: string,
     to?: string,
+    moves?:Record<string,string>,
   ) {
-    const remap = (p: string) =>
+    const remap = (p: string) => moves?.[p] ?? (
       from && to && (p === from || p.startsWith(from + "/"))
         ? to + p.slice(from.length)
-        : p;
+        : p);
     if (from && to) {
       // oxlint-disable-next-line unicorn/no-useless-spread -- Snapshot entries before replacing keys in this Map.
       for (const [path, progress] of [...fileProgress.current]) {
@@ -1193,7 +1212,7 @@ export const Workspace = forwardRef<
         loaded = await desktop().invoke("saveSnapshot", file, snapshot);
       } catch (error) {
         const invalid = submitted.find(buffer => {
-          const issue = sourceIssue(buffer.path, buffer.content, project.projectId ? project.mode : undefined, project.features?.required.includes("mdk.mdx@1"));
+          const issue = sourceIssue(buffer.path, buffer.content, project.projectId ? project.mode : undefined, project.features?.required.some(isMdxFeature));
           return issue && String(error).includes(issue.message);
         });
         if (!invalid) throw error;
@@ -1416,10 +1435,10 @@ export const Workspace = forwardRef<
     let timer = setTimeout(attempt, 60);
     return () => clearTimeout(timer);
   }, [draftReady, directoryDraft, liveDirectorySync, operation, publicationBusy, diskChange, project?.revision]);
-  async function openFile(path: string, groupId: string, entryId?: string, fragment?: string, fromDirectory?: boolean) {
+  async function openFile(path: string, groupId: string, entryId?: string, link?: DocumentLink, fromDirectory?: boolean) {
     if (!project) return;
     const group = groupsRef.current.find(({ id }) => id === groupId);
-    if (group?.path === path && group.tab !== "settings") {
+    if (!link && group?.path === path && group.tab !== "settings") {
       if (entryId && entryId !== group.entryId)
         patchGroup(groupId, { entryId });
       if (group.tab === "reader")
@@ -1444,10 +1463,14 @@ export const Workspace = forwardRef<
     }
     const loaded = projectRef.current ?? project;
     const previous = group?.tab;
-    const view = previous && previous !== "settings" && (fromDirectory || previous === "reader")
+    const view = link?.view ?? (previous && previous !== "settings" && (fromDirectory || previous === "reader")
       ? previous
-      : "preview";
-    await loadFile(path, loaded, view, groupId, entryId, true, fragment);
+      : "preview");
+    if (link) entryId = loaded.contents.entries.find(entry => entry.path === path)?.id;
+    await loadFile(path, loaded, view, groupId, entryId, true, link?.view === "preview" ? link.fragment : undefined);
+    if (link?.view === "source") {
+      patchGroup(groupId, { mdxSplit: link.split, diagnostic: link.location && { ...link.location } });
+    }
   }
   const navigateIssue = useRef<(issue: ValidationIssue) => Promise<void>>(async () => {});
   navigateIssue.current = async issue => {
@@ -1482,19 +1505,19 @@ export const Workspace = forwardRef<
     path: string,
     groupId = activeId,
     entryId?: string,
-    fragment?: string,
+    link?: DocumentLink,
     fromDirectory?: boolean,
   ) {
     if (publicationBusy || (locked.current && !pendingSave.current)) return;
     setDeliveryOpen(false);
-    queuedNavigation.current.set(groupId, { path, entryId, fragment, fromDirectory });
+    queuedNavigation.current.set(groupId, { path, entryId, link, fromDirectory });
     if (navigating.current) return;
     navigating.current = true;
     try {
       for (const [id, target] of queuedNavigation.current) {
         queuedNavigation.current.delete(id);
         if (!groupsRef.current.some((group) => group.id === id)) continue;
-        await openFile(target.path, id, target.entryId, target.fragment, target.fromDirectory);
+        await openFile(target.path, id, target.entryId, target.link, target.fromDirectory);
       }
     } catch (error) {
       queuedNavigation.current.clear();
@@ -1606,7 +1629,7 @@ export const Workspace = forwardRef<
     setQuery("");
     const first = result.entries[0];
     const indexed = result.project.contents.entries.some((item) => item.id === first.id);
-    if (!indexed) setTreeView("files");
+    if (!indexed) setTreeView(mdxEnabled(result.project)?"outline":"files");
     await loadFile(
       first.path,
       result.project,
@@ -1637,7 +1660,7 @@ export const Workspace = forwardRef<
     const legacy =
       (mdx || name.endsWith(".mdx")) &&
       current.mode === "00" &&
-      !current.features?.required.includes("mdk.mdx@1")
+      !current.features?.required.some(isMdxFeature)
         ? current.files.filter(
             (item) =>
               item.kind !== "directory" &&
@@ -1737,6 +1760,28 @@ export const Workspace = forwardRef<
     entry?: MdkEntry,
   ) {
     if (!project) return;
+    if(action.startsWith("mdx-")){
+      if(!await flush())return;
+      const revision=projectRef.current!.revision;
+      if(action==="mdx-import")return importResource(path,"files");
+      if(action==="mdx-upgrade"){
+        const {moves}=await desktop().invoke("mdxChanges",file,revision,"plan","","");
+        if(!await ask({title:"升级为 mdk.mdx@2",description:Object.entries(moves).map(([a,b])=>a+" → "+b).join("\n")+"\n同步更新导入，在工程旁保留 .mdx-v1.bak 原件。",confirm:"迁移并备份"}))return;
+        const result=await desktop().invoke("mdxChanges",file,revision,"backup","","");
+        setProject(result.project);
+        await refreshBuffers(result.project,undefined,undefined,result.moves);
+        return;
+      }
+      const move=action==="mdx-move",folder=action==="mdx-folder";
+      const input=await ask({title:move?"重命名或移动模块":"新建 MDX 文件或目录",input:true,initial:move?path:folder?"folder":action==="mdx-fragment"?"Part.mdx":action==="mdx-style"?"theme.css":action==="mdx-script"?"utils.ts":"Component.tsx",confirm:move?"更新引用并移动":"创建"});
+      if(!input)return;
+      const target=move?input:folder?path+"/"+input:action==="mdx-fragment"?"markdown/parts/"+input:assetPath(input,path);
+      const result=await desktop().invoke("mdxChanges",file,revision,move?"move":folder?"folder":"create",path,target);
+      setProject(result.project);
+      await refreshBuffers(result.project,path,move?target:undefined);
+      if(!move&&!folder)await loadFile(target,result.project,"source");
+      return;
+    }
     if (action === "split-by-heading" && entry) return splitEntry(entry);
     if (action === "group") {
       if (!(await flush())) return;
@@ -1896,7 +1941,7 @@ export const Workspace = forwardRef<
     const info = inspectManifest(raw);
     raw.features = {
       ...(raw.features as object),
-      required: info.required.filter((token) => token !== "mdk.mdx@1"),
+      required: info.required.filter((token) => !isMdxFeature(token)),
     };
     const updated = await desktop().invoke("saveSnapshot", file, {
       revision: projectRef.current!.revision,
@@ -2101,6 +2146,7 @@ export const Workspace = forwardRef<
             path={buffer.path}
             content={buffer.content}
             mode={project.projectId ? project.mode : undefined}
+            mdx={mdxEnabled(project)}
             onOpen={openIssue}
           />
         ))}
@@ -2126,7 +2172,7 @@ export const Workspace = forwardRef<
             <Select
               aria-label={t("工程模式")}
               value={project?.mode ?? "00"}
-              disabled={busy || standalone || project?.readonly || project?.features?.required.includes("mdk.mdx@1")}
+              disabled={busy || standalone || project?.readonly || project?.features?.required.some(isMdxFeature)}
               onValueChange={(value) => void execute(() => setMode(value))}
             >
               <option value="00">
@@ -2135,7 +2181,7 @@ export const Workspace = forwardRef<
               <option value="01">{t("01 书籍")}</option>
               <option value="02">{t("02 漫画")}</option>
             </Select>
-            {project?.features?.required.includes("mdk.mdx@1") && !project.files.some(item=>item.path.startsWith("markdown/")&&item.path.endsWith(".mdx")) && <button className="button small" disabled={busy||project.readonly} onClick={()=>void execute(disableMdx)} title={t("关闭 MDX 正文支持")} aria-label={t("关闭 MDX 正文支持")}>MDX ×</button>}
+            {project?.features?.required.some(isMdxFeature) && !project.files.some(item=>item.path.startsWith("markdown/")&&item.path.endsWith(".mdx")) && <button className="button small" disabled={busy||project.readonly} onClick={()=>void execute(disableMdx)} title={t("关闭 MDX 正文支持")} aria-label={t("关闭 MDX 正文支持")}>MDX ×</button>}
             {project?.format==="mdx" && <button type="button" className="icon-button" aria-label={t("指定文档根目录")} title={t("指定文档根目录")} disabled={busy} onClick={()=>void execute(selectMdxRoot)}><FolderPlus size={15}/></button>}
           </div>
         </div>
@@ -2280,10 +2326,10 @@ export const Workspace = forwardRef<
                 )}
               </div>
             </div>
-            <ProjectTree mdxEnabled={project?.mode==="00" && project.features?.required.includes("mdk.mdx@1")}
+            <ProjectTree mdxEnabled={mdxEnabled(project)} legacy={project?.features?.required.includes("mdk.mdx@1")} standaloneMdx={project?.format==="mdx"} onLocate={()=>{setTreeView("files");setQuery("")}}
               view={treeView}
               entries={project?.contents.entries ?? emptyEntries}
-              files={project?.files ?? emptyFiles}
+              files={treeFiles}
               selected={tab === "reader" ? outlinePath : activePath}
               selectedEntryId={
                 tab === "reader" && outlinePath !== activePath
@@ -2311,7 +2357,80 @@ export const Workspace = forwardRef<
             onChange={setSidebarRatio}
             container={sidebarSections}
           />
-          <HeadingOutline
+          {moduleInfo ? (
+            <section className="heading-outline module-outline" aria-label={t("模块符号与引用")}>
+              <div className="module-outline-header">
+                <strong>{t("模块符号与引用")}</strong>
+                <small>{moduleInfo.symbols.length + moduleInfo.uses.length}</small>
+              </div>
+              <div className="module-outline-body">
+                <div className="module-outline-group">
+                  <div className="module-outline-title">
+                    <span>{t("导出符号")}</span>
+                    <small>{moduleInfo.symbols.length}</small>
+                  </div>
+                  {moduleInfo.symbols.length ? (
+                    moduleInfo.symbols.map(({ name, location }, i) => (
+                      <button
+                        type="button"
+                        key={i}
+                        className="module-outline-row"
+                        onClick={() => patchGroup(activeId, { diagnostic: { ...location } })}
+                      >
+                        <span className="module-outline-name">{name}</span>
+                        <small className="module-outline-line">L{location.line}</small>
+                      </button>
+                    ))
+                  ) : (
+                    <p className="module-outline-empty">{t("暂无导出符号")}</p>
+                  )}
+                </div>
+                <div className="module-outline-group">
+                  <div className="module-outline-title">
+                    <span>{t("被引用位置")}</span>
+                    <small>{moduleInfo.uses.length}</small>
+                  </div>
+                  {moduleInfo.uses.length ? (
+                    moduleInfo.uses.map(({ name, location }, i) => (
+                      <div key={i} className="module-outline-ref">
+                        <button
+                          type="button"
+                          className="module-outline-row"
+                          title={`${name}:${location.line}`}
+                          onClick={() =>
+                            void selectFile(name, activeId, undefined, {
+                              view: "source",
+                              location,
+                              split: false,
+                            })
+                          }
+                        >
+                          <span className="module-outline-name">
+                            {name.replace(/^markdown\//, "")}
+                          </span>
+                          <small className="module-outline-line">:{location.line}</small>
+                        </button>
+                        {name.endsWith(".mdx") && (
+                          <button
+                            type="button"
+                            className="module-outline-preview"
+                            onClick={() => openRelated(name)}
+                          >
+                            {t("旁侧预览")}
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  ) : (
+                    <p className="module-outline-empty">{t("暂未被文稿引用")}</p>
+                  )}
+                </div>
+                {moduleInfo.incomplete && (
+                  <small className="module-outline-note">{t("部分文件未能解析")}</small>
+                )}
+              </div>
+            </section>
+          ) : <HeadingOutline
             headings={headings}
             v2={v2}
             findMatches={findOutline?.matching}
@@ -2331,7 +2450,7 @@ export const Workspace = forwardRef<
                 notify(String(error), true),
               );
             }}
-          />
+          />}
         </div>
         {directoryDirty && (
           <button
@@ -2530,7 +2649,7 @@ export const Workspace = forwardRef<
             revision={project.revision}
             getRevision={() => projectRef.current?.revision}
             protectedSource={project.protected}
-            getDraft={project.format==="mdx" || project.features?.required.includes("mdk.mdx@1")?()=>makeSnapshot():undefined}
+            getDraft={project.format==="mdx" || project.features?.required.some(isMdxFeature)?()=>makeSnapshot():undefined}
             flush={() => saveWorkspace()}
             notify={notify}
             ask={ask}
@@ -2582,7 +2701,6 @@ export const Workspace = forwardRef<
                   buffers={buffers}
                   project={project}
                   file={file}
-                  initialFragment={index === 0 && (!initialTarget || group.path === initialTarget.path) ? initialFragment : undefined}
                   settings={settings}
                   projectFont={projectFont}
                   packProjectFont={packProjectFont}
@@ -2607,7 +2725,11 @@ export const Workspace = forwardRef<
                   label={index === 0 ? t("左栏") : t("右栏")}
                   busy={busy}
                   editingBlocked={operation === "work" || publicationBusy}
+                  mdxControl={mdxControl}
                   sandboxSettings={preferences.mdxSandbox}
+                  onSaveSandboxSettings={async (mdxSandbox) => {
+                    await desktop().preferences({ ...preferences, mdxSandbox });
+                  }}
                   onZoomWheel={delta => {
                     if (activeGroup.id !== group.id) setActiveId(group.id);
                     patchGroup(group.id, g => ({zoom: Math.max(60, Math.min(160, g.zoom - Math.sign(delta) * 10))}));
@@ -2618,12 +2740,13 @@ export const Workspace = forwardRef<
                   notify={notify}
                   execute={execute}
                   saveDocument={saveDocument}
-                  openFile={(path, fragment) => {
+                  related={activeGroup.id===group.id?related:[]} openRelated={openRelated}
+                  openFile={(path, link) => {
                     if (!standalone && editorFileKind(project, path) === "text") {
                       setQuery("");
                       setTreeView("files");
                     }
-                    return selectFile(path, group.id, undefined, fragment);
+                    return selectFile(path, group.id, undefined, link);
                   }}
                   onFindState={(results, hit) => {
                     setFindStates((previous) => {

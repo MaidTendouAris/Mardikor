@@ -1,3 +1,10 @@
+import {createWebSession,clearMdxStorage,printProjection} from "./mdx-session";
+import {LocalTools} from "./mdx-toolchain";
+import {checkWorkspace,inspectWorkspace} from "./mdx-workspace";
+import type {WebRequest,ToolRequest} from "../shared/mdx-web";
+import {webSources} from "./mdx-source";
+import {identity,type Identity} from "./mdx-trust";
+import type {TrustRequest} from "../shared/mdx-trust";
 import {
   app,
   BrowserWindow,
@@ -71,6 +78,12 @@ interface DocumentWindow extends WarmWindow {
   present: () => void;
   recoveryOwner: string;
   dirty: boolean;
+  mdxIdentity?:Identity;
+  mdxDispose?:()=>Promise<void>|undefined;
+  mdxTools?:LocalTools;
+  mdxWeb?:ReturnType<typeof createWebSession>;
+  mdxTicket?:string;
+  mdxEntry?:string;
   activeProject: string;
   mdxRoot?:markdownFile.MdxRoot;
   documentPosition?: DocumentPosition;
@@ -611,9 +624,11 @@ function createHandlers(context: DocumentWindow): MdkCommands {
         return null;
       const grant = markdownFile.grantMdxRoot(file, result.filePaths[0]);
       const project = markdownFile.withMdxRoot(grant, () => markdownFile.openMarkdownFile(file));
+      mdxReset(context,true);
       context.mdxRoot = grant;
       return project;
     },
+    mdxChanges:mdk.mdxChanges,
     convertMdx: mdk.convertMdx,
     readMdxModule: (file,name) => {
       if(context.activeProject!==path.resolve(file))throw new Error(t("文件链接无效。"));
@@ -647,6 +662,7 @@ function createHandlers(context: DocumentWindow): MdkCommands {
 const devUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
 const rendererFile = path.join(__dirname, "../dist/index.html");
 protocol.registerSchemesAsPrivileged([
+  {scheme:"mdx-web",privileges:{secure:true,standard:true,corsEnabled:true,supportFetchAPI:true,stream:true}},
   {scheme:"mdx-view",privileges:{standard:true,secure:true}},
   {
     scheme: "mardikor-export",
@@ -745,6 +761,7 @@ function watchActiveProject(context: DocumentWindow, source: string) {
     closeProjectViewers(context);
     context.stopWatching?.();
     context.stopMdxWatching?.();
+    if(context.activeProject)mdxReset(context,true);
     context.activeProject = source;
     let reportedRevision: string | null | undefined;
     context.stopWatching = watchProjectFile(source, (revision) => {
@@ -753,6 +770,10 @@ function watchActiveProject(context: DocumentWindow, source: string) {
       const changed = context.revisions.get(source) !== revision;
       if (reportedRevision === (changed ? revision : undefined)) return;
       reportedRevision = changed ? revision : undefined;
+      if(changed&&context.mdxIdentity){
+        try{state.mdxTrust.status(context.recoveryOwner,inspectMdx(context,false))}catch{state.mdxTrust.revoke(context.mdxIdentity.key)}
+        mdxReset(context);
+      }
       context.window.webContents.send("app:project-changed", source, revision);
     });
   }
@@ -862,6 +883,7 @@ const counts: Record<keyof MdkCommands, [number, number]> = {
   insertResources: [3, 3],
   selectMdxRoot:[1,1],
   convertMdx: [2,3],
+  mdxChanges:[5,5],
   readMdxModule:[2,2],
   listMdxFragments:[2,2],
   readText: [2, 2],
@@ -913,7 +935,139 @@ function registerInsertionSources(
     ),
   };
 }
+function mdxReset(context:DocumentWindow,release=false){
+  const cleanup=context.mdxDispose?.();
+  context.mdxDispose=undefined;
+  context.mdxTools?.dispose();
+  context.mdxTools=undefined;
+  if(release){
+    state.mdxTrust.release(context.recoveryOwner);
+    context.mdxIdentity=undefined;
+  }
+  if(!context.window.isDestroyed())context.window.webContents.send("app:mdx-reset");
+  return cleanup;
+}
+function inspectMdx(context:DocumentWindow,checkRevision=true){
+  const file=context.activeProject;
+  if(!file)throw Error("没有打开的 MDX 工程");
+  const revision=checkRevision?context.revisions.get(file):undefined;
+  if(isMdxFile(file)){
+    const current=identity(context.mdxRoot?.directory??path.dirname(file));
+    const project=markdownFile.withMdxRoot(context.mdxRoot,()=>markdownFile.openMarkdownFile(file));
+    if(revision&&project.revision!==revision)throw new mdk.MdkRevisionError();
+    current.modules=project.files.filter(f=>f.is_text).map(f=>f.path);
+    try {
+      const {dependencies,info}=inspectWorkspace(current.root);
+      current.packages=[...info.plugins,...dependencies];
+    } catch {current.packages=["无法读取本地工具链配置"]}
+    return current;
+  }
+  return withAccess(windowAccess(context,file),()=>mdk.mdxArchive(file,revision).current);
+}
 function registerIpc() {
+  function localTools(context:DocumentWindow,grant:import("../shared/mdx-trust").TrustStatus){
+    checkWorkspace(grant);
+    if(context.mdxIdentity?.key!==grant.key||!isMdxFile(context.activeProject))throw Error("工作区已改变");
+    if(context.mdxTools&&context.mdxTools.grant.key!==grant.key)throw Error("请重新授权工作区");
+    return context.mdxTools??=new LocalTools(context.window,grant,app.getPath("userData"));
+  }
+  ipcMain.handle("app:mdx-tools",async(event,request:ToolRequest)=>{
+    const context=verifySender(event);
+    if(request.action==="stop"&&context.mdxTools){
+      context.mdxTools.stop();
+      return context.mdxTools.status();
+    }
+    if(request.action==="monitor"&&context.mdxTools)return context.mdxTools.status();
+    const grant=state.mdxTrust.status(context.recoveryOwner,inspectMdx(context));
+    const tools=localTools(context,grant);
+    if(request.action==="start")await tools.start(request.script,request.port,request.manifest);
+    return tools.status(request.action==="info");
+  });
+  ipcMain.handle("app:mdx-web",async(event,request:WebRequest)=>{
+    const context=verifySender(event);
+    const file=context.activeProject;
+    const owner=context.recoveryOwner;
+    if(request.action==="stop"){
+      if(!request.ticket||context.mdxTicket===request.ticket){
+        context.mdxTools?.cancelBuild();
+        await context.mdxDispose?.();
+      }
+      return {};
+    }
+    if(request.action==="metrics")return context.mdxWeb?.metrics()??{};
+    if(request.action==="focus"){context.mdxWeb?.focus();return {};}
+    if(request.action==="bounds"){context.mdxWeb?.setBounds(request.bounds);return {};}
+    if(request.action==="mode"){context.mdxWeb?.setMode(request.mode,request.bounds);return context.mdxWeb?.metrics()??{};}
+    const grant=state.mdxTrust.status(owner,inspectMdx(context));
+    if(request.action==="clear"){
+      await context.mdxDispose?.();
+      await clearMdxStorage(grant.key);
+      return {};
+    }
+    if(request.action==="print"){
+      const target=path.resolve(request.output);
+      const approval=context.publicationOutputs.get(target);
+      context.publicationOutputs.delete(target);
+      if(!approval||approval.expires<Date.now()||!/\.pdf$/i.test(target)||grant.level<2||!grant.modules.includes(request.entry))throw Error("请先授权并选择 PDF 文件");
+      let timer:NodeJS.Timeout|undefined;
+      try{
+        const print=grant.level===2?printProjection(context.window,request.entry):context.mdxEntry===request.entry?context.mdxWeb?.print():undefined;
+        if(!print)throw Error("请先启动当前文稿");
+        const bytes=await Promise.race([print,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error("等待预览就绪超时")),grant.timeout*1000)})]);
+        if(context.activeProject!==file||state.mdxTrust.status(owner,inspectMdx(context)).level!==grant.level)throw Error("工程授权已改变");
+        const {checkSnapshotPdf}=await import("./publication");
+        checkSnapshotPdf(bytes);
+        mdk.publishVerifiedFile(target,bytes,()=>true,{overwrite:approval.revision!==null,expectedRevision:approval.revision??undefined});
+      }finally{clearTimeout(timer)}
+      return {message:"已保存当前文稿运行态 PDF"};
+    }
+    if(request.action!=="preview"||grant.level<3||!grant.modules.includes(request.entry))throw Error("需要 L3 授权");
+    const onFailure=(reason:string)=>{
+      if(context.activeProject!==file)return;
+      state.mdxTrust.revoke(grant.key);
+      for(const w of windows.values())if(w===context||w.mdxIdentity?.key===grant.key)mdxReset(w);
+      if(!context.window.isDestroyed()&&reason!=="已关闭 Web 预览")void dialog.showMessageBox(context.window,{type:"warning",message:"已回退至 L1",detail:reason});
+    };
+    try{
+      context.mdxTicket=request.ticket;
+      const input=markdownFile.withMdxRoot(context.mdxRoot,()=>withAccess(windowAccess(context,file),()=>webSources(file,context.revisions.get(file)!,request.entry,request.buffers,grant)));
+      const web=context.mdxWeb??=createWebSession(context.window,grant,onFailure);
+      context.mdxTicket=request.ticket;context.mdxEntry=request.entry;
+      context.mdxDispose=()=>{
+        context.mdxDispose=undefined;context.mdxWeb=undefined;context.mdxTicket=undefined;context.mdxEntry=undefined;
+        return web.shutdown();
+      };
+      const local=grant.level===4?localTools(context,grant):undefined;
+      await web.preview(input,local?()=>local.compile(input,request.manifest??""):undefined,{mode:request.mode,bounds:request.bounds});
+      return web.metrics();
+    }catch(e){
+      if(context.mdxTicket===request.ticket||context.mdxWeb&&!context.mdxTicket)onFailure(String(e));
+      throw e;
+    }
+  });
+  ipcMain.handle("app:mdx-trust",(event,request:TrustRequest)=>{
+    const context=verifySender(event);
+    const trust=state.mdxTrust;
+    if(request.action==="list")return {records:trust.list()};
+    if(request.action==="revoke"){
+      trust.revoke(request.key);
+      for(const w of windows.values())if(w.mdxIdentity?.key===request.key)mdxReset(w);
+      return {records:trust.list()};
+    }
+    if(!context.activeProject&&request.action==="status")return {};
+    const current=inspectMdx(context,request.action==="grant");
+    const owner=context.recoveryOwner;
+    context.mdxIdentity=current;
+    if(request.action==="grant"){
+      if(current.key!==request.key||current.digest!==request.digest)throw new mdk.MdkRevisionError();
+      const status=trust.grant(owner,current,request.grant,request.remember);
+      for(const w of windows.values())if(w.mdxIdentity?.key===current.key)mdxReset(w);
+      return {status};
+    }
+    const status=trust.status(owner,current);
+    if(!current.directory&&context.revisions.get(context.activeProject)!==mdk.fileRevision(context.activeProject))status.level=1;
+    return {status};
+  });
   ipcMain.handle("app:cancel-archive", (event) => {
     const context = verifySender(event);
     if (context.archiveJob && !context.archiveBackgroundSave)
@@ -1027,11 +1181,13 @@ function registerIpc() {
     const context = verifySender(event);
     if (envelopeWork?.owner === context) envelopeWork.cancel();
   });
-  ipcMain.handle("app:lock-envelope", (event, file) => {
+  ipcMain.handle("app:lock-envelope", async(event, file) => {
     const context = verifySender(event);
     if (typeof file !== "string" || context.activeProject !== path.resolve(file) ||
       !context.access || context.dirty)
       throw new Error(t("请先保存未完成的更改，再锁定工程。"));
+    const cleanup=mdxReset(context,true);
+    context.mdxRoot=undefined;
     context.access.key.fill(0);
     context.access = undefined;
     closeProjectViewers(context);
@@ -1042,6 +1198,7 @@ function registerIpc() {
     context.activeProject = "";
     context.revisions.delete(path.resolve(file));
     context.window.setTitle("Mardikor");
+    await cleanup;
   });
   ipcMain.handle("app:envelope", async (event, file, action: EnvelopeAction) => {
     const context = verifySender(event);
@@ -1097,6 +1254,7 @@ function registerIpc() {
           recoveryWarning = t("旧恢复草稿清理失败：{0}", String(error));
         }
         context.access?.key.fill(0);
+        mdxReset(context,true);
         context.access = value.access && { ...value.access, file };
         adopted = true;
         context.revisions.set(file, updated);
@@ -1140,25 +1298,21 @@ function registerIpc() {
   ipcMain.handle("app:open-document-window", (event, target: DocumentTarget) => {
     const context = verifySender(event);
     const file = context.activeProject;
-    if (!file || typeof target?.path !== "string" || target.path.length > 4096)
+    // Links inside an MDK resolve in its existing workspace, never against the host directory.
+    if (!isMarkdownFile(file)) throw new Error(t("此窗口不能打开本地文件链接。"));
+    if (typeof target?.path !== "string" || target.path.length > 4096)
       throw new Error(t("文件链接无效。"));
     const { path: name, line, column, fragment } = target;
     validatePath(name);
     if ((fragment !== undefined && (typeof fragment !== "string" || containsControl(fragment) || fragment.length > 8192)) ||
         [line,column].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 1 || n > 67108864)))
       throw new Error(t("文件链接无效。"));
-    if (isMarkdownFile(file)) {
-      if (!isMarkdownFile(name) || name.startsWith("state/")) throw new Error(t("文件链接无效。"));
-      const resolved = markdownFile.withMdxRoot(context.mdxRoot, () => markdownFile.resolveLocalMarkdownPath(file,name));
-      const stat = fs.lstatSync(resolved);
-      if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(resolved) !== resolved)
-        throw new Error(t("文件链接无效。"));
-      createWindow(resolved,fragment,false,{path:path.basename(resolved),line,column});
-    } else if (isMdkFile(file)) {
-      withAccess(windowAccess(context,file), () => mdk.validateDocumentTarget(file,name));
-      // A separate workspace goes through the normal open/unlock flow. No key or draft is transferred.
-      createWindow(file,fragment,false,{path:name,line,column});
-    } else throw new Error(t("文件链接无效。"));
+    if (!isMarkdownFile(name) || name.startsWith("state/")) throw new Error(t("文件链接无效。"));
+    const resolved = markdownFile.withMdxRoot(context.mdxRoot, () => markdownFile.resolveLocalMarkdownPath(file,name));
+    const stat = fs.lstatSync(resolved);
+    if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync.native(resolved) !== resolved)
+      throw new Error(t("文件链接无效。"));
+    createWindow(resolved,fragment,false,{path:path.basename(resolved),line,column});
   });
   ipcMain.handle("app:open-markdown-link", async (event, href) => {
     const context = verifySender(event);
@@ -1453,6 +1607,7 @@ function registerIpc() {
         assertApproved(context, args[1]);
       const source = path.resolve(args[0]);
       const mutating = [
+        "mdxChanges",
         "configurePublication",
         "packFont",
         "saveMdkPublication",
@@ -1523,6 +1678,8 @@ function registerIpc() {
           : handlers[command];
       if (!handler)
         throw new Error(t("此功能仅适用于 MDK 工程，单 Markdown 模式不可用。"));
+      const prior=mutating && context.activeProject===source && context.mdxIdentity && isMdkFile(source)
+        ? context.mdxIdentity:undefined;
       const opening = command === "open" || command === "create";
       const access = opening && context.pendingAccess?.file === source
         ? context.pendingAccess
@@ -1543,6 +1700,9 @@ function registerIpc() {
         throw error;
       }
       if (opening) {
+        if(context.activeProject===source&&context.mdxIdentity){
+          try{state.mdxTrust.status(context.recoveryOwner,inspectMdx(context,false))}catch{mdxReset(context,true)}
+        }
         if(context.activeProject!==source)context.mdxRoot=undefined;
         if (context.access !== access) context.access?.key.fill(0);
         if (context.pendingAccess !== access) context.pendingAccess?.key.fill(0);
@@ -1574,6 +1734,13 @@ function registerIpc() {
               ?.revision ??
             mdk.fileRevision(source),
         );
+      if(prior&&result&&context.activeProject===source&&prior===context.mdxIdentity){
+        try{
+          const next=inspectMdx(context);
+          state.mdxTrust.refresh(context.recoveryOwner,prior,next);
+          context.mdxIdentity=next;
+        }catch{mdxReset(context,true)}
+      }
       return result;
     },
   );
@@ -1898,7 +2065,7 @@ function createWindow(file?: string, fragment?: string, prewarming = false, targ
       webSecurity: true,
       // Tests can render animations without displaying their windows.
       offscreen: process.env.MARDIKOR_HEADLESS === "offscreen",
-      backgroundThrottling: process.env.MARDIKOR_HEADLESS !== "offscreen",
+      backgroundThrottling: !process.env.MARDIKOR_HEADLESS,
     },
   });
   const context: DocumentWindow = {
@@ -1999,6 +2166,7 @@ function createWindow(file?: string, fragment?: string, prewarming = false, targ
     }
   });
   window.on("closed", () => {
+    mdxReset(context,true);
     windows.delete(id);
     session.protocol.unhandle("mdx-view");
     session.protocol.unhandle(mediaScheme);

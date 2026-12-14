@@ -18,7 +18,13 @@ exports.default = async (context) => {
     "LICENSE",
     "assets/icon.png",
     "dist-electron/main.cjs",
+    "dist-electron/mdx-build-worker.cjs",
+    "dist-electron/mdx-local-worker.cjs",
     "dist-electron/mdx-frame.js",
+    "dist-electron/web-react.js",
+    "dist-electron/web-theme.css",
+    "dist-electron/web-math.css",
+    "dist-electron/web-highlight.css",
     "dist-electron/preload.cjs",
     "dist-electron/media-preload.cjs",
     "dist-electron/archive-worker.cjs",
@@ -55,7 +61,26 @@ exports.default = async (context) => {
         `文件图标遗漏或过期：${file}`,
       );
   }
+  const esbuildRoot = path.join(
+    resources,
+    "app.asar.unpacked",
+    "node_modules",
+    "@esbuild",
+  );
+  assert.ok(
+    fs.existsSync(esbuildRoot),
+    "缺少解包后的 @esbuild 原生二进制目录（L3/L4 必需）",
+  );
+  const esbuildPkgs = fs.readdirSync(esbuildRoot);
+  const expectedBinary =
+    context.electronPlatformName === "win32" ? "esbuild.exe" : "bin/esbuild";
+  assert.ok(
+    esbuildPkgs.some((pkg) =>
+      fs.existsSync(path.join(esbuildRoot, pkg, expectedBinary)),
+    ),
+    `未在 app.asar.unpacked 找到可执行的 esbuild 二进制：${esbuildRoot}`,
+  );
   console.log(
-    "Verified packaged renderer, main/preload, publication assets and file icons.",
+    "Verified packaged renderer, main/preload, MDX web workers, unpacked esbuild, publication assets and file icons.",
   );
 };

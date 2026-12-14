@@ -39,6 +39,9 @@ const usage = `用法：mardikor <命令> <工程.mdk> [参数] [选项]
   convert <输出工程.mdk> <源文件.md>
   clean <工程> <包内 .md 文稿路径> [--review suggested|original]
   references <工程> <包内文稿路径>
+  mdx-plan <工程>
+  mdx-upgrade <工程> --if-revision <修订号>
+  mdx-move <工程> <源路径> <目标路径> --if-revision <修订号>
   rename-resource <工程> <包内资源路径> <新名称> --if-revision <修订号>
   pack <输出工程> <解包目录>
   unpack <工程> <输出目录>
@@ -97,6 +100,7 @@ const commands: Record<
   convert: { args: 1 },
   clean: { args: 1, options: ["review", "allow-plaintext"] },
   references: { args: 1 },
+  "mdx-plan": {args:0}, "mdx-upgrade":{args:0,revision:true}, "mdx-move":{args:2,revision:true},
   "rename-resource": { args: 2, revision: true },
   pack: { args: 1 },
   unpack: { args: 1, options: ["allow-plaintext"] },
@@ -642,6 +646,13 @@ async function run(args: string[]) {
         case "references":
           output(mdk.readMdkMarkdownReferences(file, first));
           break;
+        case "mdx-plan":
+        case "mdx-upgrade":
+        case "mdx-move": {
+          const change=mdk.mdxChanges(file,revision||mdk.fileRevision(file),command==="mdx-plan"?"plan":command==="mdx-upgrade"?"backup":"move",first,second);
+          output({moves:change.moves,...projectView(change.project)});
+          break;
+        }
         case "rename-resource":
           output(projectView(mdk.renameMdkResource(file, first, second, revision)));
           break;

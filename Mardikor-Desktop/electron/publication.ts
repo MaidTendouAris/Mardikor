@@ -741,7 +741,7 @@ export function preparePublication(
     let markdown = original;
     try {
       if (isMdxFile(unit.path)) {
-        const result = expandMdx(unit.path, readMdx, !standalone);
+        const result = expandMdx(unit.path,readMdx,!standalone,undefined,p=>project.files.some(f=>f.path===p));
         expandedBytes += result.bytes;
         if (result.issues.length) {
           issues.push(...result.issues);
@@ -1385,4 +1385,8 @@ async function publicationRevision(file: string, missing = false) {
       return null;
     throw error;
   }
+}
+
+export function checkSnapshotPdf(bytes:Buffer){
+  if(bytes.length<512||bytes.toString("ascii",0,5)!=="%PDF-"||!bytes.subarray(-1024).includes("%%EOF"))throw Error("Chromium 未生成完整 PDF");
 }

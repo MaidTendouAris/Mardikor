@@ -134,7 +134,7 @@ function attrs(node: Ast, strings: string[], flags: string[]) {
   return out;
 }
 
-export function parseMdx(path: string, source: string, packaged = false) {
+export function parseMdx(path: string, source: string, packaged = false, exists?:(name:string)=>boolean) {
   const input = source.replace(/^\uFEFF/, "");
   const lines = input.split(/\r\n?|\n/);
   const issues: ValidationIssue[] = [];
@@ -208,7 +208,7 @@ export function parseMdx(path: string, source: string, packaged = false) {
         let target: string | undefined;
         if (url !== undefined && !mdxBuiltins.has(url)) {
           try {
-            target = modulePath(path, url, packaged);
+            target = modulePath(path, url, packaged, exists, true);
           } catch (error) {
             problem(at, (error as Error).message);
             continue;
@@ -318,10 +318,10 @@ export function mdxHeadings(path: string, source: string) {
 }
 
 type Parsed = ReturnType<typeof parseMdx>;
-export function mdxTarget(file: string, url: string, packaged: boolean) {
+export function mdxTarget(file: string, url: string, packaged: boolean, exists?:(name:string)=>boolean) {
   if (url.split("/").some((part) => /^(?:%2e|\.)(?:%2e|\.)?$/i.test(part) && part.includes("%")))
     throw new Error(t("文稿引用超出允许范围或无效：{0}", url));
-  const result = resolveReference(file, url);
+  const result = {kind:"local",path:modulePath(file,url,packaged,exists),suffix:""};
   if (
     result.kind !== "local" ||
     result.suffix ||
@@ -379,6 +379,7 @@ export function expandMdx(
   read: (path: string) => string | undefined,
   packaged = true,
   cached = new Map<string, Parsed>(),
+  exists?:(name:string)=>boolean,
 ): MdxResult {
   const result: MdxResult = { nodes: [], issues: [], dependencies: [], bytes: 0, calls: 0 };
   const dependencies = new Set<string>();
@@ -409,7 +410,7 @@ export function expandMdx(
     if (result.bytes > mdxLimits.bytes)
       return fail(t("MDX 展开超过 8 MiB。"), "mdk.limit.exceeded", "unverified");
     if (!parsed) {
-      parsed = parseMdx(path, source, packaged);
+      parsed = parseMdx(path, source, packaged, exists);
       cached.set(path, parsed);
     }
     const doc = parsed;
@@ -525,7 +526,7 @@ export function expandMdx(
         ) {
           let target: string;
           try {
-            target = mdxTarget(path, binding, packaged);
+            target = mdxTarget(path, binding, packaged, exists);
           } catch (error) {
             return problem((error as Error).message, false);
           }
@@ -675,9 +676,11 @@ export function rewriteMdxPaths(
   map: (path: string) => string | undefined,
   fragment?: (path: string, hash: string) => string | undefined,
   lossy = false,
+  skipImports=false,
+  exists?:(p:string)=>boolean,
 ) {
-  const doc = parseMdx(file, source);
-  if (doc.issues.some((i) => !lossy || i.code !== "app.mardikor.mdx.unsupported") || !doc.tree)
+  const doc = parseMdx(file, source,false,exists);
+  if (!skipImports && doc.issues.some((i) => !lossy || i.code !== "app.mardikor.mdx.unsupported") || !doc.tree)
     throw new Error(t("无法安全改写 MDX 引用：{0}", file));
   visit(doc.tree, (n) => {
     if (!lossy && (n.type === "mdxTextExpression" || n.type === "mdxFlowExpression") && !comment(n))
@@ -686,6 +689,7 @@ export function rewriteMdxPaths(
   const dest = map(file) ?? file;
   const edits: MdxEdit[] = [];
   for (const ref of doc.references) {
+    if(skipImports&&ref.imported)continue;
     const target = resolveReference(file, ref.url, ref.media);
     if (target.kind !== "local") continue;
     const next = map(target.path) ?? target.path;
@@ -716,11 +720,12 @@ export function rewriteMdxPaths(
   }
   if (!edits.length) return source;
   const value = applyMdxEdits(doc.input, edits);
-  const check = parseMdx(dest, value);
+  const check = parseMdx(dest, value,false,exists);
   if (
-    check.issues.some((i) => !lossy || i.code !== "app.mardikor.mdx.unsupported") ||
+    !skipImports && check.issues.some((i) => !lossy || i.code !== "app.mardikor.mdx.unsupported") ||
     check.references.length !== doc.references.length ||
     check.references.some((ref, i) => {
+      if(skipImports&&ref.imported)return false;
       const was = resolveReference(file, doc.references[i].url);
       const now = resolveReference(dest, ref.url);
       return was.kind === "local" && (now.kind !== "local" || now.path !== (map(was.path) ?? was.path));

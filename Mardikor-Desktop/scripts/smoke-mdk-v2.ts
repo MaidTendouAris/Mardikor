@@ -274,14 +274,10 @@ try {
   await expect(
     page.locator("[data-source-path='markdown/intro.md']").first(),
   ).toBeVisible();
-  const [roadWindow] = await Promise.all([
-    app.waitForEvent("window"),
-    page.getByRole("link", { name: "山路", exact: true }).first().click(),
-  ]);
-  await expect(roadWindow.locator(".document-title")).toContainText("markdown/road.md");
-  await expect(roadWindow.locator(".preview-body h1").first()).toBeInViewport();
-  await expect(page.locator("article[data-source-path='markdown/intro.md']").first()).toBeVisible();
-  await roadWindow.close();
+  const windowCount = app.windows().length;
+  await page.getByRole("link", { name: "山路", exact: true }).first().click();
+  await expect(page.locator("article[data-source-path='markdown/road.md'] h1").first()).toBeInViewport();
+  expect(app.windows()).toHaveLength(windowCount);
   await page.getByRole("button", { name: "校验与导出", exact: true }).click();
   const info = await page.evaluate(
     (source) => window.mardikor!.invoke("publicationInfo", source),

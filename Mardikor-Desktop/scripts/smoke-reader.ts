@@ -206,16 +206,11 @@ try {
   await bookReader
     .getByRole("button", { name: "下一文稿", exact: true })
     .click();
-  const [sectionWindow] = await Promise.all([
-    app.waitForEvent("window"),
-    bookReader.getByRole("link", { name: "回到小节 40" }).click(),
-  ]);
-  await expect(sectionWindow.locator(".preview-body").getByRole("heading", { name: "小节 40", exact: true }))
+  const windowCount = app.windows().length;
+  await bookReader.getByRole("link", { name: "回到小节 40" }).click();
+  await expect(bookReader.getByRole("heading", { name: "小节 40", exact: true }))
     .toBeInViewport({timeout:10000});
-  await expect(bookReader.getByRole("heading", { name: "下一章" })).toBeInViewport();
-  await sectionWindow.close();
-  await bookReader.getByRole("button", { name: "上一文稿", exact: true }).click();
-  await expect(bookReader.getByRole("heading", {name:"阅读测试"})).toHaveCount(1);
+  expect(app.windows()).toHaveLength(windowCount);
 
   await showSettings(bookPage);
   await panel(bookPage).getByRole("checkbox", { name: "隐藏侧边栏" }).check();

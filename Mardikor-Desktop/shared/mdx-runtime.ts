@@ -31,40 +31,99 @@ export function validSandbox(value: unknown): value is SandboxSettings {
     [config.interactive, config.styles, config.svg, config.mermaid].every(
       (v) => typeof v === "boolean",
     ) &&
-    (Object.keys(sandboxRanges) as (keyof typeof sandboxRanges)[]).every((key) => {
-      const [min, max] = sandboxRanges[key];
-      return Number.isInteger(config[key]) && config[key] >= min && config[key] <= max;
-    })
+    (Object.keys(sandboxRanges) as (keyof typeof sandboxRanges)[]).every(
+      (key) => {
+        const [min, max] = sandboxRanges[key];
+        return (
+          Number.isInteger(config[key]) &&
+          config[key] >= min &&
+          config[key] <= max
+        );
+      },
+    )
   );
 }
 
-export const mdxBuiltins = new Set(["react", "react/jsx-runtime", "@theme/Tabs", "@theme/TabItem"]);
+export const mdxBuiltins = new Set([
+  "react",
+  "react/jsx-runtime",
+  "@theme/Tabs",
+  "@theme/TabItem",
+]);
 export function isMdxPreviewHint(issue: { status?: string; code: string }) {
-  return issue.status === "unverified" && issue.code === "app.mardikor.mdx.unsupported";
+  return (
+    issue.status === "unverified" &&
+    issue.code === "app.mardikor.mdx.unsupported"
+  );
 }
 
-export const moduleTypes = /\.(?:mdx|[jt]sx?)$/;
-export function allowedMdxModule(name: string, packaged: boolean) {
+export const moduleTypes = /\.(?:mdx|[jt]sx?|mjs)$/;
+export const assetTypes = /\.(?:[jt]sx?|mjs|css|json|wasm)$/;
+export const aliases = new Map([
+  ["@components", "mdx/components"],
+  ["@lib", "mdx/lib"],
+  ["@styles", "mdx/styles"],
+  ["@parts", "markdown/parts"],
+]);
+export function allowedMdxModule(
+  name: string,
+  packaged: boolean,
+  legacy = true,
+) {
   return (
     moduleTypes.test(name) &&
-    !name.startsWith("state/") &&
+    !/^state\//i.test(name) &&
     (!packaged ||
-      (name.endsWith(".mdx") ? name.startsWith("markdown/") : /^(?:markdown|resources)\//.test(name)))
+      (name.endsWith(".mdx")
+        ? name.startsWith("markdown/")
+        : /^mdx\/(?:components|lib|vendor)\//.test(name) ||
+          (legacy && /^(?:markdown|resources)\//.test(name))))
   );
 }
-export function modulePath(name: string, spec: string, packaged: boolean) {
-  if (!/^\.{1,2}\//.test(spec) && !/^(?:[./\\]|[\w-]+:)/.test(spec))
+export type Exists = (name: string) => boolean;
+export function modulePath(
+  name: string,
+  spec: string,
+  packaged: boolean,
+  exists?: Exists,
+  assets = false,
+  legacy = true,
+) {
+  const alias = aliases.get(spec.split("/")[0]);
+  if (!alias && !/^\.{1,2}\//.test(spec) && !/^(?:[./\\]|[\w-]+:)/.test(spec))
     throw new Error(t("未支持的外部模块导入：{0}", spec));
-  const ref = resolveReference(name, spec);
+  const ref = alias
+    ? resolveReference("root", alias + "/" + spec.split("/").slice(1).join("/"))
+    : resolveReference(name, spec);
+  const invalid = () => Error(t("文稿引用超出允许范围或无效：{0}", spec));
   if (
-    !/^\.{1,2}\//.test(spec) ||
+    (!alias && !/^\.{1,2}\//.test(spec)) ||
     ref.kind !== "local" ||
     ref.suffix ||
-    !allowedMdxModule(ref.path, packaged) ||
+    (alias && !ref.path.startsWith(alias + "/")) ||
+    /^state(?:\/|$)/i.test(ref.path) ||
     spec.split("/").some((p) => p.includes("%") && /^(?:\.|%2e){1,2}$/i.test(p))
   )
-    throw new Error(t("文稿引用超出允许范围或无效：{0}", spec));
-  return ref.path;
+    throw invalid();
+  const allowed = (p: string) =>
+    allowedMdxModule(p, packaged, legacy) ||
+    (assets &&
+      assetTypes.test(p) &&
+      (!packaged ||
+        p.startsWith("mdx/") ||
+        (legacy && /^(?:markdown|resources)\//.test(p))));
+  if (allowed(ref.path)) return ref.path;
+  if (!/\.[^/]+$/.test(ref.path)) {
+    for (const ext of [".tsx", ".ts", ".jsx", ".js", ".mdx"]) {
+      const p = ref.path + ext;
+      if (
+        allowed(p) &&
+        (exists ? exists(p) : alias === "markdown/parts" && ext === ".mdx")
+      )
+        return p;
+    }
+  }
+  throw invalid();
 }
 export interface MdxModule {
   name: string;

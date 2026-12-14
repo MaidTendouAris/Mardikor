@@ -20,6 +20,7 @@ export function useMdx(
   revision?: string,
   standalone = false,
   source?: string,
+  paths?:Set<string>,
 ) {
   interface Preview {
     file: string;
@@ -53,7 +54,7 @@ export function useMdx(
     const snapshot = { file, path, buffers, source: text, revision };
     const send = (sources: [string, string | undefined][]) => {
       if (sequence === generation.current)
-        session.postMessage({ sequence, sources, path, packaged: !standalone, locale: appLocale() });
+        session.postMessage({ sequence, sources, paths,path, packaged: !standalone, locale: appLocale() });
     };
     const start = setTimeout(
       () =>
@@ -149,7 +150,7 @@ export function useMdx(
       clearTimeout(start);
       generation.current++;
     };
-  }, [file, path, buffers, revision, standalone, source]);
+  }, [file, path, buffers, revision, standalone, source,paths]);
   return state?.file === file && state.path === path ? state : undefined;
 }
 

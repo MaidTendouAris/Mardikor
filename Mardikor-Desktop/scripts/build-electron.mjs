@@ -43,6 +43,8 @@ const publicationSources = [
 export const options = {
   entryPoints: [
     "electron/main.ts",
+    "electron/mdx-build-worker.ts",
+    "electron/mdx-local-worker.ts",
     "electron/preload.ts",
     "electron/media-preload.ts",
     "electron/archive-worker.ts",
@@ -56,7 +58,7 @@ export const options = {
   platform: "node",
   target: "node22",
   format: "cjs",
-  external: ["electron", "electron-updater", "builder-util-runtime", "subset-font"],
+  external: ["esbuild","electron", "electron-updater", "builder-util-runtime", "subset-font"],
   sourcemap: true,
   plugins: [
     {
@@ -85,3 +87,10 @@ export const options = {
   ],
 };
 await build(options);
+await build({
+  stdin:{contents:'globalThis.__runtime={"react":require("react"),"react/jsx-runtime":require("react/jsx-runtime"),"react-dom":require("react-dom"),"react-dom/client":require("react-dom/client")}',resolveDir:process.cwd()},
+  outfile:"dist-electron/web-react.js",bundle:true,minify:true,platform:"browser",define:{"process.env.NODE_ENV":'"production"'}
+});
+await build({entryPoints:["node_modules/katex/dist/katex.min.css"],outfile:"dist-electron/web-math.css",bundle:true,minify:true,loader:{".woff":"dataurl",".woff2":"dataurl",".ttf":"dataurl"}});
+fs.copyFileSync("node_modules/tailwindcss/theme.css","dist-electron/web-theme.css");
+fs.copyFileSync("node_modules/highlight.js/styles/github.min.css","dist-electron/web-highlight.css");

@@ -7,7 +7,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { defaultSettings } from "../shared/defaults";
 import { containsControl, validatePath } from "../shared/schema";
 import { createMarkdownParser } from "../shared/markdown-parser";
-import {allowedMdxModule} from "../shared/mdx-runtime";
+import {analyzeModule} from "../shared/mdx-graph";
+import {assetTypes,allowedMdxModule} from "../shared/mdx-runtime";
 import { resolveReference, relativeReference } from "../shared/references";
 import { expandMdx, mdxLimits, parseMdx } from "../shared/mdx";
 import { isStandaloneManuscript as isMarkdownFile, isMdxFile, isMdkFile } from "../shared/workspace";
@@ -267,6 +268,30 @@ export function openMarkdownFile(file: string): MdkProject {
   const settings = defaultSettings();
   const sourceRevisions: Record<string, string> = Object.create(null);
   const mdx = isMdxFile(file);
+  const exists=(p:string)=>{try{return fs.lstatSync(resolveLocalMarkdownPath(file,p)).isFile()}catch{return false}};
+  if(mdx&&encoding==="UTF-8"){
+    const pending=new Map([[name,content]]);
+    let bytes=Buffer.byteLength(content);
+    for(const [module,source] of pending){
+      if(bytes>mdxLimits.bytes)break;
+      try{
+        for(const {target} of analyzeModule(module,source,false,exists).links){
+          if(!target||seen.has(target)||pending.size>mdxLimits.calls||target.endsWith(".wasm"))continue;
+          try{
+            const disk=resolveLocalMarkdownPath(file,target);
+            if(fs.statSync(disk).size+bytes>mdxLimits.bytes)continue;
+            const child=readMdxDependency(file,target);
+            seen.add(target);
+            sourceRevisions[target]=child.revision;
+            const length=Buffer.byteLength(child.content);
+            bytes+=length;
+            files.push({path:target,bytes:length,kind:target.endsWith(".mdx")?"markdown":"other",is_text:true,readonly:child.encoding!=="UTF-8"});
+            if(child.encoding==="UTF-8")pending.set(target,child.content);
+          }catch{/* Missing dependencies stay visible in diagnostics. */}
+        }
+      }catch{/* Keep malformed drafts editable. */}
+    }
+  }
   const preview =
     mdx && encoding === "UTF-8"
       ? expandMdx(
@@ -291,7 +316,7 @@ export function openMarkdownFile(file: string): MdkProject {
               return undefined;
             }
           },
-          false,
+          false,undefined,exists,
         )
       : undefined;
   return {
@@ -335,8 +360,8 @@ export function listMdxFragments(file:string,name:string) {
 export function readMdxDependency(file: string, internalPath: string) {
   if (
     !isMdxFile(file) ||
-    !/\.(?:mdx?|markdown)$/i.test(internalPath) ||
-    internalPath.startsWith("state/")
+    (!/\.(?:mdx?|markdown)$/i.test(internalPath)&&!assetTypes.test(internalPath)) ||
+    /^state\//i.test(internalPath)
   )
     throw new Error(t("工程中没有文件：{0}", internalPath));
   const target = resolveLocalMarkdownPath(file, internalPath);
@@ -349,7 +374,7 @@ export function readMdxDependency(file: string, internalPath: string) {
 }
 
 export function readMarkdownFile(file: string, internalPath: string) {
-  if (isMdxFile(file) && internalPath.endsWith(".mdx") && internalPath !== markdownEntry(file))
+  if (isMdxFile(file) && (internalPath.endsWith(".mdx")||assetTypes.test(internalPath)) && internalPath !== markdownEntry(file))
     return readMdxDependency(file, internalPath);
   if (internalPath !== markdownEntry(file)) throw new Error(t("单 Markdown 模式仅编辑当前 .md 文件。"));
   return { path: internalPath, ...read(file, true) };
@@ -368,7 +393,9 @@ export function saveMarkdownSnapshot(file: string, snapshot: SaveSnapshot) {
   if (isMdxFile(file)) {
     const entry = markdownEntry(file);
     const requested = new Set<string>();
+    const associated=texts.some(item=>assetTypes.test(item.path))?openMarkdownFile(file).sourceRevisions:undefined;
     const changes = texts.map((item) => {
+      if (assetTypes.test(item.path)&&!Object.hasOwn(associated??{},item.path))throw Error("仅允许保存已关联的模块");
       if (requested.has(item.path)) throw new Error(t("草稿无效。"));
       requested.add(item.path);
       const baseline = readMarkdownFile(file, item.path);

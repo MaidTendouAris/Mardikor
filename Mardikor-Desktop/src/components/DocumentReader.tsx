@@ -198,7 +198,7 @@ function ReaderManuscript({
         <CurrentMessage level="error" link={t("查看错误详情")} source={unit.path}
           text={t("文稿缺失或无法按 UTF-8 读取：") + unit.path} />
       ) : unit.path.endsWith(".mdx") ? (
-        <MdxReader interactive={interactiveMdx} onSource={(name, location)=>onMdxSource?.(name, location, unit.path)} {...mdxTarget} findHit={findHit} findMatches={findMatches} onOpen={onMdxOpen} mermaid={projectSettings.markdownFeatures?.includes("mdk.mermaid@1")??false} file={file} path={unit.path} source={unit.markdown} buffers={buffers} ready={()=>{
+        <MdxReader interactive={interactiveMdx} onSource={onMdxSource} {...mdxTarget} findHit={findHit} findMatches={findMatches} onOpen={onMdxOpen} mermaid={projectSettings.markdownFeatures?.includes("mdk.mermaid@1")??false} file={file} path={unit.path} source={unit.markdown} buffers={buffers} ready={()=>{
           article.current?.setAttribute("data-ready","");
           onReady.current();
         }}/>
@@ -219,7 +219,7 @@ interface ReaderProps extends ReaderSettingsProps {
   file: string;
   revision: string;
   interactiveMdx?: boolean;
-  onMdxSource?: (path: string, location?: SourceLocation, origin?: string) => void;
+  onMdxSource?: (path: string, location?: SourceLocation) => void;
   activePath: string;
   activeEntryId?: string;
   buffers: Record<string,TextBuffer>;
@@ -558,6 +558,14 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
         );
       }
     }
+    function openReaderTarget(sourceIndex: number, path: string, fragment?: string) {
+      // A manuscript can occur more than once. Self-links stay in this occurrence.
+      const next = units?.[sourceIndex]?.path === path
+        ? sourceIndex
+        : units?.findIndex(unit => unit.path === path) ?? -1;
+      if (next >= 0) openUnit(next, fragment);
+      else openFile(path, fragment);
+    }
     function followLink(event: MouseEvent<HTMLDivElement>) {
       if (handlePreviewCodeClick(event, (error) => notify(error, true))) return;
       const link = (event.target as Element).closest<HTMLAnchorElement>("a");
@@ -580,8 +588,7 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
           .catch((error) => notify(String(error), true));
       else if (target.kind === "local") {
         if (/^\?[^#]/.test(target.suffix)) return;
-        if (target.path === source && sourceIndex >= 0) openUnit(sourceIndex, target.suffix.split("#")[1]);
-        else openFile(target.path, target.suffix.split("#")[1]);
+        openReaderTarget(sourceIndex, target.path, target.suffix.split("#")[1]);
       }
     }
     const total = units?.length ?? 0;
@@ -664,11 +671,7 @@ export const DocumentReader = forwardRef<DocumentReaderHandle, ReaderProps>(
                   interactiveMdx={interactiveMdx}
                   mdxTarget={mdxTarget?.unit === unit.id ? mdxTarget : undefined}
                   onMdxSource={onMdxSource}
-                  onMdxOpen={(target, fragment) => {
-                    const next = target === unit.path ? units!.indexOf(unit) : -1;
-                    if (next >= 0) openUnit(next, fragment);
-                    else openFile(target, fragment);
-                  }}
+                  onMdxOpen={(target, fragment) => openReaderTarget(units!.indexOf(unit), target, fragment)}
                   key={loaded.revision + ":" + unit.id}
                   unit={unit}
                   file={file}

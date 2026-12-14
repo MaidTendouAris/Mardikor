@@ -94,16 +94,18 @@ export const SourceIssueMessage = memo(function SourceIssueMessage({
   path,
   content,
   mode,
+  mdx = false,
   onOpen,
 }: {
   path: string;
   content: string;
   mode?: string;
+  mdx?: boolean;
   onOpen: OpenIssue;
 }) {
   const issue = useMemo(
-    () => sourceIssue(path, content, mode),
-    [path, content, mode],
+    () => sourceIssue(path, content, mode, mdx),
+    [path, content, mode, mdx],
   );
   const jump = useMemo(() => issue && (() => onOpen(issue)), [issue, onOpen]);
   return (

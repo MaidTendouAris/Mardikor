@@ -123,6 +123,7 @@ export interface MdkCommands {
     source: string | PackagedResourceDrag,
     insertion: ResourceInsertion,
   ) => ResourceInsertionResult | Promise<ResourceInsertionResult>;
+  mdxChanges:(file:string,revision:string,action:"plan"|"upgrade"|"backup"|"move"|"folder"|"create",source:string,target:string)=>{project:MdkProject;moves:Record<string,string>};
   readMdxModule: (file:string,name:string)=>string;
   listMdxFragments: (file:string,name:string)=>string[];
   readText: (path: string, internalPath: string) => TextFileContent;
@@ -220,6 +221,10 @@ export interface WindowStartup {
 }
 
 export interface DesktopApi {
+  mdxTools(request:import("./mdx-web").ToolRequest):Promise<import("./mdx-web").ToolStatus>;
+  mdxWeb(request:import("./mdx-web").WebRequest):Promise<import("./mdx-web").WebResult>;
+  mdxTrust(request:import("./mdx-trust").TrustRequest):Promise<import("./mdx-trust").TrustResponse>;
+  onMdxReset(callback:()=>void):()=>void;
   inspectEnvelope(file: string): Promise<import("./envelopes").EnvelopeInfo>;
   envelope(file: string, action: import("./envelopes").EnvelopeAction): Promise<
     import("./envelopes").EnvelopeReport | import("./envelopes").AccessChangeResult | { overlap: true } | undefined

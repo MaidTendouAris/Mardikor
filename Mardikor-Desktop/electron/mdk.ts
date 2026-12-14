@@ -1,3 +1,5 @@
+import {identity} from "./mdx-trust";
+import {requested,checkDeclaration} from "../shared/mdx-trust";
 import { t } from "../shared/i18n";
 import { countDocumentCharacters } from "../shared/document-position";
 import { isFontFile, systemFontName } from "../shared/fonts";
@@ -49,7 +51,8 @@ import AdmZip from "adm-zip";
 import { inspectMdkInsertionAssets, type InsertionSource } from "./insertion-assets";
 import { createMdkMarkdownParser } from "../shared/markdown-parser";
 import { allowedMdxModule } from "../shared/mdx-runtime";
-import { mdxFeature } from "../shared/workspace";
+import { analyzeModule, rewriteImports } from "../shared/mdx-graph";
+import { mdxFeature, isMdxFeature, assetPath, validAsset, legacyModule, mdxFolders } from "../shared/workspace";
 import {collectMdx,mappedMetadata,MdxNavigationRequired} from "./mdx-import";
 import {staticMdx, parseMdx, expandMdx, rewriteMdxPaths, mdxTarget } from "../shared/mdx";
 import { allMarkdownFeatures, markdownFeatures as syntaxFeatures, supportsMarkdownFeature } from "../shared/markdown-features";
@@ -345,6 +348,15 @@ function load(file: string, expectedRevision?: string): Document {
   doc.mode = manifest(doc).mode;
   return doc;
 }
+function checkMdxLayout(doc: Document) {
+ const {required}=manifest(doc);
+ if(!required.includes(mdxFeature))return;
+ if(doc.zip.getEntry("mdx/mdx.config.toml"))checkDeclaration(coreTable(doc,"mdx/mdx.config.toml"));
+ for(const {entryName:name,isDirectory} of doc.zip.getEntries()){
+   if(!isDirectory && name.startsWith("markdown/")&&!/\.mdx?$/.test(name))
+    throw new MdkValidationError("core","fail","mdk.core.invalid","mdk.mdx@2 的 markdown/ 仅允许 .md 与 .mdx",name);
+ }
+}
 function assertEditable(doc: Document) {
   if (manifest(doc).required.some((feature) => !supportsProjectFeature(feature)))
     throw new Error(t("工程需要当前应用未支持的能力，内容只读。"));
@@ -402,20 +414,20 @@ function coreTable(doc: Document, name: string) {
 function manifest(doc: Document) {
   return inspectManifest(coreTable(doc, "mdk.toml"));
 }
-const supportsProjectFeature = (token: string) => token === mdxFeature || supportsMarkdownFeature(token);
-const hasMdx = (doc: Document) => manifest(doc).required.includes(mdxFeature);
+const supportsProjectFeature = (token: string) => isMdxFeature(token) || supportsMarkdownFeature(token);
+const hasMdx = (doc: Document) => manifest(doc).required.some(isMdxFeature);
 const mdxPath = (name: string) => name.startsWith("markdown/") && name.endsWith(".mdx");
 const mdxFiles = (doc: Document) =>
   doc.zip.getEntries().some((e) => !e.isDirectory && mdxPath(e.entryName));
 
 function assertMdxRemoved(doc: Document) {
   const inUse = () => new Error(t("仍有 MDX 文稿，不能移除能力声明。"));
-  if (mdxFiles(doc)) throw inUse();
+  if (mdxFiles(doc) || doc.zip.getEntries().some(e=>e.entryName.startsWith("mdx/"))) throw inUse();
   const presets = optionalTable(doc, "publication.toml").presets;
   if (
     Array.isArray(presets) &&
     presets.some(
-      (item) => isTable(item) && Array.isArray(item.requires) && item.requires.includes(mdxFeature),
+      (item) => isTable(item) && Array.isArray(item.requires) && item.requires.some(isMdxFeature),
     )
   )
     throw inUse();
@@ -446,6 +458,8 @@ function legacyMdxPaths(doc: Document) {
 function enableMdx(doc: Document, includeExisting: boolean | "move" = false) {
   if (doc.mode !== "00") throw new Error(t("只有通用工程支持 MDX 正文，书籍和漫画模式不可启用。"));
   if (hasMdx(doc)) return;
+  if(doc.zip.getEntries().some(e=>!e.isDirectory&&validAsset(e.entryName)))
+    throw Error("现有 mdx/ 含未声明资产。请先核对并在 mdk.toml 中显式启用 mdk.mdx@2。");
   if (includeExisting === "move") {
     const occupied = new Set(
       doc.zip.getEntries().map((item) => item.entryName.normalize("NFC").toLowerCase()),
@@ -463,7 +477,7 @@ function enableMdx(doc: Document, includeExisting: boolean | "move" = false) {
   }
   if (!includeExisting && mdxFiles(doc))
     throw new Error(
-      t("请先在 mdk.toml 中明确启用 mdk.mdx@1，现有 markdown/ 下的 .mdx 附件也将作为正文检查。"),
+      t("请先在 mdk.toml 中明确启用 mdk.mdx@2，现有 markdown/ 下的 .mdx 附件也将作为正文检查。"),
     );
   const raw = coreTable(doc, "mdk.toml");
   raw.features = {
@@ -477,7 +491,7 @@ function contents(doc: Document): MdkContents {
   const info = manifest(doc);
   let outline;
   try {
-    outline = inspectOutline(coreTable(doc, "contents.toml"), info.required.includes(mdxFeature));
+    outline = inspectOutline(coreTable(doc, "contents.toml"), info.required.some(isMdxFeature));
   } catch (error) {
     const unsupported = info.required.find(token => !supportsProjectFeature(token));
     if (unsupported) throw new MdkValidationError("core", "unverified", "mdk.capability.unsupported",
@@ -618,6 +632,9 @@ function writeSettings(doc: Document, value: MdkSettings) {
   if (next.changed) put(doc, "settings.toml", stringify(next.raw));
 }
 function validateMdkText(doc: Document, name: string, source: string) {
+  if(name==="mdx/mdx.config.toml")checkDeclaration(parseCoreSource(source));
+  if(name.startsWith("mdx/")&&(!manifest(doc).required.includes(mdxFeature)||(!validAsset(name)&&!doc.zip.getEntry(name))))throw Error("请先升级至 mdk.mdx@2 并使用正确的模块目录");
+  if(hasMdx(doc)&&legacyModule.test(name)&&!doc.zip.getEntry(name))throw Error("新模块必须写入 mdx/");
   if (name === "mdk.toml") {
     inspectManifest(parseCoreSource(source));
   }
@@ -661,6 +678,7 @@ function summary(doc: Document): MdkSummary {
 }
 
 function project(doc: Document): MdkProject {
+  checkMdxLayout(doc);
   const info = manifest(doc);
   const control = contents(doc);
   const registered = new Set(control.documents?.map(({ path }) => path));
@@ -700,7 +718,7 @@ function project(doc: Document): MdkProject {
     contents: control,
     documentCharacters,
     settings: settings(doc),
-    files: projectFiles(doc, info.required.includes(mdxFeature)),
+    files: projectFiles(doc, info.required.some(isMdxFeature)),
   };
 }
 function projectFiles(doc: Document, mdx = false): MdkProject["files"] {
@@ -849,6 +867,7 @@ function assertWritableText(doc: Document, internalPath: string) {
 }
 
 function orderedMdk(doc: Document, strict = false, omitGeneratedContents = false) {
+  checkMdxLayout(doc);
   doc.mode = manifest(doc).mode;
   assertEditable(doc);
   if (!omitGeneratedContents) syncContentsMarkdown(doc, contents(doc));
@@ -1106,6 +1125,7 @@ export function createMdkProject(file: string, mode: string, overwrite = true, i
 
 function importMdxSources(doc: Document, bundle: ReturnType<typeof collectMdx>) {
   enableMdx(doc);
+  if([...bundle.files.keys()].some(p=>p.startsWith("mdx/"))&&!manifest(doc).required.includes(mdxFeature))throw Error("请先升级至 mdk.mdx@2");
   const raw = doc.zip.getEntry("contents.toml") ? coreTable(doc, "contents.toml") : {};
   const documents = (raw.documents ??= []) as Table[];
   for (const [name, value] of bundle.files) {
@@ -1150,9 +1170,9 @@ function convertManuscripts(doc: Document, report: string[], lossy: boolean) {
     );
     reserved.add(next.toLowerCase());
     mapping.set(name, next);
-    const result = expandMdx(name, read, true, cache);
+    const result = expandMdx(name,read,true,cache,p=>!!doc.zip.getEntry(p));
     for (const ref of cache.get(name)?.references ?? []) {
-      if (ref.imported && !doc.zip.getEntry(mdxTarget(name, ref.url, true)))
+      if (ref.imported && !doc.zip.getEntry(mdxTarget(name,ref.url,true,p=>!!doc.zip.getEntry(p))))
         throw new Error(t("工程中没有文件：{0}", ref.url));
     }
     const output = staticMdx(result, {
@@ -1194,6 +1214,10 @@ function convertManuscripts(doc: Document, report: string[], lossy: boolean) {
     }
   }
   put(doc, "contents.toml", stringify(raw));
+  if(header.required.includes(mdxFeature))for(const entry of doc.zip.getEntries())if(entry.entryName.startsWith("mdx/")){
+      report.push(entry.entryName+" → ∅");
+      doc.zip.deleteFile(entry.entryName);
+    }
   const control = coreTable(doc, "mdk.toml");
   control.project_id = randomUUID();
   if (doc.zip.getEntry("publication.toml")) {
@@ -1201,14 +1225,14 @@ function convertManuscripts(doc: Document, report: string[], lossy: boolean) {
     let changed = false;
     if (Array.isArray(publication.presets))
       for (const item of publication.presets) {
-        if (isTable(item) && Array.isArray(item.requires) && item.requires.includes(mdxFeature)) {
-          item.requires = item.requires.filter((token) => token !== mdxFeature);
+        if (isTable(item) && Array.isArray(item.requires) && item.requires.some(isMdxFeature)) {
+          item.requires = item.requires.filter((token) => !isMdxFeature(token));
           changed = true;
         }
       }
     if (changed) put(doc, "publication.toml", stringify(publication));
   }
-  const required = header.required.filter((feature) => feature !== mdxFeature);
+  const required = header.required.filter((feature) => !isMdxFeature(feature));
   (control.features as Table).required = required;
   if (required.length) report.push("features.required · " + required.join(", "));
   put(doc, "mdk.toml", stringify(control));
@@ -1762,7 +1786,8 @@ export function importMdkResource(
   if (!["image", "video", "audio", "font", "other"].includes(kind))
     throw new Error(t("资源类型无效。"));
   const doc = load(file, revision);
-  const name = uniqueName(doc, `resources/${kind}`, path.basename(source));
+  const name = hasMdx(doc)&&legacyModule.test("resources/"+path.basename(source)) ? assetPath(path.basename(source)) : uniqueName(doc, `resources/${kind}`, path.basename(source));
+  if(name.startsWith("mdx/")&&(!manifest(doc).required.includes(mdxFeature)||doc.zip.getEntry(name)))throw Error("请先升级至 mdk.mdx@2 或检查目标重名");
   const entry = addedFile(name, source);
   doc.zip.set(entry);
   assertEditable(doc);
@@ -1809,7 +1834,20 @@ export function importMdkResourceBatch(
 ) {
   const doc = load(file, revision);
   assertEditable(doc);
-  const count = importResourceFiles(doc.zip, parent, paths);
+  const mdxParent=parent==="mdx"||parent.startsWith("mdx/");
+  if(mdxParent&&(!manifest(doc).required.includes(mdxFeature)||paths.some(p=>!fs.lstatSync(p).isFile())))throw Error("需要 mdk.mdx@2 并选择普通模块文件");
+  const before=new Set(doc.zip.getEntries().map(e=>e.entryName));
+  const count = importResourceFiles(doc.zip, mdxParent?"resources":parent, paths);
+  for(const item of doc.zip.getEntries()){
+    const name=item.entryName;
+    if(before.has(name)||item.isDirectory||(!mdxParent&&!(hasMdx(doc)&&legacyModule.test(name))))continue;
+    if(!manifest(doc).required.includes(mdxFeature))throw Error("请先升级至 mdk.mdx@2");
+    const dest=assetPath(path.posix.basename(name),parent);
+    validatePath(dest);
+    if(!validAsset(dest)||doc.zip.getEntry(dest))throw Error("目标路径无效或已存在 · "+dest);
+    doc.zip.set(item.renamed(dest));
+    doc.zip.deleteFile(name);
+  }
   commit(file, doc);
   return { project: project(doc), count };
 }
@@ -1863,10 +1901,38 @@ function rewriteMdkPaths(
     throw new Error(t("工程含未验证扩展，无法确认改名不会破坏关联。"));
   const members = doc.zip.getEntries();
   const mdx = hasMdx(doc);
+  const exists=(p:string)=>!!doc.zip.getEntry(p);
   for (const entry of members) {
+    const name=entry.entryName;
+    if(mdx && !entry.isDirectory && (manifest(doc).required.includes("mdk.mdx@1")&&legacyModule.test(name)||manifest(doc).required.includes(mdxFeature)&&/^mdx\/.+\.(?:[jt]sx?|mjs|css)$/.test(name))) {
+      const source=assertUtf8Source(doc,name);
+      const next=rewriteImports(name,source,rename,exists);
+      if(source!==next)put(doc,name,next);
+      continue;
+    }
+    if(mdx&&manifest(doc).required.includes(mdxFeature)&&(name==="mdx/mdx.config.toml"||name==="mdx/import-map.json")){
+      const json=name.endsWith(".json");
+      const source=assertUtf8Source(doc,name);
+      const table=json?JSON.parse(source):parseCoreSource(source);
+      let changed=false;
+      function update(value:unknown){
+        if(typeof value!=="string")return value;
+        const dest=rename(json?value.replace(/^\.\//,"mdx/"):value);
+        if(!dest)return value;
+        changed=true;
+        return json?dest.replace(/^mdx\//,"./"):dest;
+      }
+      if(json&&isTable(table.imports))for(const [key,v] of Object.entries(table.imports))table.imports[key]=update(v);
+      if(!json){
+        if(table.provider_components)table.provider_components=update(table.provider_components);
+        if(Array.isArray(table.global_styles))table.global_styles=table.global_styles.map(update);
+      }
+      if(changed)put(doc,name,json?JSON.stringify(table,null,2):stringify(table));
+      continue;
+    }
     if (mdx && mdxPath(entry.entryName) && !entry.isDirectory) {
       const original = assertUtf8Source(doc, entry.entryName);
-      const next = rewriteMdxPaths(entry.entryName, original, rename);
+      const next = rewriteImports(name,rewriteMdxPaths(name,original,rename,undefined,true,true,exists),rename,exists);
       if (original !== next) put(doc, entry.entryName, next);
       continue;
     }
@@ -1977,7 +2043,7 @@ function rewriteMdkPaths(
       throw new Error(t("内置字体及其许可证由 Mardikor 管理。"));
   }
   for (const { member, next } of changed)
-    doc.zip.set(member.renamed(next));
+    doc.zip.set(doc.zip.getEntry(member.entryName)!.renamed(next));
   for (const { member } of changed) doc.zip.deleteFile(member.entryName);
 }
 export function renameMdkResource(
@@ -2008,20 +2074,37 @@ export function renameMdkResource(
   commit(file, doc);
   return project(doc);
 }
-export function validateDocumentTarget(file: string, name: string) {
-  validatePath(name);
-  const doc = load(file);
-  const manuscript = name === CONTENTS_MARKDOWN_PATH ||
-    (name.startsWith("markdown/") && name.endsWith(".md")) ||
-    (mdxPath(name) && doc.mode === "00" && hasMdx(doc));
-  const entry = doc.zip.getEntry(name);
-  if (!manuscript || !entry || entry.isDirectory)
-    throw new Error(t("工程中没有文件：{0}", name));
+export function mdxArchive(file:string,revision?:string){
+  const doc=load(file,revision);
+  assertEditable(doc);
+  const info=manifest(doc);
+  if(!hasMdx(doc)||doc.mode!=="00")throw Error("需要通用 MDX 工程");
+  const legacy=info.required.includes("mdk.mdx@1");
+  const assets=new Map(doc.zip.getEntries().filter(e=>!e.isDirectory&&(mdxPath(e.entryName)||(!legacy&&validAsset(e.entryName))||(legacy&&legacyModule.test(e.entryName)))).map(e=>[e.entryName,e]));
+  const modules=[...assets.keys()].sort();
+  // Opaque .mdx attachments affect the fingerprint but never become executable entries.
+  const digestEntries=new Map(doc.zip.getEntries().filter(e=>!e.isDirectory&&(assets.has(e.entryName)||e.entryName.startsWith("mdx/")||/\.mdx$/i.test(e.entryName))).map(e=>[e.entryName,e]));
+  const hash=createHash("sha256");
+  for(const p of [...digestEntries.keys()].sort()){
+    const entry=digestEntries.get(p)!;
+    hash.update(JSON.stringify([p,entry.header.size]));
+    entry.copyTo(undefined,undefined,b=>hash.update(b));
+  }
+  const current=identity(file,info.projectId,hash.digest("hex"),!!doc.access);
+  const extensions=coreTable(doc,"mdk.toml").extensions;
+  const config=assets.has("mdx/mdx.config.toml")?coreTable(doc,"mdx/mdx.config.toml"):{};
+  checkDeclaration(config);
+  current.requirements=[...requested(isTable(extensions)?extensions["mdk.mdx"]:undefined),...requested(config)];
+  current.modules=modules;
+  if(assets.has("mdx/import-map.json")){
+    try{current.packages=Object.keys(JSON.parse(readText(doc,"mdx/import-map.json")).imports??{})}catch{/* An invalid map cannot be executed. */}
+  }
+  return {current,assets,config,legacy,revision:doc.revision!,resources:doc.zip.getEntries().filter(e=>/^resources\/.+\.(?:png|jpe?g|gif|avif|svg|webp|woff2?)$/.test(e.entryName))};
 }
 export function readMdkModule(file:string,name:string){
   validatePath(name);
   const doc=load(file);
-  if(doc.mode!=="00" || !hasMdx(doc) || !allowedMdxModule(name,true) || manifest(doc).required.some(token=>!supportsProjectFeature(token)))
+  if(doc.mode!=="00" || !hasMdx(doc) || !allowedMdxModule(name,true,manifest(doc).required.includes("mdk.mdx@1"))|| (name.startsWith("mdx/")&&!manifest(doc).required.includes(mdxFeature)) || manifest(doc).required.some(token=>!supportsProjectFeature(token)))
     throw new Error(t("禁止访问该引用：{0}",name));
   if((doc.zip.getEntry(name)?.header.size??0)>8*1024*1024)throw new Error(t("MDX 展开超过 8 MiB。"));
   return assertUtf8Source(doc,name);
@@ -2253,12 +2336,67 @@ export function addMdkReference(file: string, internalPath: string) {
 export function createProjectDirectory(file: string, internalPath: string) {
   validatePath(internalPath);
   const doc = load(file);
+  if ((internalPath==="mdx"||internalPath.startsWith("mdx/"))&&!manifest(doc).required.includes(mdxFeature))throw Error("需要 mdk.mdx@2");
   if (doc.zip.getEntry(internalPath) || doc.zip.getEntry(internalPath + "/"))
     throw new Error(t("文件或目录已存在。"));
   doc.zip.add(internalPath + "/", Buffer.alloc(0));
   assertEditable(doc);
   commit(file, doc);
   return project(doc);
+}
+export function mdxChanges(file:string, revision:string, action:"plan"|"upgrade"|"backup"|"move"|"folder"|"create", source="",target=""){
+  const doc=load(file,revision);
+  assertEditable(doc);
+  if(doc.mode!=="00"||!hasMdx(doc)) throw Error("需要通用 MDX 工程");
+  const moves:Record<string,string>={};
+  const v2=manifest(doc).required.includes(mdxFeature);
+  if(action==="plan"||action==="upgrade"||action==="backup"){
+    if(v2)throw Error("已经启用 mdk.mdx@2");
+    if(doc.zip.getEntries().some(e=>!e.isDirectory&&validAsset(e.entryName)))
+      throw Error("现有 mdx/ 含未声明资产。请核对并移出该目录后再迁移。");
+    const occupied=new Set(doc.zip.getEntries().map(e=>e.entryName.normalize().toLowerCase()));
+    for(const {entryName:name} of doc.zip.getEntries()){
+      if(!legacyModule.test(name))continue;
+      const base=path.posix.basename(name).normalize();
+      let next=assetPath(base),n=1;
+      while(occupied.has(next.toLowerCase()))next=assetPath(++n+"-"+base);
+      occupied.add(next.toLowerCase());
+      moves[name]=next;
+    }
+    if(action==="plan")return {moves,project:project(doc)};
+    rewriteMdkPaths(doc,p=>moves[p]);
+    const raw=coreTable(doc,"mdk.toml");
+    (raw.features as Table).required=manifest(doc).required.map(x=>isMdxFeature(x)?mdxFeature:x);
+    put(doc,"mdk.toml",stringify(raw));
+    if(doc.zip.getEntry("publication.toml")){
+      const pub=coreTable(doc,"publication.toml");
+      if(Array.isArray(pub.presets))for(const item of pub.presets)
+        if(isTable(item)&&Array.isArray(item.requires))item.requires=item.requires.map(x=>x==="mdk.mdx@1"?mdxFeature:x);
+      put(doc,"publication.toml",stringify(pub));
+    }
+    checkMdxLayout(doc);
+    if(action==="backup"){
+      if(fileRevision(file)!==revision)throw new MdkRevisionError();
+      fs.copyFileSync(file,file+".mdx-v1.bak",fs.constants.COPYFILE_EXCL);
+    }
+  }else{
+    validatePath(target);
+    if(!v2||doc.zip.getEntry(target)||doc.zip.getEntries().some(e=>e.entryName.startsWith(target+"/")))throw Error("请检查版本或目标路径");
+    if(action==="create"&&(validAsset(target)&&!target.endsWith(".wasm")||/^markdown\/parts\/.+\.mdx$/.test(target))){
+      put(doc,target,target.endsWith(".json")?"{}":"");
+    }else if(action==="folder"&&/^mdx\/(components|styles|lib|vendor)\//.test(target))doc.zip.add(target+"/",Buffer.alloc(0));
+    else if(action==="move"&&source.startsWith("mdx/")&&!mdxFolders.includes(source)&&!target.startsWith(source+"/")){
+      for(const {entryName:p,isDirectory} of doc.zip.getEntries()){
+        if(p!==source&&!p.startsWith(source+"/"))continue;
+        const next=target+p.slice(source.length);
+        if(!next.startsWith("mdx/")||(!isDirectory&&!validAsset(next)))throw Error("目标路径无效 · "+next);
+        moves[p]=next;
+      }
+      if(!Object.keys(moves).length)throw Error("找不到模块");
+      rewriteMdkPaths(doc,p=>moves[p]);
+    }else throw Error("无效的 MDX 操作");
+  }
+  return {moves,project:commit(file,doc)};
 }
 export function renameProjectFile(
   file: string,
@@ -2287,6 +2425,8 @@ export function renameProjectFile(
         e.entryName.startsWith(internalPath + "/"),
     );
   if (!selected.length) throw new Error(t("文件或目录不存在。"));
+  if(internalPath.startsWith("mdx/")||newPath.startsWith("mdx/"))return mdxChanges(file,doc.revision!,"move",internalPath,newPath).project;
+  if(hasMdx(doc)&&selected.some(e=>legacyModule.test(newPath+e.entryName.slice(internalPath.length))))throw Error("请使用 mdx/ 模块目录");
   for (const entry of selected) doc.zip.deleteFile(entry.entryName);
   for (const entry of selected)
     doc.zip.set(entry.renamed(newPath + entry.entryName.slice(internalPath.length)));
@@ -2338,6 +2478,36 @@ export function inspectProjectDeletion(file: string, paths: string[], revision?:
   for (const entry of doc.zip.getEntries()) {
     archiveCheckpoint();
     const source = entry.entryName;
+    if(!deleted.has(source)&&manifest(doc).required.includes(mdxFeature)&&(source==="mdx/mdx.config.toml"||source==="mdx/import-map.json")){
+      try{
+        const targets=new Set<string>();
+        if(source.endsWith(".json")){
+          const imports=JSON.parse(assertUtf8Source(doc,source)).imports??{};
+          for(const item of Object.values(imports)){
+            if(typeof item!=="string"){unchecked++;continue}
+            const ref=resolveReference(source,item);
+            if(ref.kind==="local")targets.add(ref.path);
+            else unchecked++;
+          }
+        }else{
+          const config=coreTable(doc,source);
+          for(const p of [config.provider_components,config.import_map??"mdx/import-map.json",...(Array.isArray(config.global_styles)?config.global_styles:[])])
+            if(typeof p==="string")targets.add(p);
+        }
+        for(const target of targets)if(deleted.has(target)){
+          count++;if(references.length<12)references.push({source,target});
+        }
+      }catch{unchecked++}
+    }
+    if(hasMdx(doc)&&!entry.isDirectory&&!deleted.has(source)&&(mdxPath(source)||legacyModule.test(source)||/^mdx\/.+\.(?:[jt]sx?|mjs|css)$/.test(source))){
+      try {
+        const graph=analyzeModule(source,assertUtf8Source(doc,source),true,p=>!!doc.zip.getEntry(p));
+        if(graph.dynamic)unchecked++;
+        for(const {target} of graph.links)if(target&&deleted.has(target)){
+          count++; if(references.length<12)references.push({source,target});
+        }
+      }catch{unchecked++}
+    }
     if (entry.isDirectory || !source.startsWith("markdown/") || !(source.endsWith(".md") || (mdxPath(source) && hasMdx(doc))) || deleted.has(source))
       continue;
     let tokens: Token[] = [];
@@ -2346,7 +2516,7 @@ export function inspectProjectDeletion(file: string, paths: string[], revision?:
     try {
       if (mdxPath(source)) {
         const parsed = parseMdx(source, assertUtf8Source(doc, source));
-        refs = parsed.references;
+        refs = parsed.references.filter(ref=>!ref.imported);
         if (parsed.issues.length || expandMdx(source, name => name === source ? parsed.input : "").issues.length) unchecked++;
       } else tokens = markdownParser.parse(text(entry.getData()), env);
     } catch {
@@ -2654,7 +2824,7 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
     for (const name of files) {
       if (!mdxPath(name)) continue;
       archiveCheckpoint();
-      const result = expandMdx(name, read, true, cached);
+      const result = expandMdx(name,read,true,cached,p=>!!doc.zip.getEntry(p));
       const parsed = cached.get(name);
       if (parsed) {
         onText?.(name, parsed.input);
@@ -2662,7 +2832,7 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
           const before = issues.length;
           if (ref.imported) {
             try {
-              mdxTarget(name, ref.url, true);
+              mdxTarget(name,ref.url,true,p=>!!doc.zip.getEntry(p));
             } catch (error) {
               issues.push({
                 severity: "error",
@@ -2672,7 +2842,8 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
               });
             }
           }
-          check(name, ref.url, ref.media);
+          if(!ref.imported)check(name, ref.url, ref.media);
+          else try{check(name,relativeReference(name,mdxTarget(name,ref.url,true,p=>!!doc.zip.getEntry(p))),false)}catch{/* reported above */}
           for (let i = before; i < issues.length; i++) issues[i].location = ref.location;
         }
       }
@@ -2694,6 +2865,7 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
   return issues;
 }
 function diagnostics(doc: Document, onText?: (path: string, source: string) => void): ValidationIssue[] {
+  checkMdxLayout(doc);
   const issues: ValidationIssue[] = [];
   const control = contents(doc),
     header = manifest(doc),
@@ -3128,7 +3300,7 @@ function applySnapshot(doc: Document, snapshot: SaveSnapshot) {
       throw new Error(t("设置源码与设置表单存在冲突。"));
     writeSettings(doc, snapshot.settings);
   }
-  if(declarations.required.includes(mdxFeature)&&!hasMdx(doc))assertMdxRemoved(doc);
+  if(declarations.required.some(isMdxFeature)&&!hasMdx(doc))assertMdxRemoved(doc);
   return synchronizedHeadingLinks.length ? synchronizedHeadingLinks : undefined;
 }
 export function saveMdkSnapshot(
@@ -3333,7 +3505,7 @@ export function checkMdkDirectory(directory: string) {
     return parseCoreSource(text(fs.readFileSync(file)));
   }
   const manifest = inspectManifest(readControl("mdk.toml", MAX_MANIFEST_BYTES));
-  inspectOutline(readControl("contents.toml", MAX_FILE), manifest.required.includes(mdxFeature));
+  inspectOutline(readControl("contents.toml", MAX_FILE), manifest.required.some(isMdxFeature));
   return manifest.mode;
 }
 

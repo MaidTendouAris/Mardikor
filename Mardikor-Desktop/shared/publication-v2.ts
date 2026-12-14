@@ -168,7 +168,7 @@ export function inspectV2Publication(
             value.requires.length
         )
           invalid("requires", t("无效的出版能力声明。"));
-        else if (value.requires.some(token=>!(mode==="00"&&mdx&&token==="mdk.mdx@1")))
+        else if (value.requires.some(token=>!(mode==="00"&&mdx&&/^mdk\.mdx@[12]$/.test(token))))
           issue(
             preset.issues,
             field + ".requires",

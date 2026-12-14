@@ -219,13 +219,11 @@ try {
     reopened.page.getByRole("combobox", { name: "阅读文稿", exact: true }),
     "node-2",
   );
-  const [linked] = await Promise.all([
-    reopened.app.waitForEvent("window"),
-    reopened.page.locator('article[data-entry-id="node-2"] a[data-mdk-link="review.md#survey"]').click(),
-  ]);
-  await expect(linked.locator('.preview-body [data-author-fragment="survey"]')).toBeInViewport({timeout:10000});
-  await expect(reopened.page.locator('article[data-entry-id="node-2"]')).toBeVisible();
-  await linked.close();
+  const windowCount = reopened.app.windows().length;
+  await reopened.page.locator('article[data-entry-id="node-2"] a[data-mdk-link="review.md#survey"]').click();
+  await expect(reopened.page.locator('article[data-entry-id="node-1"] [data-author-fragment="survey"]'))
+    .toBeInViewport({timeout:10000});
+  expect(reopened.app.windows()).toHaveLength(windowCount);
   console.log(
     "saved project reopened, clean exports match source projection, and the reader resolves a cross-document explicit heading link",
   );

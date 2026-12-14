@@ -326,7 +326,7 @@ export interface FileNode {
   directory: boolean;
   children: FileNode[];
 }
-export function buildFileTree(files: ProjectFile[]): FileNode[] {
+export function buildFileTree(files: ProjectFile[],mdx=false): FileNode[] {
   const roots: FileNode[] = [];
   for (const file of files) {
     const parts = file.path.replace(/\/$/, "").split("/");
@@ -356,5 +356,9 @@ export function buildFileTree(files: ProjectFile[]): FileNode[] {
     nodes.forEach((n) => sort(n.children));
   };
   sort(roots);
+  if(mdx){
+    const rank=(node:FileNode)=>["markdown","mdx","resources","meta"].indexOf(node.name);
+    roots.sort((a,b)=>(rank(a)<0?4:rank(a))-(rank(b)<0?4:rank(b)));
+  }
   return roots;
 }

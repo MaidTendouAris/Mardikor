@@ -116,14 +116,11 @@ try {
   await expect(
     page.locator(".preview-body").getByText("absent.md", { exact: true }),
   ).toHaveCount(0);
-  const [chapterPage] = await Promise.all([
-    app.waitForEvent("window"),
-    page.getByRole("link", { name: "跳到目标标题", exact: true }).click(),
-  ]);
-  await expect(chapterPage.locator(".document-title")).toContainText("markdown/chapter.md");
-  await expect(chapterPage.getByRole("heading", { name: "目标标题", exact: true })).toBeInViewport();
-  await expect(preview).toHaveAttribute("data-source-path","markdown/source.md");
-  await chapterPage.close();
+  const windowCount = app.windows().length;
+  await page.getByRole("link", { name: "跳到目标标题", exact: true }).click();
+  await expect(page.locator(".document-title")).toContainText("markdown/chapter.md");
+  await expect(page.getByRole("heading", { name: "目标标题", exact: true })).toBeInViewport();
+  expect(app.windows()).toHaveLength(windowCount);
   assert.equal(await fs.readFile(source, "utf8"), original);
   assert.equal(await fs.readFile(chapter, "utf8"), second);
   console.log(

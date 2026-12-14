@@ -35,7 +35,9 @@ for (const [directory, entry] of Object.entries(lock.packages)) {
   sections.push(
     `\n${"=".repeat(72)}\n${key}\nAuthor: ${typeof pkg.author === "string" ? pkg.author : (pkg.author?.name ?? "See upstream")}\nLicense: ${typeof pkg.license === "string" ? pkg.license : JSON.stringify(pkg.license ?? entry.license ?? "See upstream")}`,
   );
-  if (files.length) {
+  if(pkg.name.startsWith("@esbuild/")&&pkg.version===lock.packages["node_modules/esbuild"].version){
+    sections.push(fs.readFileSync("node_modules/esbuild/LICENSE.md","utf8").trim());
+  } else if (files.length) {
     for (const file of files)
       sections.push(
         `\n${file}\n${fs.readFileSync(path.join(directory, file), "utf8").trim()}`,
