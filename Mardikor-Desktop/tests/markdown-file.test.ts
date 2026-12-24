@@ -15,7 +15,9 @@ import { AppState } from "../electron/state";
 import { isManuscript, isSupportedDocument } from "../shared/workspace";
 
 function fixture(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mardikor-md-"));
+  const root = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), "mardikor-md-")),
+  );
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "单文稿.MD");
   return { root, file };
