@@ -161,3 +161,31 @@ test("Markdown recent entries and recovery remain separate from the document", (
   assert.equal(state.recovery(file)?.texts?.[0].content, "恢复内容");
   assert.equal(fs.readFileSync(file, "utf8"), "");
 });
+test("standalone Markdown and MDX files populate documentCharacters while plain text files do not", (t) => {
+  const { root, file } = fixture(t);
+  const mdText = "# 标题\n\n正文😀\n";
+  fs.writeFileSync(file, mdText);
+  const mdProject = openMarkdownFile(file);
+  assert.deepEqual(mdProject.documentCharacters, {
+    [path.basename(file)]: Array.from(mdText).length,
+  });
+
+  const mdxFile = path.join(root, "entry.mdx");
+  const fragmentFile = path.join(root, "part.mdx");
+  const fragmentText = "片段内容😀\n";
+  const mdxText = 'import Part from "./part.mdx"\n\n# MDX\n\n<Part />\n';
+  fs.writeFileSync(fragmentFile, fragmentText);
+  fs.writeFileSync(mdxFile, mdxText);
+  const mdxProject = openMarkdownFile(mdxFile);
+  assert.equal(mdxProject.format, "mdx");
+  assert.deepEqual(mdxProject.documentCharacters, {
+    "entry.mdx": Array.from(mdxText).length,
+    "part.mdx": Array.from(fragmentText).length,
+  });
+
+  const txtFile = path.join(root, "note.txt");
+  fs.writeFileSync(txtFile, "plain text");
+  const txtProject = openMarkdownFile(txtFile);
+  assert.equal(txtProject.format, "text");
+  assert.equal(txtProject.documentCharacters, undefined);
+});

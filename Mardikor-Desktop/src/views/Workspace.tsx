@@ -551,9 +551,21 @@ export const Workspace = forwardRef<
       total: [...counts.values()].reduce((sum, count) => sum + count, 0),
     };
   }, [project, buffers]);
-  const currentCount = characterCounts.counts.get(
-    (tab === "reader" && activeGroup.readingPosition?.path) || activePath,
-  );
+  const currentPath =
+    (tab === "reader" && activeGroup.readingPosition?.path) || activePath;
+  const currentBuffer = buffers[currentPath];
+  const currentCount = useMemo(() => {
+    const registered = characterCounts.counts.get(currentPath);
+    if (registered !== undefined) return registered;
+    if (!project || !isManuscript(project, currentPath)) return undefined;
+    const saved = project.documentCharacters?.[currentPath];
+    if (
+      currentBuffer &&
+      (currentBuffer.content !== currentBuffer.saved || saved === undefined)
+    )
+      return countDocumentCharacters(currentBuffer.content);
+    return saved;
+  }, [characterCounts, currentPath, project, currentBuffer]);
   const cursorLabel = tab === "source"
     ? t("行 {0}，列 {1}", cursor.line, cursor.column)
     : tab === "write" && activeGroup.visualCursor
@@ -2846,12 +2858,22 @@ export const Workspace = forwardRef<
           <span className="document-counters">
             {settings.preview.show_word_count && project && !standalone
               ? t(
-                  "{0} / 本文 {1} 字符 / 全部文档 {2} 字符",
+                  "{0} · 本文 {1} 字符 · 全部文档 {2} 字符",
                   cursorLabel,
                   currentCount?.toLocaleString(appLocale()) ?? "—",
                   characterCounts.total.toLocaleString(appLocale()),
                 )
-              : tab === "source" ? cursorLabel : ""}
+              : settings.preview.show_word_count &&
+                  standalone &&
+                  currentCount !== undefined
+                ? t(
+                    "{0} · 本文 {1} 字符",
+                    cursorLabel,
+                    currentCount.toLocaleString(appLocale()),
+                  )
+                : tab === "source"
+                  ? cursorLabel
+                  : ""}
           </span>
           <div className="zoom-control">
             <button

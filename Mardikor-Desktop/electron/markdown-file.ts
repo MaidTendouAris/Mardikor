@@ -12,6 +12,7 @@ import {assetTypes,allowedMdxModule} from "../shared/mdx-runtime";
 import { resolveReference, relativeReference } from "../shared/references";
 import { expandMdx, mdxLimits, parseMdx } from "../shared/mdx";
 import { isStandaloneManuscript as isMarkdownFile, isMdxFile, isMdkFile } from "../shared/workspace";
+import { countDocumentCharacters } from "../shared/document-position";
 import { readSourceBytes, sourceEncodingWarning } from "./source-text";
 import { insertionFormats } from "../shared/resources";
 import { imageMarkdown, markdownDestination } from "../shared/markdown-editing";
@@ -267,6 +268,8 @@ export function openMarkdownFile(file: string): MdkProject {
     visit(parser.parse(content, {}));
   const settings = defaultSettings();
   const sourceRevisions: Record<string, string> = Object.create(null);
+  const documentCharacters: Record<string, number> = {};
+  if (markdown) documentCharacters[name] = countDocumentCharacters(content);
   const mdx = isMdxFile(file);
   const exists=(p:string)=>{try{return fs.lstatSync(resolveLocalMarkdownPath(file,p)).isFile()}catch{return false}};
   if(mdx&&encoding==="UTF-8"){
@@ -283,6 +286,8 @@ export function openMarkdownFile(file: string): MdkProject {
             const child=readMdxDependency(file,target);
             seen.add(target);
             sourceRevisions[target]=child.revision;
+            if (isMdxFile(target))
+              documentCharacters[target] = countDocumentCharacters(child.content);
             const length=Buffer.byteLength(child.content);
             bytes+=length;
             files.push({path:target,bytes:length,kind:target.endsWith(".mdx")?"markdown":"other",is_text:true,readonly:child.encoding!=="UTF-8"});
@@ -303,6 +308,8 @@ export function openMarkdownFile(file: string): MdkProject {
               if (!seen.has(relative)) {
                 seen.add(relative);
                 sourceRevisions[relative] = child.revision;
+                if (isMdxFile(relative))
+                  documentCharacters[relative] = countDocumentCharacters(child.content);
                 files.push({
                   path: relative,
                   bytes: Buffer.byteLength(child.content),
@@ -321,6 +328,7 @@ export function openMarkdownFile(file: string): MdkProject {
       : undefined;
   return {
     ...(mdx && { sourceRevisions }),
+    ...(markdown && { documentCharacters }),
     format: mdx ? "mdx" : markdown ? "markdown" : "text",
     encoding,
     mode: "00",

@@ -22,7 +22,8 @@ new AppState(profile).preferences({
   autosaveInterval: 5,
   directorySyncThreshold: 200,
 });
-await fs.writeFile(file, "# 单 Markdown\n\n## 第一节\n\n原始内容。\n");
+const initialText = "# 单 Markdown\n\n## 第一节\n\n原始内容。\n";
+await fs.writeFile(file, initialText);
 await fs.copyFile(path.resolve("assets/icon.png"), image);
 createMdkProject(archive, "00");
 const env = {
@@ -99,6 +100,9 @@ try {
   await expect(
     page!.getByRole("tab", { name: "预览", exact: true }),
   ).toHaveAttribute("aria-selected", "true");
+  await expect(page!.locator(".document-counters")).toHaveText(
+    `— · 本文 ${Array.from(initialText).length} 字符`,
+  );
   await app.evaluate(({ shell }) => {
     shell.showItemInFolder = (file) => {
       (
@@ -155,6 +159,9 @@ try {
   expect(await fs.readFile(file)).toEqual(beforePreview);
   await page!.getByRole("button", { name: "返回文稿", exact: true }).click();
   await append("手动保存内容");
+  await expect(page!.locator(".document-counters")).toContainText(
+    ` · 本文 ${Array.from(initialText + "\n\n手动保存内容").length} 字符`,
+  );
   await save();
   await expect.poll(() => fs.readFile(file, "utf8")).toContain("手动保存内容");
   await page!.getByRole("tab", { name: "编辑", exact: true }).click();

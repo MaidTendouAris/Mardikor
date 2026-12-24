@@ -98,7 +98,7 @@ async function session(run: (page: Page) => Promise<void>) {
 await session(async (page) => {
   await expect(resume(page)).toHaveCount(0);
   await expect(status(page)).toContainText(
-    `本文 ${Array.from(firstText).length} 字符 / 全部文档 ${total} 字符`,
+    `本文 ${Array.from(firstText).length} 字符 · 全部文档 ${total} 字符`,
   );
   for (const name of ["contents.toml", "settings.toml"]) {
     await button(page, name).click();
@@ -222,6 +222,47 @@ await session(async (page) => {
 });
 expect(saved()).toMatchObject({ path: second, view: "preview" });
 expect(await fs.readFile(file)).toEqual(initialBytes);
+
+const mdxEntry = path.join(directory, "standalone.mdx");
+const mdxPart = path.join(directory, "_part.mdx");
+const mdxPartText = "复用片段😀\n";
+const mdxEntryText = 'import Part from "./_part.mdx"\n\n# 独立 MDX\n\n<Part />\n';
+await fs.writeFile(mdxPart, mdxPartText);
+await fs.writeFile(mdxEntry, mdxEntryText);
+const mdxApp = await electron.launch({
+  ...(executablePath
+    ? { executablePath, args: [mdxEntry] }
+    : { args: [".", mdxEntry] }),
+  env,
+});
+let mdxPage: Page | undefined;
+try {
+  mdxPage = await mdxApp.firstWindow();
+  mdxPage.setDefaultTimeout(15000);
+  await expect(title(mdxPage)).toContainText("standalone.mdx");
+  await expect(mdxPage.locator(".document-counters")).toHaveText(
+    `— · 本文 ${Array.from(mdxEntryText).length} 字符`,
+  );
+  await mdxPage
+    .locator('.project-tree-row[data-path="_part.mdx"]')
+    .click();
+  await expect(mdxPage.locator(".document-counters")).toHaveText(
+    `— · 本文 ${Array.from(mdxPartText).length} 字符`,
+  );
+  await tab(mdxPage, "源码").click();
+  await mdxPage.getByRole("textbox", { name: "源码编辑器" }).focus();
+  await mdxPage.keyboard.press("Control+End");
+  await mdxPage.keyboard.insertText("增😀");
+  await expect(mdxPage.locator(".document-counters")).toContainText(
+    ` · 本文 ${Array.from(mdxPartText).length + 2} 字符`,
+  );
+} finally {
+  await mdxPage
+    ?.evaluate(() => window.mardikor?.setDirty(false))
+    .catch(() => {});
+  await mdxApp.close();
+}
+
 console.log(
-  "V2 control diagnostics, registered counts, default opening and four resumable views passed.",
+  "V2 control diagnostics, registered counts, default opening, standalone MDX counts and four resumable views passed.",
 );

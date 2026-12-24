@@ -347,8 +347,9 @@ export default {
     "    First line of code\n    Second line of code",
   " · {0}{1} 字符": " · {0}{1} characters",
   "第 {0} 页，正文字符 {1}": "Page {0}, text character {1}",
-  "{0} / 本文 {1} 字符 / 全部文档 {2} 字符":
-    "{0} / Document {1} characters / All documents {2} characters",
+  "{0} · 本文 {1} 字符": "{0} · Document {1} characters",
+  "{0} · 本文 {1} 字符 · 全部文档 {2} 字符":
+    "{0} · Document {1} characters · All documents {2} characters",
   从上次关闭的位置开始: "Resume from last position",
   关闭恢复位置提示: "Dismiss resume prompt",
   恢复位置提示时长: "Resume Prompt Duration",

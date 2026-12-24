@@ -2846,6 +2846,9 @@ function referenceIssues(doc: Document, onText?: (path: string, source: string) 
           else try{check(name,relativeReference(name,mdxTarget(name,ref.url,true,p=>!!doc.zip.getEntry(p))),false)}catch{/* reported above */}
           for (let i = before; i < issues.length; i++) issues[i].location = ref.location;
         }
+      } else {
+        const source = read(name);
+        if (source !== undefined) onText?.(name, source);
       }
       for (const issue of result.issues) {
         const key = JSON.stringify(issue);
